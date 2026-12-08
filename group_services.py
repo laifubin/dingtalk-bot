@@ -38,6 +38,7 @@ from datetime import datetime
 
 import bot as g
 import oa_approval as oa_appr
+import feedback_patch_ctl as fpc  # owner-only feedback patch review/merge + hot reload
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -313,6 +314,21 @@ def handle_approval_command(event, content):
             log("ERROR", f"oa_approval group action failed: {exc}")
         return True
     return False
+
+
+def handle_patch_command(event, content):
+    """Owner-only feedback patch merge commands from a group chat."""
+    try:
+        return fpc.handle_command(
+            str((event or {}).get("sender") or ""),
+            str((event or {}).get("sender_open_dingtalk_id") or ""),
+            content,
+            lambda text: g.send_webhook(text),
+        )
+    except Exception as exc:
+        g.send_webhook(f"补丁操作失败：{type(exc).__name__}: {exc}")
+        log("ERROR", f"patch command failed: {type(exc).__name__}: {exc}")
+        return True
 
 
 def handle_main_bot(event, seen):
@@ -621,6 +637,16 @@ def _dispatch_inner(event, seen):
                 return
         except Exception as exc:
             log("ERROR", f"approval command failed: {type(exc).__name__}: {exc}")
+
+    # 0.6) owner-only feedback patch merge commands (/补丁 /合并 ...).
+    #      Checked against the raw stripped mention text; admin gate is inside
+    #      fpc.handle_command as well (defence in depth).
+    if fpc.is_admin(sender, sender_id):
+        try:
+            if handle_patch_command(event, g._strip_mentions(content).strip()):
+                return
+        except Exception as exc:
+            log("ERROR", f"patch command failed: {type(exc).__name__}: {exc}")
 
     # 1) genuine @bot-a -> main assistant (never auto-chat these).
     if g.is_genuine_mention(event):

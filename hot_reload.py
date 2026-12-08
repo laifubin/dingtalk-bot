@@ -1,0 +1,216 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Service lifecycle helper: start / stop / restart the bot daemons.
+
+Used after a feedback patch is merged into main, so the running code is
+refreshed without manual intervention.
+
+Design notes:
+  * All paths are resolved from this file, NOT from config.json's repo_path.
+    Renaming the project directory therefore does not break the helper.
+  * PIDs are tracked in service_pids.json.  stop only kills PIDs we own,
+    never a blind `taskkill /IM python.exe`.
+  * `schedule_reload()` spawns a DETACHED helper that waits a few seconds
+    before restarting.  This lets the service which received the chat
+    command finish sending its reply before it is stopped.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any, Dict, List
+
+BASE_DIR = Path(__file__).resolve().parent
+PID_FILE = BASE_DIR / "service_pids.json"
+RELOAD_LOG = BASE_DIR / "hot_reload.log"
+
+SERVICES = [
+    {"name": "group", "script": "group_services.py", "args": [], "log": "group_services_stdout.log"},
+    {"name": "direct", "script": "direct_reply.py", "args": [], "log": "direct_reply_stdout.log"},
+    {"name": "fixer", "script": "feedback_auto_fix.py", "args": ["--daemon"], "log": "feedback_auto_fix_stdout.log"},
+]
+
+if os.name == "nt":
+    # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+    CREATE_FLAGS = 0x00000008 | 0x00000200
+else:
+    CREATE_FLAGS = 0
+
+
+def log(msg: str) -> None:
+    line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {msg}"
+    try:
+        with open(RELOAD_LOG, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    print(line, flush=True)
+
+
+def load_pids() -> Dict[str, int]:
+    if not PID_FILE.exists():
+        return {}
+    try:
+        with open(PID_FILE, encoding="utf-8") as f:
+            obj = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    out: Dict[str, int] = {}
+    for name, pid in obj.items():
+        try:
+            out[str(name)] = int(pid)
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def save_pids(pids: Dict[str, int]) -> None:
+    tmp = PID_FILE.with_name(f"{PID_FILE.name}.tmp.{os.getpid()}")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(pids, f, ensure_ascii=False, indent=2)
+    os.replace(tmp, PID_FILE)
+
+
+def alive(pid: int) -> bool:
+    if not pid or pid <= 0:
+        return False
+    if os.name == "nt":
+        proc = subprocess.run(
+            ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace")
+        return str(pid) in (proc.stdout or "")
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def kill_pid(pid: int) -> None:
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    else:
+        import signal
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+
+
+def start_services() -> List[str]:
+    pids = load_pids()
+    started: List[str] = []
+    for svc in SERVICES:
+        name = svc["name"]
+        if alive(pids.get(name, 0)):
+            continue
+        logf = open(BASE_DIR / svc["log"], "a", encoding="utf-8")
+        proc = subprocess.Popen(
+            [sys.executable, str(BASE_DIR / svc["script"])] + list(svc["args"]),
+            cwd=str(BASE_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=logf,
+            stderr=subprocess.STDOUT,
+            creationflags=CREATE_FLAGS,
+            close_fds=True,
+        )
+        logf.close()  # child inherited the handle
+        pids[name] = proc.pid
+        started.append(f"{name}:{proc.pid}")
+        log(f"started {name} pid={proc.pid}")
+    save_pids(pids)
+    return started
+
+
+def stop_services() -> List[str]:
+    pids = load_pids()
+    stopped: List[str] = []
+    for name, pid in list(pids.items()):
+        if alive(pid):
+            kill_pid(pid)
+            stopped.append(f"{name}:{pid}")
+            log(f"stopped {name} pid={pid}")
+    save_pids({})
+    return stopped
+
+
+def status() -> Dict[str, Any]:
+    pids = load_pids()
+    return {
+        name: {"pid": pids.get(name, 0), "running": alive(pids.get(name, 0))}
+        for name in (s["name"] for s in SERVICES)
+    }
+
+
+def schedule_reload(delay: float = 4.0) -> bool:
+    """Spawn a detached helper that restarts services after `delay` seconds."""
+    try:
+        subprocess.Popen(
+            [sys.executable, str(Path(__file__).resolve()),
+             "--do-reload", "--delay", str(delay)],
+            cwd=str(BASE_DIR),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=CREATE_FLAGS,
+            close_fds=True,
+        )
+        log(f"reload scheduled in {delay}s")
+        return True
+    except Exception as exc:
+        log(f"reload schedule failed: {type(exc).__name__}: {exc}")
+        return False
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Bot service hot-reload helper")
+    parser.add_argument("--start", action="store_true")
+    parser.add_argument("--stop", action="store_true")
+    parser.add_argument("--restart", action="store_true")
+    parser.add_argument("--status", action="store_true")
+    parser.add_argument("--schedule", action="store_true", help="schedule a delayed reload")
+    parser.add_argument("--do-reload", action="store_true", help="internal: perform reload")
+    parser.add_argument("--delay", type=float, default=4.0)
+    args = parser.parse_args()
+
+    if args.do_reload:
+        time.sleep(max(0.0, args.delay))
+        log("hot reload begins")
+        stop_services()
+        time.sleep(1.0)
+        started = start_services()
+        log(f"hot reload done started={','.join(started) if started else 'none'}")
+        return 0
+    if args.status:
+        print(json.dumps(status(), ensure_ascii=False, indent=2))
+        return 0
+    if args.schedule:
+        schedule_reload(args.delay)
+        return 0
+    if args.stop:
+        print("stopped:", ", ".join(stop_services()) or "none")
+        return 0
+    if args.start:
+        print("started:", ", ".join(start_services()) or "none")
+        return 0
+    if args.restart:
+        stop_services()
+        time.sleep(1.0)
+        print("started:", ", ".join(start_services()) or "none")
+        return 0
+    parser.print_help()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

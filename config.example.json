@@ -648,5 +648,20 @@
     "max_items": 20,
     "dry_run": false,
     "note": "审批助手：/审批 查看待办，同意 编号 / 驳回 编号 原因 执行；仅显式回复才写操作；首次运行只建基线不通知旧审批。"
+  },
+  "feedback_patch_ctl": {
+    "enabled": true,
+    "admin_names": [
+      "<填写管理员姓名>"
+    ],
+    "admin_ids": [],
+    "list_command": "/补丁",
+    "detail_command": "/补丁详情",
+    "merge_command": "/合并",
+    "push_command": "/补丁推送",
+    "rollback_command": "/补丁回滚",
+    "allow_push": false,
+    "git_remote": "origin",
+    "note": "管理员在私聊/群聊确认合并反馈补丁。默认不推送；合并成功后自动热重载群聊/私聊/巡检服务。管理员留空时复用 oa_approval 白名单。"
   }
 }

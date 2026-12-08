@@ -24,6 +24,7 @@ from datetime import datetime
 import bot as g  # reuse CFG and the free-model-first LLM chain
 import oa_leave as ol  # owner self-chat: /请假 OA flow (draft + confirm)
 import oa_approval as oa_appr  # owner self-chat: pending approval list / approve / reject
+import feedback_patch_ctl as fpc  # owner self-chat: review/merge feedback patches + hot reload
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1174,6 +1175,21 @@ def handle_approval_command(event, content):
     return False
 
 
+def handle_patch_command(event, content):
+    """Owner self-chat: /补丁, /补丁详情 N, /合并 N, /补丁推送, /补丁回滚."""
+    try:
+        return fpc.handle_command(
+            event.get("sender", ""),
+            event.get("sender_open_dingtalk_id", ""),
+            content,
+            lambda text: send_dm(with_tag(text), SELF_ID),
+        )
+    except Exception as exc:
+        send_dm(with_tag(f"补丁操作失败：{type(exc).__name__}: {exc}"), SELF_ID)
+        log("ERROR", f"patch command failed: {exc}")
+        return True
+
+
 def handle_leave_command(event, content):
     """Owner self-chat: `/请假 ...` draft, then `确认` to submit.
 
@@ -1345,6 +1361,12 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"approval command failed: {type(exc).__name__}: {exc}")
+        # /补丁 ... 反馈补丁候选的查看/合并/推送/回滚 + 热重载
+        try:
+            if handle_patch_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"patch command failed: {type(exc).__name__}: {exc}")
         # /请假 ... 私聊创建 OA（草稿 + 确认两步）
         try:
             if handle_leave_command(event, content):
