@@ -478,7 +478,7 @@
   },
   "feedback_auto_fix": {
     "enabled": true,
-    "delay_seconds": 120,
+    "delay_seconds": 60,
     "poll_seconds": 30,
     "ledger_file": "reply_feedback.jsonl",
     "state_file": "feedback_auto_fix_state.json",
@@ -504,7 +504,7 @@
       "python -m py_compile bot.py",
       "python -m py_compile feedback_auto_fix.py"
     ],
-    "note": "新 0 负反馈后延迟 5 分钟生成修复候选（reason-specific feedback_fix_rules.jsonl 规则 + patch），默认只本地候选、不推送、不建 PR。配置好 repo_path 和远端后，再把 auto_push/create_pr 改为 true 开启半自动建 PR；任何情况下都不自动合并。"
+    "note": "新 0 负反馈后延迟 1 分钟生成修复候选（reason-specific feedback_fix_rules.jsonl 规则 + patch），默认只本地候选、不推送、不建 PR。配置好 repo_path 和远端后，再把 auto_push/create_pr 改为 true 开启半自动建 PR；任何情况下都不自动合并。"
   },
   "web_fetch": {
     "curl_fallback": true,
