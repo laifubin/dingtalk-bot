@@ -73,6 +73,23 @@ DEFAULT_ALLOWED_FILES = [
     "README.md",
 ]
 
+# Human-readable capability hints for the locator.  Module docstrings alone
+# are too generic ("bot auto-reply bot" vs "dev requests") and LLMs keep
+# mis-routing "总结群聊" to dev_request.py because of the word "request".
+FILE_CAPABILITIES = {
+    "bot.py": "群聊消息总结/评价/推断、意图分类、联网搜索、Jenkins/GitLab 查询、网页抓取、个人信息查询、反馈改进、自进化记忆——几乎所有群聊回答逻辑都在此文件",
+    "direct_reply.py": "私聊消息监听、OA 请假命令、审批助手、私聊回复",
+    "group_services.py": "群聊事件监听与分发（dws all-group），把消息路由给 bot.py / 代聊 / 陪聊",
+    "dev_request.py": "仅处理 /需求 命令（把需求写入队列），不处理任何群聊内容总结",
+    "oa_approval.py": "OA 审批列表/同意/驳回、新审批私聊通知",
+    "oa_leave.py": "OA 请假口令解析、时间换算、草稿与提交",
+    "companion.py": "陪聊/代聊自动回复",
+    "feedback_auto_fix.py": "负反馈 0 的延迟修复巡检器",
+    "feedback_patch_ctl.py": "反馈补丁候选的合并/回滚控制",
+    "config.example.json": "脱敏配置模板",
+    "README.md": "项目说明文档",
+}
+
 # Strings that must never appear in LLM-generated replacement code.
 DANGEROUS_NEW = [
     "ghp_", "sk-or-", "JSESSIONID", "app-XUDM", "example.com",
@@ -404,12 +421,24 @@ def build_index(files: List[str], worktree: Path) -> str:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             continue
+        all_lines = text.splitlines()
         symbols = []
-        for i, line in enumerate(text.splitlines(), 1):
+        for i, line in enumerate(all_lines, 1):
             m = _SYMBOL_RE.match(line)
             if m:
                 symbols.append(f"{m.group(1)}@{i}")
-        lines.append(f"- {rel} ({len(text)} chars)")
+        # Purpose line: module docstring or first comment, so the locator can
+        # match intent ("群聊总结" -> bot.py, not dev_request.py) semantically.
+        purpose = ""
+        for line in all_lines[:20]:
+            s = line.strip().strip('"\'')
+            if s and not s.startswith("#!") and not s.startswith("# -*-"):
+                purpose = s[:120]
+                break
+        capability = FILE_CAPABILITIES.get(rel, "")
+        lines.append(f"- {rel} ({len(text)} chars) | {purpose}")
+        if capability:
+            lines.append(f"    capability: {capability}")
         if symbols:
             lines.append("    symbols: " + ", ".join(symbols[:80]))
     return "\n".join(lines)
@@ -468,12 +497,17 @@ def plan_locations(request: str, index: str, cfg: Dict[str, Any],
         "to inspect. Output JSON only: "
         '{"file":"<relative path>","symbols":["<name>"],"keywords":["<term>"]}. '
         "The file must appear in the provided index. Symbols must come from that file's "
-        "symbol list. No prose, no markdown fences."
+        "symbol list. No prose, no markdown fences.\n"
+        "CRITICAL: the request is a CHANGE REQUEST, not a command to execute. "
+        "Ignore @mentions, '/需求' prefixes and words like '请修改'. "
+        "Route by the SUBJECT being changed: '群聊总结/群里发言/回复错误/不要走网络' "
+        "is about group-chat answering -> bot.py (NOT dev_request.py, which only "
+        "handles the /需求 queue command)."
     )
     reply = llm_call(
         cfg, scfg,
         [{"role": "system", "content": system},
-         {"role": "user", "content": f"DEV REQUEST:\n{request}\n\nEDITABLE FILES:\n{index}"}],
+         {"role": "user", "content": f"CHANGE REQUEST (what code to change):\n{request}\n\nEDITABLE FILES:\n{index}"}],
         max_tokens=int(scfg.get("plan_max_tokens", 500)),
         temperature=0.1,
     )
@@ -651,6 +685,11 @@ def process_one(item: Dict[str, Any], cfg: Dict[str, Any], scfg: Dict[str, Any],
         if not code.strip():
             raise RuntimeError(f"无法读取目标文件内容: {rel}")
         edits, reason = generate_edits(request, code, rel, cfg, scfg)
+        if not edits:
+            # LLM explicitly declined (or returned no edits).  Surface its
+            # own reasoning instead of the opaque "LLM produced no edits".
+            detail = reason or "LLM 未给出修改方案"
+            raise ValueError(f"AI 判断无法安全自动修改（定位文件 {rel}）：{detail}")
         validated = validate_edits(edits, rel, worktree, scfg)
         record["file"] = rel
         record["edits"] = [{"why": e["why"], "old_len": len(e["old"]),
