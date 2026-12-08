@@ -18,6 +18,10 @@ hot_reload.log
 service_pids.json
 req_requests.jsonl
 req_results.jsonl
+req_scanner.log
+req_scanner_state.json
+req_scanner_worktrees/
+req_scanner_patches/
 companion_state.json
 companion_seen.json
 group_chat_seen.json

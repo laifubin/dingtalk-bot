@@ -669,6 +669,49 @@
     "enabled": true,
     "request_file": "req_requests.jsonl",
     "result_file": "req_results.jsonl",
-    "note": "管理员在群聊/私聊发 /需求 <描述> 提交开发任务，机器人写入队列并回 ACK。在主会话对我说「处理需求」，我会读队列→改仓库代码→跑测试→合并本地 main（不推送）→回写结果。/需求状态 <单号> 查进度，/需求列表 看排队。不依赖定时自动化。"
+    "note": "管理员在群聊/私聊发 /需求 <描述> 提交开发任务，机器人写入队列并回 ACK。独立扫描守护进程自动接单：改代码→跑测试→合并本地 main（不推送）→回写结果。/需求状态 <单号> 查进度，/需求列表 看排队。"
+  },
+  "req_scanner": {
+    "enabled": false,
+    "poll_seconds": 15,
+    "max_items_per_run": 1,
+    "repo_path": "D:/path/to/dingtalk-bot",
+    "base_branch": "main",
+    "branch_prefix": "auto-request/",
+    "worktree_dir": "req_scanner_worktrees",
+    "patch_dir": "req_scanner_patches",
+    "request_file": "req_requests.jsonl",
+    "result_file": "req_results.jsonl",
+    "allowed_senders": [
+      "<填写管理员姓名>"
+    ],
+    "allowed_files": [
+      "bot.py",
+      "direct_reply.py",
+      "group_services.py",
+      "dev_request.py",
+      "oa_approval.py",
+      "oa_leave.py",
+      "companion.py",
+      "feedback_auto_fix.py",
+      "feedback_patch_ctl.py",
+      "config.example.json",
+      "README.md"
+    ],
+    "test_commands": [
+      "python -m py_compile bot.py",
+      "python -m py_compile req_scanner.py"
+    ],
+    "llm_chain": [],
+    "plan_max_tokens": 500,
+    "edit_max_tokens": 2800,
+    "llm_timeout_seconds": 40,
+    "stale_processing_seconds": 600,
+    "auto_merge": true,
+    "auto_push": false,
+    "reload_after_merge": true,
+    "notify_owner": true,
+    "notify_open_dingtalk_id": "<填写接收通知的 openDingtalkId>",
+    "note": "独立需求扫描守护进程。留空 allowed_senders 时复用 feedback_patch_ctl.admin_names。默认不推送远端。"
   }
 }

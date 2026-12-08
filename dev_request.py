@@ -119,7 +119,7 @@ def format_ack(req: Dict[str, Any]) -> str:
     rid = str(req.get("id") or "")
     text = str(req.get("text") or "")
     return (f"已收到开发需求（单号 {rid}）：{text[:80]}\n"
-            f"已记入需求队列。请回主会话发「处理需求」，我会立即接单改代码并合并本地 main。"
+            f"已记入需求队列，独立扫描器会自动接单：改代码→跑测试→合并本地 main（不推送）。"
             f"可发「/需求状态 {rid}」查询进度。")
 
 
