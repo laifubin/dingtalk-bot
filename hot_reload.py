@@ -30,12 +30,13 @@ BASE_DIR = Path(__file__).resolve().parent
 PID_FILE = BASE_DIR / "service_pids.json"
 RELOAD_LOG = BASE_DIR / "hot_reload.log"
 
-# owner 2026-12-08: 巡检器(feedback_auto_fix) 与需求扫描(req_scanner) 已作为
-# daemon 线程并入 group_services.py 进程，不再作为独立服务启动。
-# 因此这里只保留 group / direct 两个监听进程；重启 group 即同时刷新巡检逻辑。
+# owner 2026-12-08: 巡检器 + 需求扫描合并为独立进程 unified_workers.py
+# （两个 daemon 线程：feedback_auto_fix + req_scanner）。
+# 群聊 / 私聊是两个 dws 监听进程，重启任一都不影响 worker 进程。
 SERVICES = [
     {"name": "group", "script": "group_services.py", "args": [], "log": "group_services_stdout.log"},
     {"name": "direct", "script": "direct_reply.py", "args": [], "log": "direct_reply_stdout.log"},
+    {"name": "workers", "script": "unified_workers.py", "args": [], "log": "unified_workers_stdout.log"},
 ]
 
 if os.name == "nt":

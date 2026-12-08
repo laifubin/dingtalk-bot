@@ -718,6 +718,6 @@
     "enabled": true,
     "feedback_auto_fix": true,
     "req_scanner": true,
-    "note": "巡检器与需求扫描作为 daemon 线程并入群聊进程；私聊服务保持独立。"
+    "note": "巡检器+需求扫描合并为独立进程 unified_workers.py，与群聊/私聊解耦；重启群聊/私聊不影响 worker。"
   }
 }
