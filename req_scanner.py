@@ -780,35 +780,65 @@ def process_once(cfg: Dict[str, Any], dry_run: bool = False) -> int:
         return 0
     result_file = path_cfg(scfg, "result_file", "req_results.jsonl")
 
-    # delegate_to_session: this worker ONLY scans and notifies.  The actual
-    # code change is done by the WorkBuddy automation session via req_bridge.
-    # This avoids two agents editing the same repo and gives the session full
-    # context to understand cross-file requests.
+    # delegate_to_session: this worker ONLY scans and spawns a one-shot
+    # WorkBuddy task through the local MCP proxy.  That task edits the code
+    # via req_bridge.py's 7-step flow, then hot-reloads / restarts services.
     if bool(scfg.get("delegate_to_session", False)) and not dry_run:
         state_path = path_cfg(scfg, "delegate_state_file", "req_delegate_state.json")
         state = load_state(state_path)
-        notified_ids = set(state.get("notified") or [])
-        new_notified: List[str] = []
+        delegated_ids = set(state.get("delegated") or [])
+        # Backward compat: ids previously only notified should not re-trigger.
+        delegated_ids.update(state.get("notified") or [])
+        new_ids: List[str] = []
+        try:
+            import wb_task_trigger as wt
+        except Exception as exc:
+            log("ERROR", f"wb_task_trigger import failed: {exc}")
+            wt = None
+
         for item in pending:
             rid = str(item.get("id") or "")
-            if rid in notified_ids:
+            if rid in delegated_ids:
                 continue
             text = str(item.get("text") or "")
-            log("INFO", f"delegating request {rid} to WorkBuddy session: {text[:60]}")
-            try:
-                notify_owner(
-                    cfg, scfg,
-                    f"【新需求待处理】{rid}\n{text[:200]}\n"
-                    f"扫描器已检测到该需求，交给 WorkBuddy 会话改代码。",
+            prompt = (
+                f"处理开发需求 {rid}：{text}\n\n"
+                "严格按 D:\\Administrator\\2026-11-26-11-01-26\\req_bridge_prompt.txt "
+                "的 7 步固定链路执行（读需求→理解→改仓库代码→py_compile/测试→"
+                "提交到本地 main→回写 req_results.jsonl→向管理员汇报）。\n"
+                "使用 D:\\Administrator\\2026-11-26-11-01-26\\req_bridge.py 管理队列状态。"
+                "绝不 git push。改完代码后如涉及 bot.py/群聊/私聊逻辑，"
+                "重启对应服务让改动生效。"
+            )
+            tid = None
+            if wt is not None:
+                tid = wt.create_task(
+                    name=f"需求 {rid} 自动改代码",
+                    prompt=prompt,
+                    delay_seconds=int(scfg.get("delegate_task_delay_seconds", 10)),
+                    cwds=str(scfg.get("delegate_cwds",
+                                      "D:\\Administrator\\2026-11-26-11-01-26")),
                 )
-                new_notified.append(rid)
-            except Exception as exc:
-                log("WARN", f"delegate notify failed: {type(exc).__name__}: {exc}")
-        if new_notified:
-            notified_ids.update(new_notified)
-            state["notified"] = sorted(notified_ids)[-200:]
+            if tid:
+                new_ids.append(rid)
+                log("INFO", f"delegated request {rid} -> WorkBuddy task {tid}")
+            else:
+                # MCP unavailable: fall back to a plain owner notification.
+                log("WARN", f"task creation failed for {rid}; falling back to notify")
+                try:
+                    notify_owner(
+                        cfg, scfg,
+                        f"【新需求待处理】{rid}\n{text[:200]}\n"
+                        f"自动创建会话失败，请回主会话发「处理需求」。",
+                    )
+                    new_ids.append(rid)
+                except Exception as exc:
+                    log("WARN", f"fallback notify failed: {type(exc).__name__}: {exc}")
+        if new_ids:
+            delegated_ids.update(new_ids)
+            state["delegated"] = sorted(delegated_ids)[-200:]
             save_state(state_path, state)
-        return len(new_notified)
+        return len(new_ids)
 
     for item in pending:
         rid = str(item.get("id") or "")
