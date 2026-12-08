@@ -238,15 +238,17 @@ def _run_tests(cfg: Dict[str, Any]) -> Optional[str]:
     return None
 
 
-def merge_candidate(index: int) -> str:
+def merge_branch(branch: str, state_key: str, reason: str,
+                 trigger_reload: bool = True) -> str:
+    """Merge an auto-feedback branch into base with backup + tests + rollback.
+
+    Shared by manual `/合并 N` (trigger_reload=True) and the auto-fix watcher
+    (trigger_reload=False, because rule-file patches take effect immediately
+    without restarting the services).
+    """
     if not repo_ok():
         return "合并失败：当前目录不是 Git 仓库。"
-    cands = list_candidates()
-    if index < 1 or index > len(cands):
-        return f"编号 {index} 无效，当前有 {len(cands)} 个候选。"
-    c = cands[index - 1]
-    git = c.get("git") or {}
-    branch = str(git.get("branch") or "")
+    branch = str(branch or "")
     if not branch or not _git_ok(["rev-parse", "--verify", "--quiet", branch]):
         return f"合并失败：分支 {branch or '?'} 不存在。"
 
@@ -254,7 +256,6 @@ def merge_candidate(index: int) -> str:
     head_before = _git(["rev-parse", "HEAD"]).stdout.strip()
     base = str(fix_cfg().get("base_branch") or "main")
 
-    # Refuse to merge into a dirty worktree or a detached/non-base HEAD.
     status = _git(["status", "--porcelain"]).stdout.strip()
     if status:
         return "合并失败：工作区有未提交改动，请先清理后再合并。"
@@ -274,7 +275,7 @@ def merge_candidate(index: int) -> str:
     })
 
     try:
-        title = f"merge feedback patch: {str(c.get('reason') or '')[:60]}"
+        title = f"merge feedback patch: {str(reason or '')[:60]}"
         _git(["merge", "--no-ff", branch, "-m", title])
     except Exception as exc:
         _git(["merge", "--abort"], check=False)
@@ -290,30 +291,40 @@ def merge_candidate(index: int) -> str:
         return f"合并失败，已回滚到 {head_before[:8]}：{str(exc)[:300]}"
 
     head_after = _git(["rev-parse", "HEAD"]).stdout.strip()
-    key = _candidate_key(c)
-    if key not in state["merged"]:
-        state["merged"].append(key)
+    if state_key and state_key not in state["merged"]:
+        state["merged"].append(state_key)
     state["history"].append({
         "action": "merged", "branch": branch,
         "from": head_before[:8], "to": head_after[:8],
-        "reason": c.get("reason"), "time": now_text(),
+        "reason": reason, "time": now_text(),
     })
-    # Keep bounded.
     state["backups"] = state["backups"][-20:]
     state["history"] = state["history"][-100:]
     save_state(state)
 
-    # Trigger hot reload asynchronously so this reply can be delivered first.
-    try:
-        import hot_reload
-        hot_reload.schedule_reload(delay=5.0)
-    except Exception as exc:
-        return (f"已合并 {branch}（{head_before[:8]} → {head_after[:8]}）。"
-                f"热重载触发失败：{type(exc).__name__}: {exc}")
+    result = (f"已合并补丁「{reason or branch}」到 {base}："
+              f"{head_before[:8]} → {head_after[:8]}。")
+    if trigger_reload:
+        try:
+            import hot_reload
+            hot_reload.schedule_reload(delay=5.0)
+            result += "已安排 5 秒后热重载（群聊/私聊/巡检服务将重启）。"
+        except Exception as exc:
+            result += f"热重载触发失败：{type(exc).__name__}: {exc}"
+    return result
 
-    return (f"已合并补丁「{c.get('reason') or branch}」到 {base}："
-            f"{head_before[:8]} → {head_after[:8]}。"
-            "已安排 5 秒后热重载（群聊/私聊/巡检服务将重启）。")
+
+def merge_candidate(index: int) -> str:
+    if not repo_ok():
+        return "合并失败：当前目录不是 Git 仓库。"
+    cands = list_candidates()
+    if index < 1 or index > len(cands):
+        return f"编号 {index} 无效，当前有 {len(cands)} 个候选。"
+    c = cands[index - 1]
+    git = c.get("git") or {}
+    branch = str(git.get("branch") or "")
+    return merge_branch(branch, _candidate_key(c),
+                        str(c.get("reason") or ""), trigger_reload=True)
 
 
 def push_main() -> str:

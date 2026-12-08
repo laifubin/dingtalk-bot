@@ -496,6 +496,7 @@
     "github_repo": "",
     "github_token": "",
     "auto_commit": true,
+    "auto_merge": true,
     "auto_push": false,
     "create_pr": false,
     "pr_provider": "github",

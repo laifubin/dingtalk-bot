@@ -343,6 +343,27 @@ def try_git_workflow(cfg: Dict[str, Any], patch_file: Path,
             _git(worktree, ["commit", "-m", title])
             result["status"] = "committed"
 
+            # Auto-merge: merge the candidate branch into base immediately.
+            # Rule-file patches are read live by bot.py on every feedback, so
+            # no service restart (hot reload) is needed.  Still guarded by
+            # backup tag + tests + rollback inside merge_branch().
+            if bool(cfg.get("auto_merge", False)):
+                try:
+                    import feedback_patch_ctl as fpc
+                    merge_msg = fpc.merge_branch(
+                        branch, f"branch:{branch}", reason,
+                        trigger_reload=False)
+                    result["auto_merge"] = merge_msg
+                    if merge_msg.startswith("已合并"):
+                        result["status"] = "auto_merged"
+                    else:
+                        result["status"] = "auto_merge_failed"
+                        log("WARN", f"auto merge did not complete: {merge_msg}")
+                except Exception as exc:
+                    result["auto_merge"] = f"{type(exc).__name__}: {exc}"
+                    result["status"] = "auto_merge_failed"
+                    log("ERROR", f"auto merge failed: {result['auto_merge']}")
+
         if bool(cfg.get("auto_push", False)):
             remote = str(cfg.get("git_remote") or "origin")
             _git(worktree, ["push", "-u", remote, branch])
