@@ -1146,23 +1146,75 @@ def fetch_page_text(url, max_bytes=50000, max_chars=2000):
     return _strip_html_tags(data.decode("utf-8", "ignore"))[:max_chars]
 
 
+# owner 2026-12-08 需求 b2610129741d：竞彩/足球比分预测类问题需要更详细的赛事数据。
+# 竞彩站点（新浪竞彩、500彩票、竞彩网等）内容分散，单一来源信息不足，故这类问题
+# 用更多搜索来源 + 更长正文摘录 + 专用分节提示词；其它联网问题保持原逻辑不变。
+_ODDS_PREDICT_RE = re.compile(
+    r"(?:竞彩|竞赛足球|足球|球赛|赛事|欧冠|英超|西甲|中超|世界杯|联赛)"
+    r".{0,12}(?:比分|预测|赔率|赛程|分析|胜负)"
+    r"|(?:比分|赔率|赛程).{0,12}(?:预测|分析|竞彩|足球)"
+    r"|(?:预测|分析).{0,8}(?:比分|赛事|球赛|竞彩)",
+    re.I,
+)
+
+
+def _is_odds_prediction(question, keyword=""):
+    text = f"{question or ''} {keyword or ''}"
+    return bool(_ODDS_PREDICT_RE.search(text))
+
+
 def websearch_answer(keyword, question, extra_rules=""):
     """Search web and use LLM to produce a formatted markdown answer.
 
     extra_rules lets callers (e.g. person lookup) inject source-specific
     constraints without duplicating the search/fetch/format pipeline.
     """
-    results = search_web(keyword, count=6)
+    odds_mode = _is_odds_prediction(question, keyword)
+    results = search_web(keyword, count=8 if odds_mode else 6)
     if not results:
         return None
     context_parts = []
-    for i, r in enumerate(results[:4], 1):
+    source_n = 6 if odds_mode else 4
+    excerpt_n = 2500 if odds_mode else 1200
+    for i, r in enumerate(results[:source_n], 1):
         page_text = fetch_page_text(r["url"])
         combined = f"[来源{i}] 标题: {r['title']}\n摘要: {r['snippet']}"
         if page_text:
-            combined += f"\n正文摘录: {page_text[:1200]}"
+            combined += f"\n正文摘录: {page_text[:excerpt_n]}"
         context_parts.append(combined)
     context = "\n\n---\n\n".join(context_parts)
+    if odds_mode:
+        system = (
+            f"你是 {_active_bot_name()} 机器人，正在根据多个竞彩/体育网站（如新浪竞彩、"
+            "500彩票网、中国竞彩网、懂球帝等）的搜索结果回答群里的赛事预测问题。\n"
+            "请综合多个来源，尽可能详细地给出下面的字段；搜索结果里没有的字段"
+            "明确写『未查到』，绝不编造赔率、战绩或伤停。\n"
+            "\n"
+            "输出格式（钉钉 Markdown，用 ## 分节、**加粗**关键数据、- 列表分点）：\n"
+            "## 赛事与开赛时间\n- 对阵：主队 vs 客队｜赛事名称｜开赛时间（北京时间）\n"
+            "## 赔率\n- 胜/平/负赔率、让球盘口（如有），注明来源与更新时间\n"
+            "## 近期战绩\n- 双方近 5 场战绩（胜平负、进失球），标注主客场\n"
+            "## 伤停与阵容\n- 双方主要伤停/停赛球员（查不到就写未查到）\n"
+            "## 预测依据与比分倾向\n- 结合赔率、战绩、主客场、伤停给出预测依据；"
+            "给出 1~2 个比分倾向并说明概率判断，强调仅供参考、不构成投注建议\n"
+            "> 来源：[标题](URL)（列 2~3 条最有用的，**URL 必须逐字复制搜索结果里的真实链接，"
+            "严禁编造或用 example.com 等占位链接**）\n"
+            "\n"
+            "事实约束：只使用搜索结果真实出现的信息；不同来源数据冲突时分别标注来源；"
+            "不要改写队名、赔率数字和时间；不要输出『根据搜索结果』这类开场白。\n"
+            + (extra_rules or "")
+        )
+        answer = llm_request(
+            [
+                {"role": "system", "content": system},
+                {"role": "user", "content": f"用户问题: {question}\n\n多个来源的搜索结果:\n{context}"},
+            ],
+            max_tokens=1800,
+            temperature=0.3,
+            prefer_chain=STRONG_CHAIN or None,
+        )
+        return answer
+
     system = (
         f"你是 {_active_bot_name()} 机器人，正在根据网上搜索结果回答群里的问题。\n"
         "请基于搜索结果如实回答，不要编造；如果搜索结果不足以回答核心问题，直说不够并给出建议。\n"
