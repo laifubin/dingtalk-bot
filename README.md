@@ -25,6 +25,7 @@
 | `feedback_auto_fix.py` | 负反馈延迟自动修复巡检器 |
 | `config.example.json` | 配置模板（脱敏），复制为 `config.json` 后填写 |
 | `config.json` | 本地真实配置（含密钥，已 gitignore） |
+| `req_scanner.py` | 独立需求扫描守护进程（自动改代码、测试、合并本地 main） |
 
 ## 快速开始
 
