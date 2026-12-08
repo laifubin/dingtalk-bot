@@ -678,8 +678,9 @@ def process_one(item: Dict[str, Any], cfg: Dict[str, Any], scfg: Dict[str, Any],
         changed = git(worktree, ["status", "--porcelain"]).stdout.strip()
         if not changed:
             raise RuntimeError("补丁未产生任何文件改动")
-        bad_paths = [ln[3:].strip() for ln in changed.splitlines()
-                     if ln[3:].strip() not in files]
+        # porcelain is "XY path" (two status columns); use [2:] not [3:].
+        bad_paths = [ln[2:].strip() for ln in changed.splitlines()
+                     if ln[2:].strip() not in files]
         if bad_paths:
             raise RuntimeError(f"出现了白名单外的改动: {bad_paths}")
         run_tests(worktree, list(scfg.get("test_commands") or []))

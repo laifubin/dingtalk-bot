@@ -709,7 +709,7 @@
     "stale_processing_seconds": 600,
     "auto_merge": true,
     "auto_push": false,
-    "reload_after_merge": true,
+    "reload_after_merge": false,
     "notify_owner": true,
     "notify_open_dingtalk_id": "<填写接收通知的 openDingtalkId>",
     "note": "独立需求扫描守护进程。留空 allowed_senders 时复用 feedback_patch_ctl.admin_names。默认不推送远端。"
