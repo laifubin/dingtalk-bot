@@ -174,6 +174,21 @@ def append_jsonl(path: Path, obj: Dict[str, Any]) -> None:
         f.write(json.dumps(obj, ensure_ascii=False) + "\n")
 
 
+def load_state(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            obj = json.load(f)
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path: Path, state: Dict[str, Any]) -> None:
+    atomic_write_json(path, state)
+
+
 def atomic_write_json(path: Path, obj: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f"{path.name}.tmp.{os.getpid()}")
@@ -764,6 +779,37 @@ def process_once(cfg: Dict[str, Any], dry_run: bool = False) -> int:
     if not pending:
         return 0
     result_file = path_cfg(scfg, "result_file", "req_results.jsonl")
+
+    # delegate_to_session: this worker ONLY scans and notifies.  The actual
+    # code change is done by the WorkBuddy automation session via req_bridge.
+    # This avoids two agents editing the same repo and gives the session full
+    # context to understand cross-file requests.
+    if bool(scfg.get("delegate_to_session", False)) and not dry_run:
+        state_path = path_cfg(scfg, "delegate_state_file", "req_delegate_state.json")
+        state = load_state(state_path)
+        notified_ids = set(state.get("notified") or [])
+        new_notified: List[str] = []
+        for item in pending:
+            rid = str(item.get("id") or "")
+            if rid in notified_ids:
+                continue
+            text = str(item.get("text") or "")
+            log("INFO", f"delegating request {rid} to WorkBuddy session: {text[:60]}")
+            try:
+                notify_owner(
+                    cfg, scfg,
+                    f"【新需求待处理】{rid}\n{text[:200]}\n"
+                    f"扫描器已检测到该需求，交给 WorkBuddy 会话改代码。",
+                )
+                new_notified.append(rid)
+            except Exception as exc:
+                log("WARN", f"delegate notify failed: {type(exc).__name__}: {exc}")
+        if new_notified:
+            notified_ids.update(new_notified)
+            state["notified"] = sorted(notified_ids)[-200:]
+            save_state(state_path, state)
+        return len(new_notified)
+
     for item in pending:
         rid = str(item.get("id") or "")
         try:
