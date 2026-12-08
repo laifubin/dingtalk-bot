@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Owner-submitted dev requests from group / private chat. (v1.1)
+"""Owner-submitted dev requests from group / private chat. (v1.2)
 
 Flow:
-    群聊/私聊 `/需求 <描述>` -> append to req_requests.jsonl -> WorkBuddy
-    automation picks it up (from the separate workspace), edits code in the
-    repo, runs tests, merges locally to main (NO push), writes result back to
-    req_results.jsonl -> the chat bot can report the outcome.
+    群聊/私聊 `/需求 <描述>` -> append to req_requests.jsonl -> the standalone
+    req_scanner.py daemon picks it up, edits code in an isolated worktree,
+    runs tests, merges locally to main (NO push), writes result back to
+    req_results.jsonl -> DMs the owner.  No WorkBuddy session or automation
+    is required for this loop.
 
 Safety:
   * Only configured admins can submit (reuses feedback_patch_ctl.is_admin).
