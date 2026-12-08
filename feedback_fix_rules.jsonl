@@ -1,1 +1,2 @@
 {"kind": "auto_fix_rule", "ts": 1796720953.316479, "time": "2026-12-08 17:09:13", "source_msg_id": "msgL7hS3a+LfIp7SLxrBQn8Fg==", "category": "factual", "reason": "数据错了，没有区分性别", "keywords": ["数据错", "没有区分性别", "区分", "性别", "数据"], "advice": "涉及不同角色/性别/人群时必须逐类区分，不要混为一谈；对象不明时先确认。"}
+{"kind": "auto_fix_rule", "ts": 1796724301.2790728, "time": "2026-12-08 18:05:01", "source_msg_id": "msg/PWpH85lc452U4My+uwlHA==", "category": "general", "reason": "要从组织查找，查找我们（信息发起人所在的部门）中职位是运维且性别是女的人", "keywords": ["要从组织查找", "性别"], "advice": "涉及不同角色/性别/人群时必须逐类区分，不要混为一谈；对象不明时先确认。"}
