@@ -622,5 +622,31 @@
     "draft_file": "oa_leave_draft.json",
     "pending_file": "oa_leave_pending.json",
     "note": "私聊固定口令 /请假 <类型> <时间范围> [代理人<姓名>] [事由<文本>] [图<路径>]；先草稿后确认提交"
+  },
+  "oa_approval": {
+    "enabled": true,
+    "list_command": "/审批",
+    "approve_words": [
+      "同意",
+      "通过",
+      "批准"
+    ],
+    "reject_words": [
+      "驳回",
+      "拒绝",
+      "不同意"
+    ],
+    "admins": [],
+    "admin_names": [],
+    "notify_open_dingtalk_id": "",
+    "poll_seconds": 60,
+    "initial_delay_seconds": 20,
+    "state_file": "oa_approval_state.json",
+    "seen_file": "oa_approval_seen.json",
+    "seen_cap": 500,
+    "scope_cap": 20,
+    "max_items": 20,
+    "dry_run": false,
+    "note": "审批助手：/审批 查看待办，同意 编号 / 驳回 编号 原因 执行；仅显式回复才写操作；首次运行只建基线不通知旧审批。"
   }
 }

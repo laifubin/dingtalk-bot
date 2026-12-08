@@ -37,6 +37,7 @@ import time
 from datetime import datetime
 
 import bot as g
+import oa_approval as oa_appr
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -276,6 +277,44 @@ def is_system_message(content):
 # ---------------------------------------------------------------------------
 # three handlers
 # ---------------------------------------------------------------------------
+def handle_approval_command(event, content):
+    """Owner-only OA approval commands from a group chat.
+
+    Uses the same snapshot/action engine as private chat.  Group replies are
+    intentionally terse; no write action happens without an explicit reply.
+    """
+    if not oa_appr.ENABLED:
+        return False
+    sender = str((event or {}).get("sender") or "")
+    sender_id = str((event or {}).get("sender_open_dingtalk_id") or "")
+    if not oa_appr.is_admin(sender, sender_id):
+        return False
+    raw = g._strip_mentions(content).strip()
+    scope = sender_id or str((event or {}).get("conversation_id") or "") or "default"
+    if raw == oa_appr.LIST_CMD or raw.startswith(oa_appr.LIST_CMD + " ") \
+            or raw.startswith(oa_appr.LIST_CMD + "\t"):
+        try:
+            items = oa_appr.list_pending()
+            oa_appr.save_snapshot(scope, items)
+            g.send_webhook(oa_appr.format_list(items))
+            log("INFO", f"oa_approval list sent in group count={len(items)}")
+        except Exception as exc:
+            g.send_webhook(f"查询待审批失败：{type(exc).__name__}: {exc}")
+            log("ERROR", f"oa_approval group list failed: {exc}")
+        return True
+    action = oa_appr.parse_action(raw)
+    if action:
+        try:
+            result = oa_appr.act(scope, action, sender)
+            g.send_webhook(result)
+            log("INFO", f"oa_approval group action={action[0]} token={action[1]}")
+        except Exception as exc:
+            g.send_webhook(f"审批操作失败：{type(exc).__name__}: {exc}")
+            log("ERROR", f"oa_approval group action failed: {exc}")
+        return True
+    return False
+
+
 def handle_main_bot(event, seen):
     """The @bot-a assistant (all intents: docs, recall, quotes, ...)."""
     global _last_main_reply
@@ -574,6 +613,14 @@ def _dispatch_inner(event, seen):
             log("ERROR", f"red packet alert failed: {type(exc).__name__}: {exc}")
         if RP_SILENT_IN_GROUP:
             return
+
+    # 0.5) owner-only OA approval commands (list / approve / reject).
+    if oa_appr.ENABLED and oa_appr.is_admin(sender, sender_id):
+        try:
+            if handle_approval_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"approval command failed: {type(exc).__name__}: {exc}")
 
     # 1) genuine @bot-a -> main assistant (never auto-chat these).
     if g.is_genuine_mention(event):

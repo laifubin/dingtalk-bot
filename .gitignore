@@ -41,6 +41,8 @@ direct_reply_state.json
 direct_seen.json
 group_chat_state.json
 private_recall_scan_seen.json
+oa_approval_state.json
+oa_approval_seen.json
 seen.json
 text2image_state.json
 video_state.json

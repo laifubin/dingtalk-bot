@@ -23,6 +23,7 @@ from datetime import datetime
 
 import bot as g  # reuse CFG and the free-model-first LLM chain
 import oa_leave as ol  # owner self-chat: /请假 OA flow (draft + confirm)
+import oa_approval as oa_appr  # owner self-chat: pending approval list / approve / reject
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1134,6 +1135,45 @@ def with_tag(text):
     return f"{TAG}\n{text}" if TAG else text
 
 
+def handle_approval_command(event, content):
+    """Owner self-chat: /审批 list, then 同意/驳回 by item number.
+
+    Read-only listing is allowed for the owner only.  Approve/reject requires
+    an explicit reply AND a freshly saved snapshot, so a bare number in normal
+    chat can never trigger an OA write action.
+    """
+    if not oa_appr.ENABLED:
+        return False
+    sender = str((event or {}).get("sender") or "")
+    sender_id = str((event or {}).get("sender_open_dingtalk_id") or "")
+    if not oa_appr.is_admin(sender, sender_id):
+        return False
+    raw = str(content or "").strip()
+    scope = sender_id or SELF_ID
+    if raw == oa_appr.LIST_CMD or raw.startswith(oa_appr.LIST_CMD + " ") \
+            or raw.startswith(oa_appr.LIST_CMD + "\t"):
+        try:
+            items = oa_appr.list_pending()
+            oa_appr.save_snapshot(scope, items)
+            send_dm(with_tag(oa_appr.format_list(items)), SELF_ID)
+            log("INFO", f"oa_approval list sent count={len(items)}")
+        except Exception as exc:
+            send_dm(with_tag(f"查询待审批失败：{type(exc).__name__}: {exc}"), SELF_ID)
+            log("ERROR", f"oa_approval list failed: {exc}")
+        return True
+    action = oa_appr.parse_action(raw)
+    if action:
+        try:
+            result = oa_appr.act(scope, action, sender)
+            send_dm(with_tag(result), SELF_ID)
+            log("INFO", f"oa_approval action={action[0]} token={action[1]}")
+        except Exception as exc:
+            send_dm(with_tag(f"审批操作失败：{type(exc).__name__}: {exc}"), SELF_ID)
+            log("ERROR", f"oa_approval action failed: {exc}")
+        return True
+    return False
+
+
 def handle_leave_command(event, content):
     """Owner self-chat: `/请假 ...` draft, then `确认` to submit.
 
@@ -1299,6 +1339,12 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"unread command failed: {type(exc).__name__}: {exc}")
+        # /审批 与 同意/驳回：仅管理员，显式操作
+        try:
+            if handle_approval_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"approval command failed: {type(exc).__name__}: {exc}")
         # /请假 ... 私聊创建 OA（草稿 + 确认两步）
         try:
             if handle_leave_command(event, content):
@@ -1454,6 +1500,10 @@ def main():
         log("INFO", f"private_recall_scan enabled interval={SCAN_INTERVAL:.0f}s "
                     f"grace={SCAN_GRACE:.0f}s lookback={SCAN_LOOKBACK / 3600:.0f}h "
                     f"(read-only local-log diff)")
+
+    # 新审批私聊通知：首次运行只建基线，不把已有测试流程当成新单。
+    oa_appr.start_watcher(
+        lambda text: send_dm(text, oa_appr.NOTIFY_ID or SELF_ID))
 
     # 监听自愈: dws 进程或共享事件总线挂掉时立刻重建连接, 而不是整个服务静默死掉。
     failures = 0
