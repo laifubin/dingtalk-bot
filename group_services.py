@@ -40,6 +40,7 @@ import bot as g
 import oa_approval as oa_appr
 import feedback_patch_ctl as fpc  # owner-only feedback patch review/merge + hot reload
 import dev_request as dreq  # owner-only dev-request queue (/需求)
+import forward_msg as fwd  # owner-only chat forwarding (/转发给 /转发到)
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -348,6 +349,22 @@ def handle_dev_request_command(event, content):
     except Exception as exc:
         g.send_webhook(f"需求提交失败：{type(exc).__name__}: {exc}")
         log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
+        return True
+
+
+def handle_forward_command(event, content):
+    """Owner-only chat forwarding (/转发给 /转发到) from a group chat."""
+    try:
+        return fwd.handle_command(
+            str((event or {}).get("sender") or ""),
+            str((event or {}).get("sender_open_dingtalk_id") or ""),
+            event,
+            g._strip_mentions(content).strip(),
+            lambda text: g.send_webhook(text),
+        )
+    except Exception as exc:
+        g.send_webhook(f"转发失败：{type(exc).__name__}: {exc}")
+        log("ERROR", f"forward command failed: {type(exc).__name__}: {exc}")
         return True
 
 
@@ -675,6 +692,14 @@ def _dispatch_inner(event, seen):
                 return
         except Exception as exc:
             log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
+
+    # 0.8) owner-only chat forwarding (/转发给 /转发到), quoted message supported.
+    if fwd.is_admin(sender, sender_id):
+        try:
+            if handle_forward_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"forward command failed: {type(exc).__name__}: {exc}")
 
     # 1) genuine @bot-a -> main assistant (never auto-chat these).
     if g.is_genuine_mention(event):

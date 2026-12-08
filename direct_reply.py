@@ -26,6 +26,7 @@ import oa_leave as ol  # owner self-chat: /请假 OA flow (draft + confirm)
 import oa_approval as oa_appr  # owner self-chat: pending approval list / approve / reject
 import feedback_patch_ctl as fpc  # owner self-chat: review/merge feedback patches + hot reload
 import dev_request as dreq  # owner self-chat: /需求 dev-request queue
+import forward_msg as fwd  # owner self-chat: /转发给 /转发到 chat forwarding
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1207,6 +1208,22 @@ def handle_dev_request_command(event, content):
         return True
 
 
+def handle_forward_command(event, content):
+    """Owner self-chat: /转发给 /转发到, quoted message forwarded verbatim."""
+    try:
+        return fwd.handle_command(
+            event.get("sender", ""),
+            event.get("sender_open_dingtalk_id", ""),
+            event,
+            content,
+            lambda text: send_dm(with_tag(text), SELF_ID),
+        )
+    except Exception as exc:
+        send_dm(with_tag(f"转发失败：{type(exc).__name__}: {exc}"), SELF_ID)
+        log("ERROR", f"forward command failed: {exc}")
+        return True
+
+
 def handle_leave_command(event, content):
     """Owner self-chat: `/请假 ...` draft, then `确认` to submit.
 
@@ -1390,6 +1407,12 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
+        # /转发给 /转发到 ... 转发聊天消息给个人或群聊（可引用消息）
+        try:
+            if handle_forward_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"forward command failed: {type(exc).__name__}: {exc}")
         # /请假 ... 私聊创建 OA（草稿 + 确认两步）
         try:
             if handle_leave_command(event, content):

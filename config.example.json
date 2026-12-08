@@ -671,6 +671,16 @@
     "result_file": "req_results.jsonl",
     "note": "管理员在群聊/私聊发 /需求 <描述> 提交开发任务，机器人写入队列并回 ACK。独立扫描守护进程自动接单：改代码→跑测试→合并本地 main（不推送）→回写结果。/需求状态 <单号> 查进度，/需求列表 看排队。"
   },
+  "forward": {
+    "enabled": true,
+    "admins_only": true,
+    "to_person_command": "/转发给",
+    "to_group_command": "/转发到",
+    "max_chars": 2000,
+    "include_header": true,
+    "header_template": "【{sender} 转发】",
+    "note": "管理员在群聊/私聊发 /转发给 <姓名> [内容] 或 /转发到 <群名> [内容]；不写内容则转发引用的那条消息。目标姓名/群名由 dws --user-query/--chat-query 唯一解析，源码不写真实姓名群名。"
+  },
   "req_scanner": {
     "enabled": false,
     "poll_seconds": 15,
