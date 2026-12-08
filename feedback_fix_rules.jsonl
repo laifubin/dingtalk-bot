@@ -1,0 +1,1 @@
+{"kind": "auto_fix_rule", "ts": 1796720953.316479, "time": "2026-12-08 17:09:13", "source_msg_id": "msgL7hS3a+LfIp7SLxrBQn8Fg==", "category": "factual", "reason": "数据错了，没有区分性别", "keywords": ["数据错", "没有区分性别", "区分", "性别", "数据"], "advice": "涉及不同角色/性别/人群时必须逐类区分，不要混为一谈；对象不明时先确认。"}
