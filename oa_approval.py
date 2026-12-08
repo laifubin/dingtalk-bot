@@ -51,9 +51,12 @@ NOTIFY_ID = str(AP.get("notify_open_dingtalk_id") or SELF_ID).strip()
 
 _CN_DIGITS = {"零": 0, "一": 1, "二": 2, "两": 2, "三": 3, "四": 4,
               "五": 5, "六": 6, "七": 7, "八": 8, "九": 9}
+# The unit suffix (号/条/项) is ONLY consumed when it is a standalone token.
+# Otherwise "驳回 1 项目紧急请勿休假" would lose the leading 项 of 项目.
 _ACTION_RE = re.compile(
     r"^\s*(" + "|".join(re.escape(w) for w in (APPROVE_WORDS + REJECT_WORDS))
-    + r")\s*(?:第)?\s*([0-9０-９一二三四五六七八九十]+)?\s*(?:号|条|项)?\s*(.*)$"
+    + r")\s*(?:第)?\s*([0-9０-９一二三四五六七八九十]+)?\s*"
+      r"(?:(?:号|条|项)(?=\s|$))?\s*(.*)$"
 )
 
 
