@@ -13,6 +13,9 @@ feedback_auto_fix.log
 feedback_auto_fix_patches/
 feedback_auto_fix_candidates.jsonl
 feedback_auto_fix_worktrees/
+feedback_patch_ctl_state.json
+hot_reload.log
+service_pids.json
 companion_state.json
 companion_seen.json
 group_chat_seen.json
