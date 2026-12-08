@@ -45,6 +45,9 @@ python -u direct_reply.py
 
 # 5. 启动负反馈自动修复巡检（可选）
 python -u feedback_auto_fix.py --daemon
+
+# 6. 启动独立需求扫描守护进程（可选，自动处理 /需求 队列）
+python -u req_scanner.py --daemon
 ```
 
 > 依赖钉钉 dws CLI（`dws event +listen-im`、`chat`、`oa` 等命令）及对应权限。
@@ -54,7 +57,8 @@ python -u feedback_auto_fix.py --daemon
 - 复制 `config.example.json` → `config.json` 后填写真实值；`config.json` 含密钥，已在 `.gitignore` 中排除，**不要提交**。
 - 机器人名、管理员姓名、群名等身份信息全部由 `identity` / `bots` / `query_whitelist` 等配置驱动，源码中没有真实名称；不填 `identity` 时程序会从既有白名单自动回退。
 - `dify.merged_text_workflow=true` 时所有文本生成子模块统一走 `dify.text_analyst` 应用。
-- `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=120`（2 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
+- `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=60`（1 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
+- `req_scanner` 段控制独立需求扫描器：管理员在群聊/私聊 `/需求 <描述>` 后由守护进程自动改代码→测试→合并本地 `main`（`auto_push=false`，不推送），`allowed_files` 限制可改文件，`allowed_senders` 限制提交人，`reload_after_merge` 默认关闭（代码改动需手动重启服务才生效）。可用 `python req_scanner.py --status` 查看队列状态。
 - 配置支持热重载，修改 `config.json` 后无需重启服务。
 
 ## 安全
