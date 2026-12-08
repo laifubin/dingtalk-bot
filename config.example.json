@@ -713,5 +713,11 @@
     "notify_owner": true,
     "notify_open_dingtalk_id": "<填写接收通知的 openDingtalkId>",
     "note": "独立需求扫描守护进程。留空 allowed_senders 时复用 feedback_patch_ctl.admin_names。默认不推送远端。"
+  },
+  "unified_workers": {
+    "enabled": true,
+    "feedback_auto_fix": true,
+    "req_scanner": true,
+    "note": "巡检器与需求扫描作为 daemon 线程并入群聊进程；私聊服务保持独立。"
   }
 }

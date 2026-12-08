@@ -50,6 +50,40 @@ import direct_reply as dr
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG = g.CFG
 GROUP_ID = CFG["conversation_id"]
+
+# --- unified background workers -----------------------------------------
+# owner 2026-12-08：巡检器（负反馈自动修复）+ 需求扫描并入本进程，
+# 重启群聊一次即全部加载最新代码。私聊服务保持独立进程（all-direct 订阅）。
+def _start_unified_workers():
+    uw = CFG.get("unified_workers") or {}
+    if not bool(uw.get("enabled", True)):
+        log("INFO", "unified workers disabled")
+        return
+
+    def _fixer_worker():
+        try:
+            import feedback_auto_fix as faf
+            faf.daemon(faf.fix_cfg(faf.load_config()))
+        except Exception as exc:
+            log("ERROR", f"unified fixer worker crashed: "
+                         f"{type(exc).__name__}: {exc}")
+
+    def _scanner_worker():
+        try:
+            import req_scanner as rscan
+            rscan.daemon()   # 自带端口锁，防止独立实例重复处理
+        except Exception as exc:
+            log("ERROR", f"unified req-scanner worker crashed: "
+                         f"{type(exc).__name__}: {exc}")
+
+    if bool(uw.get("feedback_auto_fix", True)):
+        threading.Thread(target=_fixer_worker, daemon=True,
+                         name="unified-fixer").start()
+        log("INFO", "unified worker started: feedback_auto_fix")
+    if bool(uw.get("req_scanner", True)):
+        threading.Thread(target=_scanner_worker, daemon=True,
+                         name="unified-req-scanner").start()
+        log("INFO", "unified worker started: req_scanner")
 # owner 2026-12-04：多群多机器人——两个实例各管一个群。
 GROUP_IDS = {
     str(b.get("conversation_id") or "").strip(): b
@@ -754,6 +788,7 @@ def main():
         log("INFO", "jenkins build monitor started")
 
     g.start_housekeeping()
+    _start_unified_workers()
     failures = 0
     while _running:
         started = time.time()
