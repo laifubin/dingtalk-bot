@@ -303,7 +303,8 @@ def create_github_pr(cfg: Dict[str, Any], repo: Path, branch: str,
 
 
 def try_git_workflow(cfg: Dict[str, Any], patch_file: Path,
-                     rules_path: Path, title: str, body: str) -> Dict[str, Any]:
+                     rules_path: Path, title: str, body: str,
+                     reason: str = "") -> Dict[str, Any]:
     repo_raw = str(cfg.get("repo_path") or "").strip()
     if not repo_raw:
         return {"status": "candidate_only", "detail": "repo_path 未配置"}
@@ -457,7 +458,8 @@ def process_one(key: str, item: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str
         f"- 改进建议：{advice}\n"
         f"- 来源消息：{item.get('message_id') or key}\n"
     )
-    workflow = try_git_workflow(cfg, patch_file, rules_path, title, body)
+    workflow = try_git_workflow(cfg, patch_file, rules_path, title, body,
+                                reason=reason)
     candidate["git"] = workflow
     candidate["status"] = workflow.get("status") or "candidate"
     append_jsonl(candidates_path, candidate)
