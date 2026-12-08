@@ -1,0 +1,71 @@
+# dingtalk-bot-open
+
+钉钉群聊 / 私聊智能机器人开源版：意图分类、Jenkins/GitLab 运维、OA 请假、Dify 工作流、反馈自进化。
+
+> 本仓库为**脱敏开源版**，不含任何 webhook、secret、api_key、cookie、token 或真实聊天数据。
+> 内部闭源版本另行维护，配置模板见 `config.example.json`。
+
+## 功能
+
+- **群聊机器人**：`@bot-a` / `@bot-b` 多机器人、多群路由，支持代聊、陪聊（按群开关）。
+- **运维**：Jenkins 构建触发/状态/失败日志/修复建议；GitLab MR 合并与多分支构建（`src>dev&test build`）。
+- **OA**：私聊 `/请假` 固定口令，草稿 + 确认两步提交，支持代理人、图片、工作时间自动算时长。
+- **Dify 集成**：意图分类、网页助手、7 模式合并版 `text-analyst`、陪聊/代聊 `conversation-agent`。
+- **自进化**：群聊记忆沉淀、负反馈 `0 / 0+理由` 改进机制、延迟 2 分钟自动生成修复候选分支。
+- **其他**：网页抓取（curl 回退）、消息检索与归纳、@ 人、红包提醒、撤回监听等。
+
+## 目录
+
+| 文件 | 说明 |
+|---|---|
+| `bot.py` | 主逻辑：Dify 客户端、意图分类、Jenkins/GitLab、网页、反馈、自进化 |
+| `group_services.py` | 群聊监听与事件分发（dws event +listen-im） |
+| `direct_reply.py` | 私聊监听与 OA 请假入口 |
+| `oa_leave.py` | OA 请假模块（口令解析、时间换算、草稿/提交） |
+| `feedback_auto_fix.py` | 负反馈延迟自动修复巡检器 |
+| `config.example.json` | 配置模板（脱敏），复制为 `config.json` 后填写 |
+| `config.json` | 本地真实配置（含密钥，已 gitignore） |
+
+## 快速开始
+
+```bash
+# 1. 安装依赖（按需）
+pip install requests pyyaml
+
+# 2. 准备配置
+cp config.example.json config.json
+# 编辑 config.json，填写 webhook、secret、api_key、cookie 等
+
+# 3. 启动群聊服务
+python -u group_services.py
+
+# 4. 启动私聊服务
+python -u direct_reply.py
+
+# 5. 启动负反馈自动修复巡检（可选）
+python -u feedback_auto_fix.py --daemon
+```
+
+> 依赖钉钉 dws CLI（`dws event +listen-im`、`chat`、`oa` 等命令）及对应权限。
+
+## 配置说明
+
+- 复制 `config.example.json` → `config.json` 后填写真实值；`config.json` 含密钥，已在 `.gitignore` 中排除，**不要提交**。
+- 机器人名、管理员姓名、群名等身份信息全部由 `identity` / `bots` / `query_whitelist` 等配置驱动，源码中没有真实名称；不填 `identity` 时程序会从既有白名单自动回退。
+- `dify.merged_text_workflow=true` 时所有文本生成子模块统一走 `dify.text_analyst` 应用。
+- `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=120`（2 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
+- 配置支持热重载，修改 `config.json` 后无需重启服务。
+
+## 安全
+
+- 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。
+- 提交前请确认没有把 webhook、secret、api_key、cookie、token 等写进仓库。
+
+## Git 工作流
+
+```bash
+git status -sb
+git log --oneline -5
+```
+
+负反馈自动修复会在隔离 worktree 中生成 `auto-feedback/*` 分支，默认不 push、不建 PR、不合并。

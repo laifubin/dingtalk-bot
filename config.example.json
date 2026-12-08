@@ -1,0 +1,626 @@
+{
+  "conversation_id": "<填写>",
+  "group_name": "示例群聊",
+  "identity": {
+    "note": "源码不含任何真实机器人名/人名/群名；所有身份从这里或既有白名单字段读取。真实 config.json 可不填，程序会回退到 bots / query_whitelist / personal_info.web_search_denied_persons。",
+    "bot_name": "assistant-a",
+    "bot_names": [
+      "assistant-a",
+      "assistant-b"
+    ],
+    "default_bot_name": "assistant-a",
+    "mention_tokens": [
+      "@assistant-a",
+      "@assistant-b"
+    ],
+    "owner_name": "<填写管理员姓名>"
+  },
+  "webhook": "",
+  "secret": "",
+  "llm": {
+    "url": "https://openrouter.ai/api/v1/chat/completions",
+    "api_key": "",
+    "model": "baidu/ernie-5.5-flash-preview:free",
+    "strong_chain": [
+      "deepseek/deepseek-chat",
+      "xiaomi/mimo-v2.6-flash-mopd",
+      "deepseek/deepseek-v4.1-flash"
+    ],
+    "model_chain": [
+      "baidu/ernie-5.5-flash-preview:free",
+      "liquid/lfm-3-1.7b:free",
+      "nvidia/nemotron-3.5-lightning:free",
+      "deepseek/deepseek-chat",
+      "xiaomi/mimo-v2.6-flash-mopd",
+      "google/gemma-3-27b-it",
+      "openrouter/auto-code",
+      "tencent/hy4-flash"
+    ],
+    "intent_model": {
+      "enabled": true,
+      "model_chain": [
+        "deepseek/deepseek-v4.1-flash",
+        "deepseek/deepseek-chat"
+      ],
+      "note": "意图分析专用链：多条消息关联/指代消解用长上下文强推理模型；失败兜底回原 llm.model_chain"
+    },
+    "max_tokens": 900,
+    "temperature": 0.7,
+    "classify_max_tokens": 1200,
+    "summarize_max_tokens": 1200,
+    "style_summarize_max_tokens": 900,
+    "model_cooldown_seconds": 3600,
+    "transient_cooldown_seconds": 30,
+    "rate_limit_cooldown_seconds": 7200,
+    "request_timeout_seconds": 25
+  },
+  "intent_context": {
+    "enabled": true,
+    "recent_messages": 10,
+    "max_chars": 6000,
+    "history_timeout_seconds": 20,
+    "resolve_references": true,
+    "topic_threading": true,
+    "topic_fetch_messages": 60,
+    "confidence_gate": true,
+    "confidence_threshold": 0.5,
+    "exclude_bot_messages": true,
+    "two_stage": true,
+    "intent_words_max_chars": 160,
+    "low_conf_reasoning": false,
+    "low_conf_reasoning_min_gain": 0.15,
+    "low_conf_rewrite_max_tokens": 200
+  },
+  "vision": {
+    "model_chain": [
+      "nvidia/nemotron-3.5-super-vl:free",
+      "google/gemma-4-26b-a4b-it:free",
+      "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free",
+      "meta-llama/llama-4-scout",
+      "qwen/qwen3.7-flash",
+      "google/gemma-3-27b-it",
+      "qwen/qwen3-vl-8b-instruct"
+    ],
+    "max_tokens": 1500,
+    "temperature": 0.2,
+    "timeout_seconds": 60,
+    "downscale": 1024,
+    "rate_limit_cooldown_seconds": 7200,
+    "model_cooldown_seconds": 3600,
+    "transient_cooldown_seconds": 30
+  },
+  "bot_senders": [
+    "bot-a",
+    "<填写钉钉ID>"
+  ],
+  "query_whitelist": [
+    "<填写钉钉ID>",
+    "管理员"
+  ],
+  "query": {
+    "message_web_fallback": true,
+    "allow_all_members": true,
+    "max_messages": 60,
+    "max_files": 5,
+    "default_days": 30,
+    "max_days": 365,
+    "search_timeout_seconds": 40,
+    "style_scan_max": 500,
+    "style_sample_count": 60,
+    "style_sample_chars": 10000,
+    "style_search_timeout_seconds": 90,
+    "style_min_samples": 8,
+    "style_cross_scopes": [
+      "other_groups",
+      "p2p"
+    ],
+    "style_cross_always": false
+  },
+  "image": {
+    "sources": [
+      "baidu",
+      "bing"
+    ],
+    "search_timeout_seconds": 25,
+    "default_count": 1,
+    "max_count": 5
+  },
+  "text2image": {
+    "enabled": true,
+    "provider": "zhipu",
+    "api_key": "",
+    "url": "https://open.bigmodel.cn/api/paas/v4/images/generations",
+    "model": "cogview-3-flash",
+    "size": "1024x1024",
+    "daily_limit": 20,
+    "timeout_seconds": 90,
+    "state_file": "text2image_state.json"
+  },
+  "direct_reply": {
+    "self_open_dingtalk_id": "<填写钉钉ID>",
+    "enable_command": "/开启私聊自动回复",
+    "disable_command": "/关闭私聊自动回复",
+    "enable_person_pattern": "/开启{name}私聊自动回复",
+    "disable_person_pattern": "/关闭{name}私聊自动回复",
+    "clear_person_pattern": "/取消{name}私聊自动回复",
+    "list_persons_command": "/私聊自动回复名单",
+    "per_person_state_file": "direct_reply_persons.json",
+    "tag": "",
+    "default_enabled": false,
+    "reply_cooldown_seconds": 10,
+    "max_reply_chars": 300,
+    "seen_cap": 300
+  },
+  "group_chat": {
+    "enable_command": "/开启滴滴代聊",
+    "disable_command": "/关闭滴滴代聊",
+    "self_open_dingtalk_id": "<填写钉钉ID>",
+    "default_enabled": false,
+    "per_user_cooldown_seconds": 30,
+    "min_reply_interval_seconds": 3,
+    "max_reply_chars": 100,
+    "seen_cap": 300
+  },
+  "red_packet_alert": {
+    "enabled": true,
+    "pattern": "^\\[红包\\]",
+    "notify_in_group": true,
+    "silent_in_group": true,
+    "note": "检测到群红包后由机器人在群内发通知；不再私聊推送。PC 端无领取入口，提示手机钉钉领取"
+  },
+  "send": {
+    "mode": "webhook",
+    "robot_code": "",
+    "recall_keys_file": "recall_keys.json",
+    "recall_keys_cap": 500,
+    "timeout_seconds": 30,
+    "fallback_to_webhook": false
+  },
+  "companion": {
+    "enable_command": "/开启陪聊服务",
+    "disable_command": "/关闭陪聊服务",
+    "commands_admins_only": false,
+    "default_enabled": false,
+    "per_user_cooldown_seconds": 6,
+    "min_reply_interval_seconds": 3,
+    "max_reply_chars": 80,
+    "state_file": "companion_state.json",
+    "seen_file": "companion_seen.json",
+    "seen_cap": 300,
+    "context_enabled": true,
+    "context_messages": 30,
+    "exclude_bot_messages": false,
+    "context_max_chars": 6000,
+    "context_timeout_seconds": 20,
+    "two_stage": true
+  },
+  "personal_info": {
+    "org_admins_only": false,
+    "web_fallback": true,
+    "org_first": true,
+    "web_search_denied_persons": [
+      "<填写管理员姓名>",
+      "<填写英文名>"
+    ],
+    "max_candidates": 8,
+    "max_dept_members": 30
+  },
+  "chat": {
+    "rag_enabled": true,
+    "rag_days": 7
+  },
+  "recall": {
+    "admins_only": true,
+    "max_per_batch": 50,
+    "max_list_items": 10,
+    "try_plain_recall_once": true,
+    "correction_text": "更正说明：此前 bot-a 的部分回复存在不准确或未执行到位的情况（文档查找、个人信息查询、引用指令执行、消息撤回等），相关逻辑已修复，请以最新回复为准。由此造成的打扰抱歉～"
+  },
+  "mention_token": "@bot-a",
+  "at": {
+    "at_requester_on_reply": true,
+    "specified_person_admins_only": true,
+    "max_at_per_message": 5
+  },
+  "relay": {
+    "enabled": true,
+    "admins_only": false,
+    "bots": [
+      {
+        "name": "助手A",
+        "aliases": [
+          "助手A",
+          "小助手",
+          "智能助手"
+        ],
+        "open_dingtalk_id": "<填写钉钉ID>",
+        "open_bot_id": "<填写机器人ID>"
+      },
+      {
+        "name": "助手B",
+        "aliases": [
+          "助手B",
+          "助手B2",
+          "助手B3",
+          "小钉",
+          "AI钉"
+        ],
+        "open_dingtalk_id": "<填写钉钉ID>",
+        "open_bot_id": "<填写机器人ID>"
+      },
+      {
+        "name": "助手C",
+        "aliases": [
+          "助手C",
+          "监控小能手",
+          "前端监控"
+        ],
+        "open_dingtalk_id": "<填写钉钉ID>",
+        "open_bot_id": "<填写机器人ID>"
+      }
+    ],
+    "default_task": "起来干活啦～",
+    "note_template": "（{sender} 让 bot-a 来叫你）",
+    "max_task_chars": 300,
+    "cooldown_seconds": 20,
+    "raw_forward": {
+      "enabled": true,
+      "default_mode": "refined",
+      "triggers": [
+        "原封不动",
+        "原封转发",
+        "原话转发",
+        "原文转发",
+        "原样转发",
+        "一字不改",
+        "一字不差",
+        "原原本本",
+        "照原话",
+        "按原话",
+        "照原文",
+        "按原文",
+        "照搬",
+        "直接转发",
+        "原样发",
+        "原样转",
+        "原封",
+        "原话",
+        "原样",
+        "原文",
+        "不要改",
+        "别改",
+        "不要提炼",
+        "别总结",
+        "不要改写",
+        "别改写"
+      ],
+      "refined_triggers": [
+        "提炼",
+        "精简",
+        "概括一下",
+        "总结一下再发",
+        "只发任务",
+        "帮我整理下"
+      ],
+      "prefer_quoted": true,
+      "include_note": false,
+      "include_at_prefix": true,
+      "note_template": "\n（{sender} 让 bot-a 原封转发）",
+      "max_chars": 2000
+    }
+  },
+  "seen_cap": 500,
+  "min_reply_interval_seconds": 1.0,
+  "listener_idle_restart_seconds": 900,
+  "recall_monitor": {
+    "enabled": true,
+    "group_id": "",
+    "target_open_dingtalk_id": "",
+    "archive_file": "message_archive.jsonl",
+    "records_file": "recall_records.jsonl",
+    "archive_max_lines": 5000,
+    "max_text_chars": 2000,
+    "dedup_seconds": 60,
+    "api_lookup": true,
+    "notify_unknown": true,
+    "include_self_recalls": false,
+    "skip_self_recalls": true
+  },
+  "unread_fetch": {
+    "enabled": true,
+    "max_messages": 50,
+    "max_chars": 3000,
+    "unread_list_count": 50,
+    "note": "只读链路：list-unread-conversations + +chat-messages；禁止任何标记已读/写状态操作"
+  },
+  "private_recall_scan": {
+    "enabled": true,
+    "interval_seconds": 60,
+    "initial_delay_seconds": 20,
+    "grace_seconds": 90,
+    "lookback_hours": 48,
+    "max_items": 200,
+    "min_list_rows": 1,
+    "api_confirm": true,
+    "notify_unknown": true,
+    "note": "单聊撤回：对比 message_archive.jsonl(本地归档) 与 +chat-messages(只读会话列表)；缺失且消息足够老 => 判定撤回，+messages-mget 二次确认。不改未读标记，不新增订阅。"
+  },
+  "recall_media": {
+    "enabled": true,
+    "max_images": 6,
+    "note": "撤回记录附真实图片：提取 [图片消息](mediaId=@x) 并经 bot.download_media 下载，用 --markdown 内联本地图片富文本发送；失败降级纯文本。"
+  },
+  "video": {
+    "enabled": true,
+    "provider": "zhipu",
+    "api_key": "",
+    "url": "https://open.bigmodel.cn/api/paas/v4/videos/generations",
+    "result_url": "https://open.bigmodel.cn/api/paas/v4/async-result/{id}",
+    "model": "cogvideox-flash",
+    "size": "1280x960",
+    "fps": 30,
+    "timeout_seconds": 60,
+    "poll_interval_seconds": 5,
+    "max_poll_seconds": 180,
+    "daily_limit": 5,
+    "max_prompt_chars": 512,
+    "state_file": "video_state.json",
+    "link_only": true,
+    "fallback": {
+      "enabled": false,
+      "provider": "openrouter",
+      "model": "bytedance/seedance-2.0-mini",
+      "api_key": "",
+      "url": "https://openrouter.ai/api/v1/videos",
+      "daily_limit": 2,
+      "duration": 10,
+      "max_duration": 15,
+      "max_prompt_chars": 512,
+      "resolution": "720p",
+      "aspect_ratio": "16:9",
+      "generate_audio": false,
+      "timeout_seconds": 60,
+      "poll_interval_seconds": 5,
+      "max_poll_seconds": 300,
+      "state_file": "video_paid_state.json"
+    }
+  },
+  "jenkins": {
+    "enabled": true,
+    "base_url": "https://jenkins.example.com.net",
+    "job": "test.example_repo",
+    "cookie": "",
+    "allow_trigger": true,
+    "monitor_enabled": false,
+    "notify_on_start": true,
+    "allow_all_trigger": true,
+    "monitor_interval_seconds": 30,
+    "timeout_seconds": 30,
+    "state_file": "jenkins_state.json",
+    "jobs": [
+      "test.example_repo",
+      "dev.example_repo"
+    ],
+    "default_job": "test.example_repo",
+    "follow_interval_seconds": 10,
+    "follow_timeout_seconds": 1800
+  },
+  "gitlab": {
+    "enabled": true,
+    "base_url": "https://gitlab.example.com.net",
+    "project": "example_repo/example_repo",
+    "cookie": "",
+    "all_branches": true,
+    "doc_ref": "test",
+    "doc_query": true,
+    "max_pages": 12,
+    "max_commits_for_llm": 300,
+    "author_aliases": {
+      "管理员": [
+        "admin",
+        "管理员"
+      ],
+      "李四": [
+        "<填写花名>"
+      ]
+    },
+    "timeout_seconds": 30,
+    "merge": {
+      "enabled": true,
+      "allow_all_members": true,
+      "merge_retries": 2,
+      "branch_job_map": {
+        "dev": "dev.example_repo",
+        "test": "test.example_repo"
+      },
+      "note": "指令 '分支1>分支2 [构建]'：创建MR合并分支1到分支2，先检查两分支差异；创建MR后轮询 detailed_merge_status 等待GitLab异步检查完成（checking/preparing/unchecked 时最多等待30秒），避免检查未完成时合并返回422 Branch cannot be merged；无冲突则合并任何分支；带构建时仅dev/test按branch_job_map触发Jenkins。",
+      "merge_status_timeout": 30,
+      "merge_status_interval": 2
+    }
+  },
+  "bots": [
+    {
+      "name": "bot-a",
+      "conversation_id": "<填写>",
+      "group_name": "示例群聊",
+      "webhook": "",
+      "secret": "",
+      "mention_token": "@bot-a"
+    },
+    {
+      "name": "bot-b",
+      "conversation_id": "<填写>",
+      "group_name": "示例群聊B",
+      "webhook": "",
+      "secret": "",
+      "mention_token": "@bot-b"
+    }
+  ],
+  "self_memory": {
+    "enabled": true,
+    "state_file": "self_memory.jsonl",
+    "max_items": 500,
+    "top_k": 4,
+    "note": "自我进化记忆：从群聊消息沉淀公共约定/流程/术语/事实，回答时按关键词注入；排除敏感与指令性内容，管理员可用 /记忆 查看、/忘记 关键词 删除"
+  },
+  "reply_feedback": {
+    "enabled": true,
+    "ledger_file": "reply_feedback.jsonl",
+    "extra_rules_file": "feedback_fix_rules.jsonl",
+    "window_seconds": 60,
+    "max_items": 1000,
+    "context_top_k": 5,
+    "context_days": 7,
+    "ack_on_feedback": true,
+    "feedback_admins_only": true,
+    "ack_template": "收到，已记下这次问题：{category}。下次我会{advice}",
+    "note": "反馈改进：用户在机器人回复后发『0』或『0+理由』即判定上一条回复有误，自动分类（准确性/理解偏差/表达不清/执行错误/语气态度）并落盘改进点；后续回复按群注入最近纠正，避免重复同类错误。/反馈统计 查看效果。"
+  },
+  "feedback_auto_fix": {
+    "enabled": true,
+    "delay_seconds": 120,
+    "poll_seconds": 30,
+    "ledger_file": "reply_feedback.jsonl",
+    "state_file": "feedback_auto_fix_state.json",
+    "rules_file": "feedback_fix_rules.jsonl",
+    "patch_dir": "feedback_auto_fix_patches",
+    "allowed_senders": [
+      "管理员"
+    ],
+    "max_feedbacks_per_run": 3,
+    "repo_path": ".",
+    "base_branch": "main",
+    "branch_prefix": "auto-feedback/",
+    "worktree_dir": "feedback_auto_fix_worktrees",
+    "git_remote": "origin",
+    "github_repo": "",
+    "github_token": "",
+    "auto_commit": true,
+    "auto_push": false,
+    "create_pr": false,
+    "pr_provider": "github",
+    "test_commands": [
+      "python -m py_compile bot.py",
+      "python -m py_compile feedback_auto_fix.py"
+    ],
+    "note": "新 0 负反馈后延迟 5 分钟生成修复候选（reason-specific feedback_fix_rules.jsonl 规则 + patch），默认只本地候选、不推送、不建 PR。配置好 repo_path 和远端后，再把 auto_push/create_pr 改为 true 开启半自动建 PR；任何情况下都不自动合并。"
+  },
+  "web_fetch": {
+    "curl_fallback": true,
+    "note": "抓取网页时 urllib 被拦截或返回空内容，自动回退 curl -L --compressed（owner 2026-12-05）"
+  },
+  "dify": {
+    "enabled": true,
+    "base_url": "https://api.dify.ai/v1",
+    "api_key": "",
+    "dataset_id": "<填写>",
+    "workflow_id": "",
+    "timeout": 20,
+    "reranking": false,
+    "note": "Dify 能力后端。base_url 填服务根地址（如 http://localhost），客户端自动补 /v1；填好 api_key 后 enabled=true。classify_backend 设 dify 可将意图分类切到 Dify（失败自动回退本地 LLM），local 保持现状。全部字段热重载自动生效。",
+    "classify_backend": "dify",
+    "classify_conversation_id": "",
+    "merged_text_workflow": true,
+    "merged_text_workflow_note": "已启用 7 模式合并版：低置信度补全、Jenkins 诊断、ERP 源码分析/文档问答统一走 dify.text_analyst 应用。若需回退旧独立应用，改为 false 并确保对应子应用 Key 已配置。",
+    "webpage": {
+      "enabled": true,
+      "base_url": "https://api.dify.ai/v1",
+      "api_key": "",
+      "timeout": 30,
+      "note": "网页总结/无URL访问 Dify Workflow 应用；留空 api_key 或 enabled=false 时自动回退本地链路"
+    },
+    "text_analyst": {
+      "enabled": true,
+      "base_url": "https://api.dify.ai/v1",
+      "api_key": "",
+      "timeout": 30,
+      "note": "有依据推断/聊天画风总结/月报文字汇总 共用的 Dify Workflow 应用；留空 api_key 或 enabled=false 时三模块自动回退本地 LLM"
+    },
+    "conversation_agent": {
+      "enabled": true,
+      "base_url": "https://api.dify.ai/v1",
+      "api_key": "",
+      "timeout": 30,
+      "note": "陪聊/代聊回复生成共用的 Dify Workflow 应用；留空 api_key 或 enabled=false 时回退本地 LLM。开关/节流/按群隔离/意图分析仍由 Python 负责"
+    },
+    "low_conf_rewrite": {
+      "enabled": true,
+      "base_url": "https://api.dify.ai/v1",
+      "api_key": "",
+      "timeout": 30,
+      "note": "低置信度请求补全 Workflow；需同时置 intent_context.low_conf_reasoning=true 才生效。未配置/失败回退本地强推理链"
+    },
+    "knowledge_rag": {
+      "enabled": false,
+      "base_url": "https://api.dify.ai/v1",
+      "api_key": "",
+      "timeout": 30,
+      "note": "ERP 源码分析 + 内部文档问答共用 Workflow；导入 D:/download/knowledge-rag.ifpkg 后填 api_key 并置 enabled=true，未配置/失败回退现有本地链路"
+    },
+    "jenkins_advisor": {
+      "enabled": false,
+      "base_url": "https://api.dify.ai/v1",
+      "api_key": "",
+      "timeout": 30,
+      "note": "Jenkins 构建失败原因解读 + 修复建议 Workflow；导入 D:/download/jenkins-advisor.ifpkg 后填 api_key 并置 enabled=true，未配置/失败回退现有确定性规则"
+    }
+  },
+  "oa_leave": {
+    "enabled": true,
+    "command": "/请假",
+    "confirm_words": [
+      "确认",
+      "提交",
+      "确定"
+    ],
+    "cancel_words": [
+      "取消",
+      "算了",
+      "放弃"
+    ],
+    "hire_date": "2020-01-01",
+    "default_reason": "有事请假",
+    "default_agent": "<填写默认代理人>",
+    "process_code": "<填写流程Code>",
+    "field_ids": {
+      "dept": "DepartmentField_example",
+      "position": "TextField_example",
+      "holiday": "DDHolidayField-example",
+      "hire": "DDDateField_example",
+      "agent": "InnerContactField_example",
+      "reason": "请假事由",
+      "photo": "图片"
+    },
+    "leave_types": {
+      "事假": [
+        "<填写leaveCode>",
+        "hour"
+      ],
+      "调休": [
+        "<填写leaveCode>",
+        "hour"
+      ],
+      "年假": [
+        "<填写leaveCode>",
+        "halfDay"
+      ],
+      "病假": [
+        "<填写leaveCode>",
+        "hour"
+      ]
+    },
+    "work_slots": [
+      [
+        "09:00",
+        "12:00"
+      ],
+      [
+        "13:30",
+        "18:30"
+      ]
+    ],
+    "draft_file": "oa_leave_draft.json",
+    "pending_file": "oa_leave_pending.json",
+    "note": "私聊固定口令 /请假 <类型> <时间范围> [代理人<姓名>] [事由<文本>] [图<路径>]；先草稿后确认提交"
+  }
+}

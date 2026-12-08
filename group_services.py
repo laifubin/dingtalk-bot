@@ -1,0 +1,776 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Unified group-chat service for 示例群聊.
+
+Merges the three former group daemons into ONE process with ONE dws
+subscription:
+
+  * bot.py          -> main @bot-a assistant (``g.process_event``)
+  * group_chat.py   -> owner-identity "代聊" auto-chat
+  * companion.py    -> webhook-identity "陪聊" auto-chat
+
+Previously each daemon started its own Python process and its own
+``dws event +listen-im --kind group`` listener; 代聊 and 陪聊 even subscribed
+to the *exact same* full-group stream and coordinated via state files.  Now a
+single full-group stream is de-duplicated once and dispatched to the right
+handler, which removes duplicate replies and the cross-process state race.
+
+Design notes / compatibility:
+  * ``bot.py`` stays a pure library (imported as ``g``).  Its ``main()`` is no
+    longer used here, but the file is kept so ``direct_reply.py`` (private
+    chat, intentionally NOT merged) keeps working and rollback is trivial.
+  * All original state / seen / log file paths are preserved, so the legacy
+    three-daemon setup can be restored by simply launching the old files.
+  * The main assistant keeps the server-side ``--query bot-a`` behaviour
+    by filtering with ``g.is_genuine_mention`` locally.
+  * Only ONE listener is spawned, with stdin held open (dws treats EOF as a
+    shutdown signal).
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import threading
+import time
+from datetime import datetime
+
+import bot as g
+# Recall events can only arrive on a GROUP subscription (`--kind all-direct`
+# rejects `--events recall`).  The private-chat service owns the archive log,
+# the recall record file and the DM delivery, so we import it as a library.
+# Its signal handlers are registered in main(), not at import time, so this
+# import cannot override ours.
+import direct_reply as dr
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CFG = g.CFG
+GROUP_ID = CFG["conversation_id"]
+# owner 2026-12-04：多群多机器人——两个实例各管一个群。
+GROUP_IDS = {
+    str(b.get("conversation_id") or "").strip(): b
+    for b in (CFG.get("bots") or [])
+    if str(b.get("conversation_id") or "").strip()
+}
+
+# --- service-owned files (new) -------------------------------------------
+LOG_PATH = os.path.join(BASE_DIR, "group_services.log")
+STDERR_PATH = os.path.join(BASE_DIR, "group_services_listener_stderr.log")
+
+# --- legacy state files (kept for compatibility / rollback) -------------
+MAIN_SEEN_PATH = g.SEEN_PATH                       # seen.json
+GROUP_CHAT_STATE = os.path.join(BASE_DIR, "group_chat_state.json")
+GROUP_CHAT_SEEN = os.path.join(BASE_DIR, "group_chat_seen.json")
+COMPANION_STATE = g.COMPANION_STATE_PATH          # companion_state.json
+COMPANION_SEEN = os.path.join(
+    BASE_DIR, (CFG.get("companion") or {}).get("seen_file", "companion_seen.json")
+)
+
+GC = CFG.get("group_chat") or {}
+COMP = CFG.get("companion") or {}
+GC_SELF_ID = GC.get("self_open_dingtalk_id") or CFG["query_whitelist"][0]
+GC_ENABLE_CMD = GC.get("enable_command", "/开启滴滴代聊")
+GC_DISABLE_CMD = GC.get("disable_command", "/关闭滴滴代聊")
+GC_PER_USER_COOLDOWN = GC.get("per_user_cooldown_seconds", 30)
+GC_MIN_INTERVAL = GC.get("min_reply_interval_seconds", 3)
+GC_MAX_CHARS = GC.get("max_reply_chars", 100)
+GC_SEEN_CAP = GC.get("seen_cap", 300)
+COMP_PER_USER_COOLDOWN = COMP.get("per_user_cooldown_seconds", 15)
+COMP_MIN_INTERVAL = COMP.get("min_reply_interval_seconds", 3)
+COMP_MAX_CHARS = COMP.get("max_reply_chars", 80)
+COMP_SEEN_CAP = COMP.get("seen_cap", 300)
+
+# --- 群红包提醒 (red packet alert) --------------------------------------
+# dws 只把红包消息投影成 `[红包]祝福语 url: url`（真实链接与红包 ID 被服务端
+# 脱敏），chat 原子接口里也只有 mute-red-envelope（提醒开关），没有任何领取/
+# 抢红包 API，官方开放平台的红包接口同样是「企业发红包」而非「个人领取」。
+# 因此这里只做「秒级私聊提醒」，不伪造领取。
+RP = CFG.get("red_packet_alert") or {}
+RP_ENABLED = bool(RP.get("enabled", True))
+RP_PATTERN = re.compile(RP.get("pattern", r"^\[红包\]"))
+RP_NOTIFY_GROUP = bool(RP.get("notify_in_group", True))
+RP_SILENT_IN_GROUP = bool(RP.get("silent_in_group", True))
+MAIN_MIN_INTERVAL = float(CFG.get("min_reply_interval_seconds", 1.0))
+SEEN_CAP = int(CFG.get("seen_cap", 500))
+# dws 事件总线有时进程还活着但不再推送任何事件（实测静默 12 小时）。
+# 这里做空闲看门狗：超过该时长没收到任何事件就重建监听器。
+LISTENER_IDLE_RESTART = int(CFG.get("listener_idle_restart_seconds", 900))
+
+SYSTEM_PREFIXES = (
+    "[图片消息]", "[语音通话]", "[语音消息]", "[视频消息]",
+    "[文件]", "[聊天记录]", "[分享]", "[位置]", "[红包]",
+)
+
+_running = True
+_last_main_reply = 0.0
+_last_gc_global = 0.0
+_last_gc_by_user = {}
+_last_comp_global = 0.0
+_last_comp_by_user = {}
+
+
+# ---------------------------------------------------------------------------
+# logging & signals
+# ---------------------------------------------------------------------------
+def log(level, msg):
+    line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
+    print(line, flush=True)
+    with open(LOG_PATH, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+def handle_signal(signum, frame):
+    global _running
+    _running = False
+    log("INFO", f"received signal {signum}, shutting down")
+
+
+# Register AFTER importing bot: bot.py registers its own handler at import
+# time; ours must win so this process shuts down cleanly as one unit.
+signal.signal(signal.SIGTERM, handle_signal)
+signal.signal(signal.SIGINT, handle_signal)
+
+
+# ---------------------------------------------------------------------------
+# state helpers (file formats unchanged)
+# ---------------------------------------------------------------------------
+def _read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, ValueError, TypeError, OSError):
+        return default
+
+
+def _write_json(path, obj):
+    """原子写；tmp 带 PID 避免重启/多进程共享 .tmp 造成 WinError 5。"""
+    import time as _t
+    tmp = f"{path}.tmp.{os.getpid()}"
+    last = None
+    for attempt in range(4):
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(obj, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+            return
+        except OSError as exc:
+            last = exc
+            _t.sleep(0.05 * (attempt + 1))
+    # 最终失败：不静默吞掉，保留原始数据，交上层记录。
+    raise last
+
+
+def group_chat_enabled():
+    data = _read_json(GROUP_CHAT_STATE, None)
+    if data is None:
+        return bool(GC.get("default_enabled", False))
+    return bool(data.get("enabled", False))
+
+
+def set_group_chat_enabled(enabled):
+    _write_json(GROUP_CHAT_STATE, {"enabled": bool(enabled), "updated_at": time.time()})
+
+
+def companion_enabled(cid=""):
+    """Per-group companion switch (owner 2026-12-04)."""
+    return bool(g.load_companion_state(cid or g._active_conversation_id()))
+
+
+def load_seen():
+    """Union of all legacy seen ids, as an ORDERED dict (insertion order kept).
+
+    A plain set has hash-ordered iteration, so truncating with
+    ``list(seen)[-CAP:]`` could silently drop the message we just processed
+    and cause a duplicate reply after a restart.  Dict keys preserve order
+    while still giving O(1) membership checks.
+    """
+    seen = {}
+    for path in (MAIN_SEEN_PATH, GROUP_CHAT_SEEN, COMPANION_SEEN):
+        data = _read_json(path, {})
+        ids = data.get("message_ids", []) if isinstance(data, dict) else []
+        for mid in ids:
+            seen[str(mid)] = None
+    return seen
+
+
+def save_seen(seen):
+    """Keep all three legacy seen files in sync for instant rollback.
+
+    ``seen`` is an ordered dict: ``list(seen)[-CAP:]`` therefore keeps the
+    most recently processed ids, never an arbitrary hash-ordered subset.
+    """
+    ordered = list(seen)[-SEEN_CAP:]
+    _write_json(MAIN_SEEN_PATH, {"message_ids": ordered})
+    _write_json(GROUP_CHAT_SEEN, {"message_ids": ordered[-GC_SEEN_CAP:]})
+    _write_json(COMPANION_SEEN, {"message_ids": ordered[-COMP_SEEN_CAP:]})
+
+
+# ---------------------------------------------------------------------------
+# dws helpers
+# ---------------------------------------------------------------------------
+def _dws_cmd(args):
+    """Windows dws is a .CMD shim and needs shell=True."""
+    dws = shutil.which("dws") or "dws"
+    full = [dws] + list(args)
+    if os.name == "nt" and dws.lower().endswith(".cmd"):
+        return " ".join('"' + str(a) + '"' for a in full), {"shell": True}
+    return full, {}
+
+
+def send_group_text(text):
+    """代聊: post as the owner, with the AI send tag disabled."""
+    args = [
+        "chat", "+messages-send", "--as", "user",
+        "--group", GROUP_ID,
+        "--text", "-", "--body-stdin",
+        "--ai-tag=false", "--yes", "-f", "json",
+    ]
+    cmd, kwargs = _dws_cmd(args)
+    proc = subprocess.run(
+        cmd, input=text, text=True, encoding="utf-8",
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        timeout=45, **kwargs,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"dws group send failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
+        )
+    try:
+        result = json.loads(proc.stdout.strip())
+    except Exception:
+        raise RuntimeError(f"bad dws output: {(proc.stdout or '')[:200]}")
+    if not result.get("ok"):
+        raise RuntimeError(f"dws group send not ok: {str(result)[:200]}")
+    return result
+
+
+GROUP_SYSTEM = (
+    "你正在钉钉群「示例群聊」里代替管理员发言，像一个真人同事在群里聊天。\n"
+    "要求：\n"
+    "1. 用简短、口语化、自然的中文接话，一般 1-2 句，最多 80 字，像平时群里闲聊。\n"
+    "2. 严禁提及 AI、人工智能、机器人、自动回复、代聊、大模型、bot-a 或任何身份说明。\n"
+    "3. 不要 @ 任何人，用 **加粗** 美化关键词，不要用代码块包裹整段或括号说明。\n"
+    "4. 针对刚才这条群消息的内容接话：可以附和、追问、简短回应、接梗；"
+    "不要编造事实，不要替本人做承诺或安排。\n"
+    "5. 拿不准就简短回应，不要长篇大论，不要解释自己在做什么。"
+)
+
+COMPANION_SYSTEM = (
+    "你是钉钉群「示例群聊」里的 bot-a，正在陪聊模式。\n"
+    f"当前实际调用的 AI 模型：{g.current_model_name()}。\n"
+    "要求：\n"
+    "1. 针对群里刚说的这句话，用一句自然、简短的中文接话，最多 80 字。\n"
+    "2. 不要 @ 任何人，用 **加粗** 美化关键词，不要用代码块包裹整段或括号说明。\n"
+    "3. 不要提 AI、人工智能、机器人、自动回复、大模型、bot-a 或任何身份说明；"
+    "但如果对方直接问是什么模型，要如实简短回答当前模型。\n"
+    "4. 可以附和、追问、接梗或简短回应；不要编造事实，不要替人承诺或安排。\n"
+    "5. 只回一句话，不要长篇大论，不要解释自己在做什么。"
+)
+
+
+def is_system_message(content):
+    return (content or "").strip().startswith(SYSTEM_PREFIXES)
+
+
+# ---------------------------------------------------------------------------
+# three handlers
+# ---------------------------------------------------------------------------
+def handle_main_bot(event, seen):
+    """The @bot-a assistant (all intents: docs, recall, quotes, ...)."""
+    global _last_main_reply
+    elapsed = time.time() - _last_main_reply
+    if elapsed < MAIN_MIN_INTERVAL:
+        time.sleep(MAIN_MIN_INTERVAL - elapsed)
+    g.process_event(event, seen)
+    _last_main_reply = time.time()
+
+
+def handle_group_chat(event):
+    """代聊: reply as the owner. Owner's own messages are control-only."""
+    global _last_gc_global
+    sender = event.get("sender", "群里同学")
+    sender_id = event.get("sender_open_dingtalk_id") or ""
+    content = (event.get("content") or "").strip()
+
+    if sender_id == GC_SELF_ID or sender in CFG["query_whitelist"]:
+        cmd = content.strip()
+        if cmd == GC_ENABLE_CMD:
+            set_group_chat_enabled(True)
+            log("INFO", "group chat mode ENABLED by owner command")
+        elif cmd == GC_DISABLE_CMD:
+            set_group_chat_enabled(False)
+            log("INFO", "group chat mode DISABLED by owner command")
+        return
+
+    if not group_chat_enabled():
+        return
+    if g.is_bot_sender(sender, sender_id):
+        return
+    if CFG["mention_token"].lower() in content.lower():
+        return
+    if is_system_message(content):
+        return
+
+    now = time.time()
+    user_key = sender_id or sender
+    if now - _last_gc_global < GC_MIN_INTERVAL:
+        log("DEBUG", "代聊 global interval throttle")
+        return
+    if now - _last_gc_by_user.get(user_key, 0) < GC_PER_USER_COOLDOWN:
+        log("DEBUG", f"代聊 per-user throttle for {sender}")
+        return
+    log("INFO", f"代聊 msg from={sender} content={content[:80]}")
+    try:
+        # All three modes run the shared task-specific intent analysis;
+        # 代聊 only uses intent_words to ground the reply, never executes.
+        _, words, _ = g.analyse_intent_for_mode(
+            event, content, msg_id=str(event.get("message_id") or ""),
+            low_conf_ask=False, mode="代聊",
+        )
+        system = GROUP_SYSTEM
+        if words:
+            system += ("\n6. 已结合群聊上下文与指代消解分析出当前意图：「%s」。"
+                       "请基于这个意图自然接话，不要复述意图分析结果。" % words)
+        fb = g.feedback_context(content, event.get("conversation_id", ""))
+        if fb:
+            system += "\n7. " + fb.strip()
+        user_msg = f"群里 {sender} 说：{content}\n\n请像真人同事一样简短接话。"
+        # owner 2026-12-08：生成层优先走 Dify conversation-agent（mode=proxy）。
+        answer = g.dify_conversation_reply("proxy", system, user_msg)
+        if not answer:
+            answer = g.llm_request([
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_msg},
+            ])
+        reply = (answer or "").strip()[:GC_MAX_CHARS]
+        if not reply:
+            return
+        send_group_text(reply)
+        _last_gc_global = time.time()
+        _last_gc_by_user[user_key] = time.time()
+        log("INFO", f"代聊 replied to {sender}: {reply[:100]}")
+    except Exception as exc:
+        log("ERROR", f"代聊 failed: {type(exc).__name__}: {exc}")
+
+
+COMP_CONTEXT_ENABLED = bool(COMP.get("context_enabled", True))
+COMP_CONTEXT_N = int(COMP.get("context_messages", 30))
+COMP_CONTEXT_EXCLUDE_BOTS = bool(COMP.get("exclude_bot_messages", False))
+COMP_CONTEXT_CHARS = int(COMP.get("context_max_chars", 6000))
+COMP_CONTEXT_TIMEOUT = float(COMP.get("context_timeout_seconds", 20))
+COMP_TWO_STAGE = bool(COMP.get("two_stage", True))
+
+
+def _companion_context(sender, content):
+    """Build the last N group messages (INCLUDING bots) as a context block.
+
+    Read-only; on any failure we fall back to the current message only so the
+    chat never goes silent.
+    """
+    if not COMP_CONTEXT_ENABLED:
+        return content
+    try:
+        # Default: include bot messages.  Pull extra only if the operator
+        # later turns the exclusion switch back on.
+        fetch_n = COMP_CONTEXT_N * 4 if COMP_CONTEXT_EXCLUDE_BOTS else COMP_CONTEXT_N
+        rows = g.list_group_messages(max_items=fetch_n,
+                                     timeout=COMP_CONTEXT_TIMEOUT)
+        lines = []
+        for m in reversed(rows):
+            if not isinstance(m, dict):
+                continue
+            who = str(m.get("sender") or "").strip()
+            if COMP_CONTEXT_EXCLUDE_BOTS and g.is_bot_sender(
+                who, m.get("sender_open_dingtalk_id") or m.get("senderId") or ""
+            ):
+                continue
+            text = re.sub(r"\[图片消息\][^\s]*", "[图片]",
+                          str(m.get("text") or "").strip().replace("\n", " "))
+            if not text:
+                continue
+            when = str(m.get("time") or "").strip()
+            lines.append(f"- {when} {who}: {text[:180]}")
+        lines = lines[-COMP_CONTEXT_N:]
+        if not lines:
+            return content
+        current = "【当前这句话】\n%s" % content
+        label = "人类发言" if COMP_CONTEXT_EXCLUDE_BOTS else "消息（含机器人）"
+        block = ("【群聊最近 %d 条%s，按时间正序】\n%s\n\n"
+                 % (len(lines), label, "\n".join(lines))) + current
+        if COMP_CONTEXT_CHARS > 0 and len(block) > COMP_CONTEXT_CHARS:
+            # Keep the current message intact; trim the oldest context.
+            block = block[:max(0, COMP_CONTEXT_CHARS - len(current) - 40)] \
+                + "\n…（更早的上下文已截断）…\n\n" + current
+        return block
+    except Exception as exc:
+        log("WARN", f"companion context read failed: {type(exc).__name__}: {exc}")
+        return content
+
+
+def _companion_intent_words(sender, content, context_text):
+    """Stage 1: summarise the chat intent from the last-N context."""
+    if not COMP_TWO_STAGE or context_text == content:
+        return ""
+    system = (
+        "你是群聊意图分析器。根据提供的群聊最近发言与当前这句话，"
+        "用一句话（40字以内）总结当前这句话在上下文里的真实意图/话题，"
+        "供下一阶段生成接话回复使用。只输出这句话本身，不要解释、不要JSON、不要markdown。"
+    )
+    try:
+        words = (g.intent_llm([
+            {"role": "system", "content": system},
+            {"role": "user", "content": context_text},
+        ]) or "").strip()
+        words = re.sub(r"\s+", " ", words)[:120]
+        if words and words not in (content, "无", "无明确意图"):
+            log("INFO", f"companion intent words: {words[:80]}")
+            return words
+    except Exception as exc:
+        log("WARN", f"companion intent analyse failed: {type(exc).__name__}: {exc}")
+    return ""
+
+
+def handle_companion(event):
+    """陪聊: short webhook reply, mutually exclusive with 代聊."""
+    global _last_comp_global
+    sender = event.get("sender", "群里同学")
+    sender_id = event.get("sender_open_dingtalk_id") or ""
+    content = (event.get("content") or "").strip()
+
+    if g.is_bot_sender(sender, sender_id):
+        return
+    if CFG["mention_token"].lower() in content.lower():
+        return
+    if content in (GC_ENABLE_CMD, GC_DISABLE_CMD):
+        return
+    if is_system_message(content):
+        return
+    # 代聊 takes precedence: never double-reply.
+    if group_chat_enabled():
+        return
+    if not companion_enabled(event.get("conversation_id", "")):
+        return
+
+    now = time.time()
+    user_key = sender_id or sender
+    if now - _last_comp_global < COMP_MIN_INTERVAL:
+        log("DEBUG", "陪聊 global interval throttle")
+        return
+    if now - _last_comp_by_user.get(user_key, 0) < COMP_PER_USER_COOLDOWN:
+        log("DEBUG", f"陪聊 per-user throttle for {sender}")
+        return
+    log("INFO", f"陪聊 msg from={sender} content={content[:80]}")
+    try:
+        if g.is_model_question(content):
+            reply = f"当前调用的是 {g.current_model_name()}。"
+        else:
+            # Shared task-specific intent analysis (same pipeline as @ and
+            # 代聊): context → reference resolution → classifier → intent_words.
+            # 陪聊 only uses words to ground the reply, never executes tasks.
+            # owner 2026-12-04 自检修复：两阶段关闭时跳过意图分析，
+            # 否则分类器 LLM 仍被调用，开关形同虚设。
+            words = ""
+            if COMP_TWO_STAGE:
+                _, words, _ = g.analyse_intent_for_mode(
+                    event, content, msg_id=str(event.get("message_id") or ""),
+                    low_conf_ask=False, mode="陪聊",
+                )
+            system = COMPANION_SYSTEM
+            if words:
+                system += (
+                    "\n6. 已结合最近群聊上下文总结出当前意图：「%s」。"
+                    "请基于这个意图接话，不要脱离上文，也不要复述意图分析结果。" % words
+                )
+            fb = g.feedback_context(content, event.get("conversation_id", ""))
+            if fb:
+                system += "\n7. " + fb.strip()
+            user_msg = f"群里 {sender} 说：{content}\n\n请只回一句话接话。"
+            # owner 2026-12-08：生成层优先走 Dify conversation-agent（mode=companion）。
+            answer = g.dify_conversation_reply("companion", system, user_msg)
+            if not answer:
+                answer = g.llm_request([
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user_msg},
+                ])
+            reply = (answer or "").strip()[:COMP_MAX_CHARS]
+        if not reply:
+            return
+        g.send_webhook(reply)
+        _last_comp_global = time.time()
+        _last_comp_by_user[user_key] = time.time()
+        log("INFO", f"陪聊 replied to {sender}: {reply[:100]}")
+    except Exception as exc:
+        log("ERROR", f"陪聊 failed: {type(exc).__name__}: {exc}")
+
+
+def is_red_packet(content):
+    """True when the message text is a group red packet card."""
+    if not RP_ENABLED:
+        return False
+    return bool(RP_PATTERN.match(str(content or "").strip()))
+
+
+def alert_red_packet(event):
+    """Post a group notice for a freshly received red packet."""
+    sender = event.get("sender") or "群里同学"
+    content = (event.get("content") or "").strip()
+    greeting = re.sub(r"\s*url:\s*\S*\s*$", "", RP_PATTERN.sub("", content)).strip()
+    ts = time.strftime("%m-%d %H:%M:%S", time.localtime(event.get("ts") or time.time()))
+    text = (
+        f"**【群红包提醒】** {sender} 发了一个红包！\n\n"
+        f"祝福语：{greeting or '（无）'}\n\n"
+        f"发送时间：{ts}\n\n"
+        "请到**手机钉钉**点开领取 —— PC 客户端的红包卡片固定提示"
+        "「请在手机版钉钉查看红包消息」，不提供领取入口。"
+    )
+    if RP_NOTIFY_GROUP:
+        g.send_webhook_markdown(text, title="群红包提醒")
+    log("INFO", f"red packet group notice sender={sender} greeting={greeting[:40]}")
+
+
+def dispatch(event, seen):
+    """Activate the bot instance for this group, then route the event."""
+    inst = GROUP_IDS.get(str(event.get("conversation_id") or ""))
+    if not inst:
+        return
+    prev = g.set_active_bot(inst)
+    g.set_reply_context(event)
+    try:
+        # 反馈改进：「0 / 0+理由」在路由前统一拦截，不干扰正常对话。
+        if g.handle_feedback_event(event):
+            return
+        _dispatch_inner(event, seen)
+        # 自我进化：从群消息沉淀可复用知识（异步，不阻塞回复）。
+        # 克隆 event 供后台线程使用，避免主流程修改后数据变化。
+        if g.SELF_MEMORY_ENABLED and event.get("content"):
+            snapshot = dict(event)
+            threading.Thread(
+                target=g.self_memory_extract,
+                args=(snapshot, snapshot.get("content", ""), ""),
+                daemon=True,
+            ).start()
+    finally:
+        g.clear_reply_context()
+        g.reset_active_bot(prev)
+
+
+def _dispatch_inner(event, seen):
+    """Route one de-duplicated group event to at most one identity."""
+    content = (event.get("content") or "").strip()
+    sender = event.get("sender", "群里同学")
+    sender_id = event.get("sender_open_dingtalk_id") or ""
+
+    if event.get("conversation_id") not in GROUP_IDS:
+        return
+    if g.is_bot_sender(sender, sender_id):
+        return
+
+    # 0) 群红包：机器人在群内发通知。红包不是聊天内容，默认不让 AI 接话。
+    if is_red_packet(content):
+        try:
+            alert_red_packet(event)
+        except Exception as exc:
+            log("ERROR", f"red packet alert failed: {type(exc).__name__}: {exc}")
+        if RP_SILENT_IN_GROUP:
+            return
+
+    # 1) genuine @bot-a -> main assistant (never auto-chat these).
+    if g.is_genuine_mention(event):
+        log("INFO", f"dispatch -> main bot from={sender} content={content[:80]}")
+        try:
+            handle_main_bot(event, seen)
+        except Exception as exc:
+            log("ERROR", f"main bot failed: {type(exc).__name__}: {exc}")
+        return
+
+    # 2) owner's 代聊 toggle is a silent control command.
+    if (sender_id == GC_SELF_ID or sender in CFG["query_whitelist"]) and content in (
+        GC_ENABLE_CMD, GC_DISABLE_CMD
+    ):
+        set_group_chat_enabled(content == GC_ENABLE_CMD)
+        log("INFO", f"dispatch -> 代聊 toggle: {content}")
+        return
+
+    # 3) 代聊 owns the conversation while enabled; otherwise 陪聊 may reply.
+    #    Both handlers check their own state again (cheap, keeps semantics).
+    if group_chat_enabled():
+        try:
+            handle_group_chat(event)
+        except Exception as exc:
+            log("ERROR", f"代聊 dispatch failed: {type(exc).__name__}: {exc}")
+        return
+    if companion_enabled(event.get("conversation_id", "")):
+        try:
+            handle_companion(event)
+        except Exception as exc:
+            log("ERROR", f"陪聊 dispatch failed: {type(exc).__name__}: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# single listener / single process
+# ---------------------------------------------------------------------------
+MESSAGE_EVENT_TYPES = (
+    "user_im_message_receive_group",
+    "user_im_message_receive_group_all",  # --kind all-group 流的 type
+)
+RECALL_EVENT_TYPES = (
+    "user_im_message_recall_group",
+    "user_im_message_recall_o2o",
+)
+
+
+def parse_line(line):
+    """Accept normal group messages AND recall events from one subscription."""
+    try:
+        obj = json.loads(line)
+    except json.JSONDecodeError:
+        return None
+    etype = str(obj.get("type") or "").strip()
+    # Be tolerant: +listen-im may render the recall key with a slightly
+    # different suffix than `event consume`; any *recall* event with an id
+    # is ours to handle.
+    if etype in RECALL_EVENT_TYPES or ("recall" in etype and obj.get("message_id")):
+        # A recall event carries message_id + recaller/sender, never content.
+        return obj if obj.get("message_id") else None
+    if etype in MESSAGE_EVENT_TYPES:
+        return obj if (obj.get("message_id") and obj.get("content")) else None
+    return None
+
+
+def main():
+    log("INFO", "=== unified group services starting ===")
+    log("INFO", f"group={CFG['group_name']} cid={GROUP_ID}")
+    statuses = ", ".join(
+        f"{b.get('name')}={companion_enabled(b.get('conversation_id', ''))}"
+        for b in g.BOT_INSTANCES.values())
+    log("INFO", f"代聊={group_chat_enabled()} 陪聊按群: {statuses}")
+    seen = load_seen()
+    log("INFO", f"loaded {len(seen)} seen message ids (union of 3 legacy sets)")
+    jenkins_cfg = g.CFG.get("jenkins") or {}
+    if jenkins_cfg.get("enabled"):
+        g.jenkins_restore_pending()
+    if jenkins_cfg.get("enabled") and jenkins_cfg.get("monitor_enabled"):
+        threading.Thread(target=g.jenkins_monitor_loop, daemon=True,
+                         name="jenkins-monitor").start()
+        log("INFO", "jenkins build monitor started")
+
+    g.start_housekeeping()
+    failures = 0
+    while _running:
+        started = time.time()
+        try:
+            _listen_once(seen)
+        except Exception as exc:
+            log("ERROR", f"group listener crashed: {type(exc).__name__}: {exc}")
+        if not _running:
+            break
+        uptime = time.time() - started
+        failures = 0 if uptime > 120 else failures + 1
+        delay = min(60, 5 * max(1, failures))
+        log("WARN", f"group listener exited after {uptime:.0f}s, restarting in {delay}s")
+        time.sleep(delay)
+
+    log("INFO", "=== unified group services stopped ===")
+
+
+def _spawn_listener():
+    cmd, kwargs = _dws_cmd([
+        "event", "+listen-im",
+        "--kind", "all-group",   # 多群：全群流，dispatch 按 GROUP_IDS 过滤
+        # dws 限制：--kind all-group 不支持 recall 事件（会启动即退出）
+        "--events", "message",
+        "-f", "ndjson",
+    ])
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    if kwargs:  # .cmd shim uses shell=True, cannot set creationflags
+        creationflags = 0
+    stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr_file,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        creationflags=creationflags,
+        **kwargs,
+    )
+    return proc, stderr_file
+
+
+def _listen_once(seen):
+    proc, stderr_file = _spawn_listener()
+    log("INFO", f"multi-group listener started pid={proc.pid} groups={len(GROUP_IDS)}")
+    last_event_ts = time.time()
+    try:
+        while _running and proc.poll() is None:
+            line = proc.stdout.readline()
+            if not line:
+                if proc.poll() is not None:
+                    break
+                # 进程活着但事件总线静默：重建，避免整夜无响应。
+                if LISTENER_IDLE_RESTART > 0 and (
+                        time.time() - last_event_ts > LISTENER_IDLE_RESTART):
+                    log("WARN", f"group listener idle for "
+                                f"{int(time.time() - last_event_ts)}s, "
+                                f"restarting to recover event bus")
+                    break
+                time.sleep(0.2)
+                continue
+            event = parse_line(line)
+            if not event:
+                continue
+            last_event_ts = time.time()
+            msg_id = event["message_id"]
+
+            # Recall events are NOT de-duplicated by the message seen-set:
+            # their message_id belongs to the ORIGINAL message, which is very
+            # likely already in `seen`.  handle_recall_event() dedups by
+            # event_id instead, and never enters the reply dispatch path.
+            if event.get("type") in RECALL_EVENT_TYPES or "recall" in str(event.get("type") or ""):
+                # send_dm / mget can take up to 45s; never block the group
+                # message loop.  dr.handle_recall_event dedups by event_id
+                # under its own lock, so concurrent delivery is safe.
+                def _recall_worker(ev=event, mid=msg_id):
+                    try:
+                        dr.handle_recall_event(ev)
+                    except Exception as exc:
+                        log("ERROR", f"recall handling failed msg={mid}: {type(exc).__name__}: {exc}")
+                threading.Thread(target=_recall_worker, daemon=True).start()
+                continue
+
+            # Archive every received group message so a later recall event can
+            # recover the original text straight from the log (owner's ask).
+            try:
+                dr.archive_message(event)
+            except Exception as exc:
+                log("WARN", f"archive failed msg={msg_id}: {type(exc).__name__}: {exc}")
+
+            if msg_id in seen:
+                log("DEBUG", f"skip duplicate msg={msg_id}")
+                continue
+            seen[msg_id] = None          # ordered dict: newest at the tail
+            save_seen(seen)
+            try:
+                dispatch(event, seen)
+            except Exception as exc:
+                log("ERROR", f"process event {msg_id} failed: {type(exc).__name__}: {exc}")
+    except Exception as exc:
+        log("ERROR", f"main loop crashed: {type(exc).__name__}: {exc}")
+    finally:
+        log("INFO", "terminating group listener")
+        # dws is a .cmd shim: kill the wrapper together with the real dws.exe
+        # and its event-bus child, otherwise they leak and the shared bus
+        # eventually wedges (0 events for hours).
+        g.kill_process_tree(proc.pid)
+        try:
+            proc.wait(timeout=5)
+        except Exception:
+            pass
+        stderr_file.close()
+
+
+if __name__ == "__main__":
+    main()

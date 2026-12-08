@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Runtime state and logs
+*.log
+*.tmp
+*.tmp.*
+reply_feedback.jsonl
+feedback_auto_fix_state.json
+feedback_auto_fix.log
+feedback_auto_fix_patches/
+feedback_auto_fix_candidates.jsonl
+feedback_auto_fix_worktrees/
+companion_state.json
+companion_seen.json
+group_chat_seen.json
+direct_reply_persons.json
+jenkins_state.json
+
+# Secrets / machine-local config
+config.json
+.env
+
+# Local backups and runtime data
+*.bak.*
+INTENT_LOG.txt
+_group_dump.json
+groups_tmp.json
+msgs.json
+*_messages.json
+answer_log.jsonl
+message_archive.jsonl
+message_archive.jsonl.bak
+recall_records.jsonl
+self_memory.jsonl
+o2o_sample.ndjson
+sample_events.ndjson
+direct_reply_state.json
+direct_seen.json
+group_chat_state.json
+private_recall_scan_seen.json
+seen.json
+text2image_state.json
+video_state.json
+quality_report.md
+received*.jpg
+downloads/
+generated/
+
+# OS
+.DS_Store
+Thumbs.db
