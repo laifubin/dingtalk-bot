@@ -119,7 +119,7 @@ def format_ack(req: Dict[str, Any]) -> str:
     rid = str(req.get("id") or "")
     text = str(req.get("text") or "")
     return (f"已收到开发需求（单号 {rid}）：{text[:80]}\n"
-            f"已排队，工作目录的自动化会在下一轮接单处理，完成后我会回来通知你。"
+            f"已记入需求队列。请回主会话发「处理需求」，我会立即接单改代码并合并本地 main。"
             f"可发「/需求状态 {rid}」查询进度。")
 
 
@@ -128,7 +128,7 @@ def format_status(req_id: str) -> str:
     if not st:
         return f"未找到需求单 {req_id}。"
     labels = {
-        "pending": "排队中（等待自动化接单）",
+        "pending": "排队中（请回主会话发「处理需求」接单）",
         "processing": "处理中（正在改代码/跑测试）",
         "done": "已完成（已合并本地 main）",
         "failed": "失败（请看结果说明）",
