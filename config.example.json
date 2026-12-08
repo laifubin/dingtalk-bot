@@ -664,5 +664,11 @@
     "allow_push": false,
     "git_remote": "origin",
     "note": "管理员在私聊/群聊确认合并反馈补丁。默认不推送；合并成功后自动热重载群聊/私聊/巡检服务。管理员留空时复用 oa_approval 白名单。"
+  },
+  "dev_request": {
+    "enabled": true,
+    "request_file": "req_requests.jsonl",
+    "result_file": "req_results.jsonl",
+    "note": "管理员在群聊/私聊发 /需求 <描述> 提交开发任务，机器人写入队列并回 ACK；工作目录的 WorkBuddy 自动化每 5 分钟接单，改仓库代码→跑测试→合并本地 main（不推送）→回写结果。/需求状态 <单号> 查进度，/需求列表 看排队。"
   }
 }

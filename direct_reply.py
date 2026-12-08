@@ -25,6 +25,7 @@ import bot as g  # reuse CFG and the free-model-first LLM chain
 import oa_leave as ol  # owner self-chat: /请假 OA flow (draft + confirm)
 import oa_approval as oa_appr  # owner self-chat: pending approval list / approve / reject
 import feedback_patch_ctl as fpc  # owner self-chat: review/merge feedback patches + hot reload
+import dev_request as dreq  # owner self-chat: /需求 dev-request queue
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1190,6 +1191,22 @@ def handle_patch_command(event, content):
         return True
 
 
+def handle_dev_request_command(event, content):
+    """Owner self-chat: /需求, /需求状态, /需求列表."""
+    try:
+        return dreq.handle_command(
+            event.get("sender", ""),
+            event.get("sender_open_dingtalk_id", ""),
+            event.get("conversation_id", ""),
+            content,
+            lambda text: send_dm(with_tag(text), SELF_ID),
+        )
+    except Exception as exc:
+        send_dm(with_tag(f"需求操作失败：{type(exc).__name__}: {exc}"), SELF_ID)
+        log("ERROR", f"dev request failed: {exc}")
+        return True
+
+
 def handle_leave_command(event, content):
     """Owner self-chat: `/请假 ...` draft, then `确认` to submit.
 
@@ -1367,6 +1384,12 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"patch command failed: {type(exc).__name__}: {exc}")
+        # /需求 ... 提交开发需求到队列，等待工作目录自动化接单
+        try:
+            if handle_dev_request_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
         # /请假 ... 私聊创建 OA（草稿 + 确认两步）
         try:
             if handle_leave_command(event, content):

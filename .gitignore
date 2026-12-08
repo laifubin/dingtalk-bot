@@ -16,6 +16,8 @@ feedback_auto_fix_worktrees/
 feedback_patch_ctl_state.json
 hot_reload.log
 service_pids.json
+req_requests.jsonl
+req_results.jsonl
 companion_state.json
 companion_seen.json
 group_chat_seen.json

@@ -39,6 +39,7 @@ from datetime import datetime
 import bot as g
 import oa_approval as oa_appr
 import feedback_patch_ctl as fpc  # owner-only feedback patch review/merge + hot reload
+import dev_request as dreq  # owner-only dev-request queue (/需求)
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -328,6 +329,22 @@ def handle_patch_command(event, content):
     except Exception as exc:
         g.send_webhook(f"补丁操作失败：{type(exc).__name__}: {exc}")
         log("ERROR", f"patch command failed: {type(exc).__name__}: {exc}")
+        return True
+
+
+def handle_dev_request_command(event, content):
+    """Owner-only dev request (/需求 ...) from a group chat."""
+    try:
+        return dreq.handle_command(
+            str((event or {}).get("sender") or ""),
+            str((event or {}).get("sender_open_dingtalk_id") or ""),
+            str((event or {}).get("conversation_id") or ""),
+            g._strip_mentions(content).strip(),
+            lambda text: g.send_webhook(text),
+        )
+    except Exception as exc:
+        g.send_webhook(f"需求提交失败：{type(exc).__name__}: {exc}")
+        log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
         return True
 
 
@@ -647,6 +664,14 @@ def _dispatch_inner(event, seen):
                 return
         except Exception as exc:
             log("ERROR", f"patch command failed: {type(exc).__name__}: {exc}")
+
+    # 0.7) owner-only dev request commands (/需求 ...).
+    if dreq.is_admin(sender, sender_id):
+        try:
+            if handle_dev_request_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
 
     # 1) genuine @bot-a -> main assistant (never auto-chat these).
     if g.is_genuine_mention(event):
