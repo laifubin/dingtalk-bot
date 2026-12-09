@@ -701,6 +701,18 @@ def _dispatch_inner(event, seen):
         except Exception as exc:
             log("ERROR", f"forward command failed: {type(exc).__name__}: {exc}")
 
+    # 0.9) relay to another bot without @this bot: "把原话转发给助手X" must
+    #      work with no @mention.  Messages that DO @this bot keep the original
+    #      path through process_event, so the media/webpage pre-processing
+    #      order there is unchanged.
+    if not g.is_genuine_mention(event):
+        try:
+            if g.handle_relay_to_bot(event, content, sender,
+                                     str(event.get("message_id") or "")):
+                return
+        except Exception as exc:
+            log("ERROR", f"relay(no-mention) failed: {type(exc).__name__}: {exc}")
+
     # 1) genuine @bot-a -> main assistant (never auto-chat these).
     if g.is_genuine_mention(event):
         log("INFO", f"dispatch -> main bot from={sender} content={content[:80]}")
