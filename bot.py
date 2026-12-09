@@ -3952,6 +3952,7 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     # 2) classification (deterministic local shortcuts first)
     local_intent = (local_jenkins_intent(content)
                     or local_monthly_report_intent(content)
+                    or local_calendar_intent(content)
                     or local_dify_intent(content)
                     or local_inference_intent(content)
                     or local_roast_intent(content)
@@ -4197,7 +4198,7 @@ def classify_intent(content):
     if raw.startswith("json"):
         raw = raw[4:].strip()
     obj = json.loads(raw)
-    if not isinstance(obj, dict) or obj.get("type") not in ("query", "chat", "image", "at", "text2image", "video", "jenkins", "websearch", "send_doc", "read_doc", "personal_info", "style_summary", "roast", "monthly_report", "inference", "erp_doc"):
+    if not isinstance(obj, dict) or obj.get("type") not in ("query", "chat", "image", "at", "text2image", "video", "jenkins", "websearch", "send_doc", "read_doc", "personal_info", "style_summary", "roast", "monthly_report", "inference", "erp_doc", "calendar"):
         raise ValueError("bad intent json")
     # Legacy models may omit confidence — assume high rather than blocking.
     try:
@@ -6641,6 +6642,7 @@ BOT_CAPABILITIES = (
     "- 转发文档链接：群里让你发/转发某份文档时，你会搜索钉盘文档并把可点击链接发到群里（全体群员可用）\n"
     "- 读取文档内容：群里让你看/总结/分析某份文档（含在线表格）时，你会读取文档内容并回答问题（全体群员可用）\n"
     "- 解析图片/文件：群里发图或文件并 @ 你时，会按附带文字要求识别图片或摘要文件内容\n"
+    "- 查询组织日程：群里问『今天/明天/本周有什么日程/会议』或发 /日程 时，你会只读查询钉钉日历并如实列出日程（只读，不创建/修改日程）\n"
     "- 查询个人信息：群里问某人的部门/职位/工号/主管/邮箱或某部门成员时，优先查钉钉组织通讯录，查不到再网上搜索（组织通讯录仅管理员可查）\n"
     "- 引用转派：群里引用一条消息说『照他说的去做』『给他查一下』时，你会读取引用全文并实际执行其中的指令，按顺序执行，前一个没成功就执行下一个；权限以当前发指令的人为准\n"
     "- 引用重做：群里引用一条请求说『再查一下』『重新查一遍』『重试』时，你会把引用里的原始请求重新完整执行一遍并给出新结果，不是只回一句『收到』\n"
@@ -9948,6 +9950,27 @@ def _process_event_impl(event, seen):
             log("INFO", f"bot_calls replied msg={msg_id}: total={total} "
                         f"{answer[:160]}")
             return
+        if intent.get("type") == "calendar":
+            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+            import org_calendar as cal
+            allowed = (is_group_member_allowed(event) if cal.ALLOW_ALL_MEMBERS
+                       else is_query_allowed(event))
+            if not allowed:
+                send_webhook(
+                    f"{mention} 抱歉，查询日程属于受限功能，目前仅对管理员开放。",
+                    at_user_ids=requester_at_ids)
+                return
+            try:
+                text = cal.answer(intent.get("query") or content)
+                send_webhook(f"{mention} {text}", at_user_ids=requester_at_ids)
+                log("INFO", f"calendar replied msg={msg_id}: {text[:120]}")
+            except Exception as exc:
+                log("ERROR", f"calendar query failed msg={msg_id}: "
+                             f"{type(exc).__name__}: {exc}")
+                send_webhook(
+                    f"{mention} 查询日程失败：{_safe_public_reason(exc) or '请稍后重试'}",
+                    at_user_ids=requester_at_ids)
+            return
         if intent.get("type") == "query":
             mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
             if not is_group_member_allowed(event):
@@ -11049,6 +11072,30 @@ _ERP_DOC_USAGE_STRIP_RE = re.compile(
     r"的接入文档|接入文档|的对接文档|对接文档|的用法|的怎么用|怎么用|"
     r"的如何用|如何用|如何使用|的参数说明|参数说明|的参数|的示例|参数和示例|"
     r"的使用|使用|的文档|文档|的api|api|说明|用法|介绍)+$", re.I)
+
+
+# --------------------------------------------------------------------------
+# 组织日程只读查询：确定性本地识别，避免被分类器误判成 query/file 查文档。
+# 只认「看/查日程」类请求；建/改/取消日程属于写操作，不在本功能范围内。
+# --------------------------------------------------------------------------
+_CALENDAR_KW_RE = re.compile(
+    r"日程|日历|会议安排|有什么会|有哪些会", re.I)
+_CALENDAR_WRITE_RE = re.compile(r"建日程|创建日程|新建日程|取消日程|删除日程|修改日程|改日程|约会议|订会议")
+
+
+def local_calendar_intent(content):
+    """Deterministic read-only calendar lookup intent; returns intent or None."""
+    try:
+        import org_calendar as cal
+        if not cal.ENABLED:
+            return None
+    except Exception:
+        return None
+    text = re.sub(r"^\s*@\S+\s*", "", str(content or "").strip(), count=1)
+    if not _CALENDAR_KW_RE.search(text) or _CALENDAR_WRITE_RE.search(text):
+        return None
+    return {"type": "calendar", "query": text, "confidence": 0.95,
+            "intent_words": text[:40]}
 
 
 def local_erp_doc_intent(content):

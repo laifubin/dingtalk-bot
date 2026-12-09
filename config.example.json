@@ -652,6 +652,14 @@
     "dry_run": false,
     "note": "审批助手：/审批 查看待办，同意 编号 / 驳回 编号 原因 执行；仅显式回复才写操作；首次运行只建基线不通知旧审批。"
   },
+  "org_calendar": {
+    "enabled": true,
+    "list_command": "/日程",
+    "max_items": 20,
+    "allow_all_members": true,
+    "timeout_seconds": 45,
+    "note": "只读查询组织日程：群聊 @机器人 问『今天/明天/本周有什么日程』或发 /日程 [时间]，私聊 /日程 [时间]。仅调用 dws calendar +agenda 只读命令，不创建/修改日程。"
+  },
   "feedback_patch_ctl": {
     "enabled": true,
     "admin_names": [

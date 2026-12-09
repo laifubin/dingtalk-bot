@@ -27,6 +27,7 @@ import oa_approval as oa_appr  # owner self-chat: pending approval list / approv
 import feedback_patch_ctl as fpc  # owner self-chat: review/merge feedback patches + hot reload
 import dev_request as dreq  # owner self-chat: /需求 dev-request queue
 import forward_msg as fwd  # owner self-chat: /转发给 /发送 chat forwarding
+import org_calendar as cal  # owner self-chat: read-only calendar (/日程)
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1259,6 +1260,25 @@ def handle_approval_command(event, content):
     return False
 
 
+def handle_calendar_command(event, content):
+    """Owner self-chat: /日程 [今天|明天|本周|...] — read-only lookup."""
+    if not cal.ENABLED:
+        return False
+    raw = str(content or "").strip()
+    if not (raw == cal.LIST_CMD or raw.startswith(cal.LIST_CMD + " ")
+            or raw.startswith(cal.LIST_CMD + "\t")):
+        return False
+    query = raw[len(cal.LIST_CMD):].strip()
+    try:
+        text = cal.answer(query)
+        send_dm(with_tag(text), SELF_ID)
+        log("INFO", f"calendar list sent query={query[:40]}")
+    except Exception as exc:
+        send_dm(with_tag(f"查询日程失败：{type(exc).__name__}: {exc}"), SELF_ID)
+        log("ERROR", f"calendar list failed: {exc}")
+    return True
+
+
 def handle_patch_command(event, content):
     """Owner self-chat: /补丁, /补丁详情 N, /合并 N, /补丁推送, /补丁回滚."""
     try:
@@ -1477,6 +1497,12 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"approval command failed: {type(exc).__name__}: {exc}")
+        # /日程 ... 只读查询组织日程（今天/明天/本周/...）
+        try:
+            if handle_calendar_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"calendar command failed: {type(exc).__name__}: {exc}")
         # /补丁 ... 反馈补丁候选的查看/合并/推送/回滚 + 热重载
         try:
             if handle_patch_command(event, content):

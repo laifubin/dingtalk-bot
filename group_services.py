@@ -45,6 +45,7 @@ import oa_approval as oa_appr
 import feedback_patch_ctl as fpc  # owner-only feedback patch review/merge + hot reload
 import dev_request as dreq  # owner-only dev-request queue (/需求)
 import forward_msg as fwd  # owner-only chat forwarding (/转发给 /发送)
+import org_calendar as cal  # read-only organization calendar lookup (/日程)
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -323,6 +324,33 @@ def handle_approval_command(event, content):
             log("ERROR", f"oa_approval group action failed: {exc}")
         return True
     return False
+
+
+def handle_calendar_command(event, content):
+    """Read-only organization calendar lookup from a group chat.
+
+    Available to the same members as other group queries; never writes.
+    """
+    if not cal.ENABLED:
+        return False
+    raw = g._strip_mentions(content).strip()
+    if not (raw == cal.LIST_CMD or raw.startswith(cal.LIST_CMD + " ")
+            or raw.startswith(cal.LIST_CMD + "\t")):
+        return False
+    allowed = (g.is_group_member_allowed(event) if cal.ALLOW_ALL_MEMBERS
+               else g.is_query_allowed(event))
+    if not allowed:
+        g.send_webhook("抱歉，查询日程属于受限功能，目前仅对管理员开放。")
+        return True
+    query = raw[len(cal.LIST_CMD):].strip()
+    try:
+        text = cal.answer(query)
+        g.send_webhook(text)
+        log("INFO", f"calendar list sent query={query[:40]}")
+    except Exception as exc:
+        g.send_webhook(f"查询日程失败：{type(exc).__name__}: {exc}")
+        log("ERROR", f"calendar list failed: {exc}")
+    return True
 
 
 def handle_patch_command(event, content):
@@ -677,6 +705,14 @@ def _dispatch_inner(event, seen):
                 return
         except Exception as exc:
             log("ERROR", f"approval command failed: {type(exc).__name__}: {exc}")
+
+    # 0.55) read-only organization calendar (/日程 今天|明天|...).
+    if cal.ENABLED:
+        try:
+            if handle_calendar_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"calendar command failed: {exc}")
 
     # 0.6) owner-only feedback patch merge commands (/补丁 /合并 ...).
     #      Checked against the raw stripped mention text; admin gate is inside
