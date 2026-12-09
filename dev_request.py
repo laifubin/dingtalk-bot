@@ -187,7 +187,7 @@ def handle_command(sender: str, sender_id: str, conversation_id: str,
 
     if raw == "/需求列表":
         pending = [q for q in load_jsonl(REQUEST_FILE)
-                   if str(q.get("status") or "") == "pending"]
+                   if status_of(str(q.get("id") or "")) == "pending"]
         if not pending:
             reply("当前无排队中的开发需求。")
         else:
