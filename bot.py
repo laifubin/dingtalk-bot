@@ -3476,6 +3476,13 @@ def is_bot_sender(sender, sender_id=""):
     names = set(_RELAY_BOT_SENDERS) | {str(x).strip() for x in (CFG.get("bot_senders") or [])}
     ids = {str(b.get("open_dingtalk_id") or "").strip() for b in RELAY_BOTS}
     ids |= {str(x).strip() for x in (CFG.get("bot_senders") or [])}
+    # recall.bot_sender_names 是运维侧登记的机器人显示名清单；群里的其他 AI
+    # 机器人（如智能小助手2）发来的 @ 不能再次触发本机器人，否则会形成
+    # “机器人接机器人指令”的二次回复。
+    for cfg_key in ("recall_monitor", "recall"):
+        recall_cfg = CFG.get(cfg_key) or {}
+        if isinstance(recall_cfg, dict):
+            names |= {str(x).strip() for x in (recall_cfg.get("bot_sender_names") or [])}
     # 所有已配置 bot 实例的 name 与 id 都算机器人（含 bot-b）。
     for b in (BOT_INSTANCES.values() if isinstance(BOT_INSTANCES, dict) else []):
         nm = str(b.get("name") or "").strip()
@@ -4255,6 +4262,96 @@ def extract_text2image_prompt(content, intent=None):
         text = _strip_mentions(content).strip()
     return re.sub(r"\s+", " ", text)
 
+
+def extract_image_keyword(content, intent=None, intent_words=""):
+    """Extract a clean search keyword from a direct image request.
+
+    Prefer the classifier keyword, then its intent_words, then the raw text.
+    The cleanup is intentionally conservative: it only strips leading command
+    words/count words and the trailing noun, so descriptive keywords such as
+    ``古风美女`` or ``花名海报`` stay intact.
+    """
+    candidates = []
+    if intent:
+        candidates.append(str(intent.get("keyword") or ""))
+        candidates.append(str(intent.get("prompt") or ""))
+    candidates.append(str(intent_words or ""))
+    candidates.append(str(content or ""))
+
+    prefixes = [
+        r"^(?:请|麻烦|帮忙|帮我)\s*",
+        r"^(?:去网上|网上|去|来|发|找|搜|搜索)\s*",
+        r"^(?:一|二|两|三|四|五|六|七|八|九|十|\d+)\s*[张幅个]\s*",
+    ]
+    for raw in candidates:
+        text = _strip_mentions(raw).strip().strip("“”\"'")
+        if not text:
+            continue
+        if re.match(r"^https?://", text, re.I):
+            return text
+        changed = True
+        while changed:
+            changed = False
+            for pattern in prefixes:
+                new_text = re.sub(pattern, "", text, count=1, flags=re.I).strip()
+                if new_text != text:
+                    text = new_text
+                    changed = True
+        text = re.sub(r"(?:图片|照片|图)$", "", text).strip().strip("“”\"'")
+        if text:
+            return re.sub(r"\s+", " ", text)
+    return "风景"
+
+
+def handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
+                        intent_words="", content=""):
+    """Execute a direct ``发一张X图`` request without relying on chat fallback."""
+    mention = at_mention(
+        requester_at_ids[0] if requester_at_ids else None, sender)
+    keyword = extract_image_keyword(content, intent, intent_words)
+    count = extract_image_count(content or intent_words, intent)
+
+    if re.match(r"^https?://", keyword, re.I):
+        urls = [keyword]
+        log("INFO", f"image request url={keyword[:120]} msg={msg_id}")
+    else:
+        log("INFO", f"image request msg={msg_id} keyword={keyword} count={count} searching web")
+        urls = search_images(keyword, count=count)
+        for url in urls:
+            log("INFO", f"image found url={url}")
+
+    if not urls:
+        send_webhook(
+            f"{mention} 没搜到「{keyword}」相关的图片，换个关键词再试试？",
+            at_user_ids=requester_at_ids,
+        )
+        log("INFO", f"image 0-hit msg={msg_id} keyword={keyword}")
+        return True
+
+    send_images(urls, caption=f"{mention} 图来啦～", at_user_ids=requester_at_ids)
+    log("INFO", f"image sent for msg={msg_id}: count={len(urls)} keyword={keyword}")
+    return True
+
+
+def handle_text2image_intent(intent, event, sender, requester_at_ids, msg_id,
+                             intent_words="", content=""):
+    """Execute a direct AI image generation request."""
+    mention = at_mention(
+        requester_at_ids[0] if requester_at_ids else None, sender)
+    prompt = extract_text2image_prompt(content or intent_words, intent)
+    if not prompt:
+        send_webhook(f"{mention} 请告诉我具体要画什么～", at_user_ids=requester_at_ids)
+        return True
+    log("INFO", f"text2image request msg={msg_id} prompt={prompt[:120]}")
+    url, err = generate_image(prompt)
+    if not url:
+        send_webhook(
+            f"{mention} 文生图失败：{err or '未知错误'}", at_user_ids=requester_at_ids)
+        log("WARN", f"text2image failed msg={msg_id}: {err}")
+        return True
+    send_images([url], caption=f"{mention} 文生图来啦～", at_user_ids=requester_at_ids)
+    log("INFO", f"text2image sent for msg={msg_id}")
+    return True
 
 
 def extract_video_prompt(content, intent=None):
@@ -9923,6 +10020,12 @@ def _process_event_impl(event, seen):
                     shown.append((uid, nm))  # @userId renders as highlighted @
                 else:
                     log("INFO", f"at names: {shown}")
+        elif intent.get("type") == "image":
+            handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
+                                intent_words=intent_words, content=content)
+        elif intent.get("type") == "text2image":
+            handle_text2image_intent(intent, event, sender, requester_at_ids, msg_id,
+                                     intent_words=intent_words, content=content)
         elif intent.get("type") == "dify_knowledge":
             handle_dify_knowledge(intent, event, sender, requester_at_ids, msg_id)
         elif intent.get("type") == "jenkins":
