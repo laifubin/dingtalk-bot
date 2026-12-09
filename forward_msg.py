@@ -7,11 +7,13 @@
     /转发到 <群名> [内容]      转发到某个群
     /转发给 <姓名>             转发「引用消息」的原文
     /转发到 <群名>             同上
+    多条内容用单独一行 === 分隔，逐条发送；也支持事件里的引用消息列表。
 
 设计要点：
   * 目标由 dws 自己解析：--user-query / --chat-query 要求唯一匹配，避免误发。
   * 只管理员可用（默认），复用 feedback_patch_ctl.is_admin，不在源码写真实人名/群名。
-  * 消息长度有上限，超出截断；失败只回错误说明，不猜测目标、不重试。
+  * 原文以 markdown 发送、默认不加转发头；多条内容逐条发送，保留每段内部格式。
+  * 单条消息长度有上限，超出截断；失败只回错误说明，不猜测目标、不重试。
   * 纯函数负责解析/拼装，便于单元测试；真正发送走 send_forward()。
 """
 
@@ -30,9 +32,10 @@ CFG_FILE = os.path.join(BASE_DIR, "config.json")
 
 CMD_PERSON_DEFAULT = "/转发给"
 CMD_GROUP_DEFAULT = "/转发到"
+ITEM_SEPARATOR_DEFAULT = "==="
 USAGE_DEFAULT = (
     "用法：{person} <姓名> [内容] 转发给个人；{group} <群名> [内容] 转发到群聊。"
-    " 不写内容则转发你引用的那条消息。"
+    " 不写内容则转发你引用的消息；多条内容用单独一行 {sep} 分隔，逐条以 markdown 原样发送。"
 )
 
 
@@ -121,13 +124,55 @@ def quoted_text(event: Optional[Dict[str, Any]]) -> str:
     return str(q.get("content") or q.get("text") or "").strip()
 
 
+def quoted_texts(event: Optional[Dict[str, Any]]) -> List[str]:
+    """All quoted messages in an event (single quote included), in order."""
+    event = event or {}
+    raw = event.get("quoted_messages") or event.get("quotedMessages") or []
+    items: List[str] = []
+    if isinstance(raw, list):
+        for q in raw:
+            if isinstance(q, dict):
+                text = str(q.get("content") or q.get("text") or "").strip()
+                if text:
+                    items.append(text)
+    single = quoted_text(event)
+    if single and single not in items:
+        items.append(single)
+    return items
+
+
+def split_items(payload: str) -> List[str]:
+    """Split a multi-message payload on a standalone separator line.
+
+    Blank lines inside one item are kept, so markdown structure survives.
+    """
+    sep = str(FWD.get("item_separator") or ITEM_SEPARATOR_DEFAULT).strip()
+    text = str(payload or "").replace("\r\n", "\n")
+    if not sep:
+        return [text.strip()] if text.strip() else []
+    items: List[str] = []
+    buf: List[str] = []
+    for line in text.split("\n"):
+        if line.strip() == sep:
+            item = "\n".join(buf).strip()
+            if item:
+                items.append(item)
+            buf = []
+        else:
+            buf.append(line)
+    tail = "\n".join(buf).strip()
+    if tail:
+        items.append(tail)
+    return items
+
+
 def build_message(sender: str, payload: str) -> str:
-    """Prepend a configurable attribution header unless disabled."""
+    """Send the original text as-is; header only when explicitly configured."""
     cap = int(FWD.get("max_chars") or 2000)
     text = str(payload or "").strip()
     if len(text) > cap:
         text = text[:cap] + "…"
-    if not bool(FWD.get("include_header", True)):
+    if not bool(FWD.get("include_header", False)):
         return text
     template = str(FWD.get("header_template") or "【{sender} 转发】")
     try:
@@ -142,7 +187,8 @@ def usage() -> str:
     cmds = dict(_cmd_pairs())
     try:
         return template.format(person=cmds.get("person", CMD_PERSON_DEFAULT),
-                               group=cmds.get("group", CMD_GROUP_DEFAULT))
+                               group=cmds.get("group", CMD_GROUP_DEFAULT),
+                               sep=str(FWD.get("item_separator") or ITEM_SEPARATOR_DEFAULT))
     except Exception:
         return USAGE_DEFAULT
 
@@ -161,7 +207,7 @@ def send_forward(kind: str, target: str, message: str) -> Dict[str, Any]:
     args = [
         "chat", "+messages-send", "--as", "user",
         flag, str(target),
-        "--text", "-", "--body-stdin",
+        "--markdown", "-", "--body-stdin",
         "--ai-tag=false", "--yes", "-f", "json",
     ]
     cmd, kwargs = _dws_cmd(args)
@@ -172,7 +218,7 @@ def send_forward(kind: str, target: str, message: str) -> Dict[str, Any]:
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"dws forward failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
+            f"dws markdown forward failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
         )
     try:
         result = json.loads((proc.stdout or "").strip())
@@ -200,19 +246,28 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
     if not target:
         reply(usage())
         return True
-    payload = payload.strip() or quoted_text(event)
-    if not payload:
+    payload = payload.strip()
+    items = split_items(payload) if payload else quoted_texts(event)
+    if not items:
         reply(usage() + "\n（没有可转发的内容：请写内容或引用一条消息）")
         return True
 
-    message = build_message(sender, payload)
     label = "个人" if kind == "person" else "群聊"
-    try:
-        send_forward(kind, target, message)
-    except Exception as exc:
-        _log("WARN", f"forward failed kind={kind} target={target}: {type(exc).__name__}: {exc}")
-        reply(f"转发到{label}「{target}」失败：{type(exc).__name__}: {exc}")
-        return True
-    _log("INFO", f"forwarded kind={kind} target={target} chars={len(message)}")
-    reply(f"已转发到{label}「{target}」（{len(message)} 字）")
+    total = 0
+    for index, item in enumerate(items, 1):
+        message = build_message(sender, item)
+        try:
+            send_forward(kind, target, message)
+        except Exception as exc:
+            _log("WARN", f"forward failed kind={kind} target={target} item={index}: "
+                         f"{type(exc).__name__}: {exc}")
+            reply(f"转发到{label}「{target}」第 {index} 条失败："
+                  f"{type(exc).__name__}: {exc}")
+            return True
+        total += len(message)
+    _log("INFO", f"forwarded kind={kind} target={target} items={len(items)} chars={total}")
+    if len(items) > 1:
+        reply(f"已转发 {len(items)} 条到{label}「{target}」（共 {total} 字）")
+    else:
+        reply(f"已转发到{label}「{target}」（{total} 字）")
     return True

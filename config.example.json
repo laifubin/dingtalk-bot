@@ -677,9 +677,10 @@
     "to_person_command": "/转发给",
     "to_group_command": "/转发到",
     "max_chars": 2000,
-    "include_header": true,
+    "include_header": false,
     "header_template": "【{sender} 转发】",
-    "note": "管理员在群聊/私聊发 /转发给 <姓名> [内容] 或 /转发到 <群名> [内容]；不写内容则转发引用的那条消息。目标姓名/群名由 dws --user-query/--chat-query 唯一解析，源码不写真实姓名群名。"
+    "item_separator": "===",
+    "note": "管理员在群聊/私聊发 /转发给 <姓名> [内容] 或 /转发到 <群名> [内容]；不写内容则转发引用的消息。多条内容用单独一行 === 分隔，逐条以 markdown 原样转发，不加转发头。目标姓名/群名由 dws --user-query/--chat-query 唯一解析，源码不写真实姓名群名。"
   },
   "req_scanner": {
     "enabled": false,
