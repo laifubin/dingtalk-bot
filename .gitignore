@@ -62,6 +62,9 @@ received*.jpg
 downloads/
 generated/
 
+code_reload_state.json
+code_reload.log
+
 # OS
 .DS_Store
 Thumbs.db

@@ -110,11 +110,14 @@ def kill_pid(pid: int) -> None:
             pass
 
 
-def start_services() -> List[str]:
+def start_services(only=None) -> List[str]:
     pids = load_pids()
     started: List[str] = []
+    wanted = set(only or []) or None
     for svc in SERVICES:
         name = svc["name"]
+        if wanted is not None and name not in wanted:
+            continue
         if alive(pids.get(name, 0)):
             continue
         logf = open(BASE_DIR / svc["log"], "a", encoding="utf-8")
@@ -135,15 +138,20 @@ def start_services() -> List[str]:
     return started
 
 
-def stop_services() -> List[str]:
+def stop_services(only=None) -> List[str]:
     pids = load_pids()
     stopped: List[str] = []
+    wanted = set(only or []) or None
+    remaining = dict(pids)
     for name, pid in list(pids.items()):
+        if wanted is not None and name not in wanted:
+            continue
+        remaining.pop(name, None)
         if alive(pid):
             kill_pid(pid)
             stopped.append(f"{name}:{pid}")
             log(f"stopped {name} pid={pid}")
-    save_pids({})
+    save_pids(remaining)
     return stopped
 
 
@@ -183,15 +191,17 @@ def main() -> int:
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--schedule", action="store_true", help="schedule a delayed reload")
     parser.add_argument("--do-reload", action="store_true", help="internal: perform reload")
+    parser.add_argument("--only", default="", help="comma-separated services to reload")
     parser.add_argument("--delay", type=float, default=4.0)
     args = parser.parse_args()
+    only = [x.strip() for x in args.only.split(",") if x.strip()] or None
 
     if args.do_reload:
         time.sleep(max(0.0, args.delay))
-        log("hot reload begins")
-        stop_services()
+        log(f"hot reload begins only={args.only or 'all'}")
+        stop_services(only)
         time.sleep(1.0)
-        started = start_services()
+        started = start_services(only)
         log(f"hot reload done started={','.join(started) if started else 'none'}")
         return 0
     if args.status:
@@ -201,15 +211,15 @@ def main() -> int:
         schedule_reload(args.delay)
         return 0
     if args.stop:
-        print("stopped:", ", ".join(stop_services()) or "none")
+        print("stopped:", ", ".join(stop_services(only)) or "none")
         return 0
     if args.start:
-        print("started:", ", ".join(start_services()) or "none")
+        print("started:", ", ".join(start_services(only)) or "none")
         return 0
     if args.restart:
-        stop_services()
+        stop_services(only)
         time.sleep(1.0)
-        print("started:", ", ".join(start_services()) or "none")
+        print("started:", ", ".join(start_services(only)) or "none")
         return 0
     parser.print_help()
     return 0

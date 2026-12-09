@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import signal
+import subprocess
 import sys
 import threading
 import time
@@ -32,6 +33,21 @@ from typing import Any, Callable, Dict, Optional
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
 LOG_FILE = BASE_DIR / "unified_workers.log"
+RELOAD_STATE = BASE_DIR / "code_reload_state.json"
+RELOAD_LOG = BASE_DIR / "code_reload.log"
+
+if os.name == "nt":
+    CREATE_FLAGS = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+else:
+    CREATE_FLAGS = 0
+
+# Files whose changes must be picked up by group/direct processes.  Worker/
+# scanner files do not need a chat-service restart.
+_RELOAD_SKIP = {
+    "unified_workers.py", "req_scanner.py", "feedback_auto_fix.py",
+    "wb_task_trigger.py", "hot_reload.py", "README.md",
+    "config.example.json", ".gitignore",
+}
 
 _running = True
 
@@ -66,6 +82,86 @@ def worker_cfg() -> Dict[str, Any]:
     cfg = load_config()
     section = cfg.get("unified_workers") or {}
     return section if isinstance(section, dict) else {}
+
+
+def _git(*args: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(BASE_DIR)] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _load_reload_state() -> Dict[str, Any]:
+    try:
+        obj = json.loads(RELOAD_STATE.read_text(encoding="utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_reload_state(state: Dict[str, Any]) -> None:
+    tmp = RELOAD_STATE.with_name(f"{RELOAD_STATE.name}.tmp.{os.getpid()}")
+    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n",
+                   encoding="utf-8")
+    os.replace(tmp, RELOAD_STATE)
+
+
+def _needs_chat_reload(files) -> bool:
+    for raw in files:
+        path = str(raw or "").replace("\\", "/").strip()
+        if not path or path in _RELOAD_SKIP or path.startswith("test_"):
+            continue
+        if path.endswith(".py") or path == "config.json":
+            return True
+    return False
+
+
+def _code_reload_loop() -> None:
+    """Restart group/direct once main gets a code commit from a dev task."""
+    cfg = (worker_cfg().get("code_reload") or {})
+    if not isinstance(cfg, dict) or not bool(cfg.get("enabled", True)):
+        log("INFO", "code reload watcher disabled")
+        return
+    interval = max(5, int(cfg.get("poll_seconds", 10)))
+    state = _load_reload_state()
+    last = str(state.get("head") or "").strip() or _git("rev-parse", "HEAD")
+    if last and last != state.get("head"):
+        state["head"] = last
+        _save_reload_state(state)
+    log("INFO", f"code reload watcher started poll={interval}s head={last[:8] if last else '?'}")
+
+    while _running:
+        for _ in range(interval):
+            if not _running:
+                return
+            time.sleep(1)
+        head = _git("rev-parse", "HEAD")
+        if not head or head == last:
+            continue
+        files = [x for x in _git("diff", "--name-only", f"{last}..{head}").splitlines() if x.strip()]
+        if _needs_chat_reload(files):
+            log("INFO", f"code reload triggered {last[:8]}->{head[:8]} "
+                        f"files={','.join(files[:5])}")
+            try:
+                logf = open(RELOAD_LOG, "a", encoding="utf-8")
+                subprocess.Popen(
+                    [sys.executable, str(BASE_DIR / "hot_reload.py"),
+                     "--do-reload", "--only", "group,direct", "--delay", "2"],
+                    cwd=str(BASE_DIR), stdin=subprocess.DEVNULL,
+                    stdout=logf, stderr=subprocess.STDOUT,
+                    creationflags=CREATE_FLAGS, close_fds=True,
+                )
+                logf.close()
+            except Exception as exc:
+                log("WARN", f"code reload spawn failed: {type(exc).__name__}: {exc}")
+        last = head
+        state["head"] = last
+        _save_reload_state(state)
 
 
 def _run_worker(name: str, fn: Callable, get_cfg: Optional[Callable] = None) -> None:
@@ -116,6 +212,13 @@ def main() -> int:
             target=_run_worker, args=("req_scanner", rscan.daemon),
             daemon=True, name="req-scanner"))
         log("INFO", "worker registered: req_scanner")
+
+    cr = uw.get("code_reload") or {}
+    cr_enabled = bool(cr.get("enabled", True)) if isinstance(cr, dict) else True
+    if cr_enabled:
+        threads.append(threading.Thread(
+            target=_code_reload_loop, daemon=True, name="code-reload"))
+        log("INFO", "worker registered: code_reload")
 
     if not threads:
         log("WARN", "no worker enabled")

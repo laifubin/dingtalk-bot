@@ -740,6 +740,11 @@
     "enabled": true,
     "feedback_auto_fix": true,
     "req_scanner": true,
+    "code_reload": {
+      "enabled": true,
+      "poll_seconds": 10,
+      "note": "检测 main 新提交后自动只重启 group/direct，让需求代码立即生效；新会话不自行启动服务。"
+    },
     "note": "巡检器+需求扫描合并为独立进程 unified_workers.py，与群聊/私聊解耦；重启群聊/私聊不影响 worker。"
   }
 }
