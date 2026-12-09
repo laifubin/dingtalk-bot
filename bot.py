@@ -410,6 +410,17 @@ def _webhook_post(payload):
     return result
 
 
+def _is_webhook_busy_error(exc):
+    """DingTalk transient -1/系统繁忙 often arrives after the message landed."""
+    msg = str(exc or "")
+    return (
+        "系统繁忙" in msg
+        or "errcode': -1" in msg
+        or 'errcode": -1' in msg
+        or "errcode=-1" in msg
+    )
+
+
 def at_mention(user_id, display_name):
     """DingTalk renders @<userId> into a real highlighted @; @名字 is plain text.
 
@@ -4328,7 +4339,15 @@ def handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
         log("INFO", f"image 0-hit msg={msg_id} keyword={keyword}")
         return True
 
-    send_images(urls, caption=f"{mention} 图来啦～", at_user_ids=requester_at_ids)
+    try:
+        send_images(urls, caption=f"{mention} 图来啦～", at_user_ids=requester_at_ids)
+    except RuntimeError as exc:
+        # 钉钉偶发返回 errcode=-1「系统繁忙」，但图片实际已投递到群里。
+        # 不重试，避免重复发图；只记告警并按成功处理，防止误报失败。
+        if _is_webhook_busy_error(exc):
+            log("WARN", f"image webhook busy, assuming delivered msg={msg_id}: {exc}")
+            return True
+        raise
     log("INFO", f"image sent for msg={msg_id}: count={len(urls)} keyword={keyword}")
     return True
 
@@ -4349,7 +4368,13 @@ def handle_text2image_intent(intent, event, sender, requester_at_ids, msg_id,
             f"{mention} 文生图失败：{err or '未知错误'}", at_user_ids=requester_at_ids)
         log("WARN", f"text2image failed msg={msg_id}: {err}")
         return True
-    send_images([url], caption=f"{mention} 文生图来啦～", at_user_ids=requester_at_ids)
+    try:
+        send_images([url], caption=f"{mention} 文生图来啦～", at_user_ids=requester_at_ids)
+    except RuntimeError as exc:
+        if _is_webhook_busy_error(exc):
+            log("WARN", f"text2image webhook busy, assuming delivered msg={msg_id}: {exc}")
+            return True
+        raise
     log("INFO", f"text2image sent for msg={msg_id}")
     return True
 
