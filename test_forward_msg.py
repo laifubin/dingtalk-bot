@@ -5,11 +5,12 @@ import forward_msg as fwd
 
 
 def test_match_command():
-    assert fwd.match_command("@bot-a /转发给 张三 你好") == ("person", "张三 你好")
-    assert fwd.match_command("/发送 「示例群」 大家好") == ("group", "「示例群」 大家好")
+    assert fwd.match_command("@bot-a /发送 张三 你好") == ("auto", "张三 你好")
+    assert fwd.match_command("/发送 「示例群」 大家好") == ("auto", "「示例群」 大家好")
+    assert fwd.match_command("/转发给 张三 旧口令兼容") == ("person", "张三 旧口令兼容")
     assert fwd.match_command("/转发到 示例群 旧口令兼容") == ("group", "示例群 旧口令兼容")
-    assert fwd.match_command("/转发给") == ("person", "")
-    assert fwd.match_command("/发送\t示例群 hi") == ("group", "示例群 hi")
+    assert fwd.match_command("/发送") == ("auto", "")
+    assert fwd.match_command("/发送\t示例群 hi") == ("auto", "示例群 hi")
     assert fwd.match_command("普通聊天") is None
 
 
@@ -18,6 +19,38 @@ def test_parse_target_body():
     assert fwd.parse_target_body("「示例群」 各位好") == ("示例群", "各位好")
     assert fwd.parse_target_body("张三") == ("张三", "")
     assert fwd.parse_target_body("") == ("", "")
+
+
+def test_detect_kind():
+    old = fwd.resolve_dest_conversation
+
+    def fake(kind, target):
+        if target == "同名":
+            return "cid-both"
+        if target == "张三" and kind == "person":
+            return "cid-person"
+        if target == "示例群" and kind == "group":
+            return "cid-group"
+        raise RuntimeError("no match")
+
+    try:
+        fwd.resolve_dest_conversation = fake
+        assert fwd.detect_kind("张三") == "person"
+        assert fwd.detect_kind("示例群") == "group"
+        try:
+            fwd.detect_kind("同名")
+        except RuntimeError as exc:
+            assert "同时匹配" in str(exc)
+        else:
+            raise AssertionError("ambiguity should raise")
+        try:
+            fwd.detect_kind("不存在")
+        except RuntimeError as exc:
+            assert "无法识别" in str(exc)
+        else:
+            raise AssertionError("unknown target should raise")
+    finally:
+        fwd.resolve_dest_conversation = old
 
 
 def test_quoted_text():
@@ -68,7 +101,7 @@ def test_quoted_texts():
 
 
 def test_handle_command_routes_and_gates():
-    old = (fwd.is_enabled, fwd.is_admin, fwd.send_forward)
+    old = (fwd.is_enabled, fwd.is_admin, fwd.send_forward, fwd.detect_kind)
     sent = []
     replies = []
     try:
@@ -76,12 +109,19 @@ def test_handle_command_routes_and_gates():
         fwd.is_admin = lambda sender, sid: sender == "管理员"
         fwd.send_forward = lambda kind, target, message: sent.append(
             (kind, target, message))
+        fwd.detect_kind = lambda target: "group" if "群" in target else "person"
         event = {"quoted_message": {"content": "引用原文"}}
 
         assert fwd.handle_command("管理员", "id1", event, "/转发给 张三",
                                   replies.append) is True
         assert sent == [("person", "张三", "引用原文")], sent
         assert "已发送到个人" in replies[-1] and "转发 1 条" in replies[-1]
+
+        # /发送 同样支持个人，目标自动识别。
+        sent.clear()
+        assert fwd.handle_command("管理员", "id1", {}, "/发送 张三 你好",
+                                  replies.append) is True
+        assert sent == [("person", "张三", "你好")], sent
 
         # 多条：合并为一条 markdown，保留各段格式，不加转发头。
         sent.clear()
@@ -130,7 +170,8 @@ def test_handle_command_routes_and_gates():
                                   replies.append) is True
         assert "失败" in replies[-1]
     finally:
-        fwd.is_enabled, fwd.is_admin, fwd.send_forward = old
+        (fwd.is_enabled, fwd.is_admin, fwd.send_forward,
+         fwd.detect_kind) = old
 
 
 def test_parse_count_request():
@@ -170,7 +211,7 @@ def test_history_items_side_and_order():
 def test_count_request_uses_native_combine_forward():
     old = (fwd.is_enabled, fwd.is_admin, fwd.fetch_recent_messages,
            fwd.resolve_dest_conversation, fwd.send_combine_forward,
-           fwd.send_single_forward, fwd.send_forward)
+           fwd.send_single_forward, fwd.send_forward, fwd.detect_kind)
     calls = []
     replies = []
     rows = [
@@ -184,6 +225,7 @@ def test_count_request_uses_native_combine_forward():
         fwd.is_admin = lambda sender, sid: sender == "管理员"
         fwd.fetch_recent_messages = lambda cid, n: rows
         fwd.resolve_dest_conversation = lambda kind, target: "cidDEST"
+        fwd.detect_kind = lambda target: "group" if "群" in target else "person"
         fwd.send_combine_forward = lambda src, ids, dest: calls.append(
             ("combine", src, ids, dest))
         fwd.send_single_forward = lambda src, mid, dest: calls.append(
@@ -217,7 +259,7 @@ def test_count_request_uses_native_combine_forward():
     finally:
         (fwd.is_enabled, fwd.is_admin, fwd.fetch_recent_messages,
          fwd.resolve_dest_conversation, fwd.send_combine_forward,
-         fwd.send_single_forward, fwd.send_forward) = old
+         fwd.send_single_forward, fwd.send_forward, fwd.detect_kind) = old
 
 
 def test_send_combine_forward_uses_native_command():
@@ -290,6 +332,7 @@ if __name__ == "__main__":
     for fn in (
         test_match_command,
         test_parse_target_body,
+        test_detect_kind,
         test_quoted_text,
         test_quoted_texts,
         test_split_items_keeps_markdown,

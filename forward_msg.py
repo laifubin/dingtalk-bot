@@ -3,16 +3,17 @@
 """管理员转发聊天消息到指定联系人或群聊（群聊 / 私聊通用）。
 
 用法（命令词可在 config.json 的 forward 段改）：
-    /转发给 <姓名> [内容]      转发给某个人
-    /发送 <群名> [内容]        转发到某个群（旧口令 /转发到 仍兼容）
-    /转发给 <姓名>             转发「引用消息」的原文
-    /发送 <群名>               同上
+    /发送 <姓名> [内容]        转发给某个人（目标自动识别）
+    /发送 <群名> [内容]        转发到某个群（目标自动识别）
+    /发送 <目标>               转发「引用消息」的原文
+    旧口令 /转发给、/转发到 仍兼容，并强制指定个人/群聊目标。
     引用消息 + 手写内容：先发引用消息，再单独发手写内容。
     多条历史消息（上面/最近 N 条、左边 N 条、右边 N 条）用钉钉原生合并转发；
     后面再写内容时，先发历史消息，再单独发手写内容。
     手写内容用单独一行 === 分隔，合并为一条 markdown 发送（无源消息 ID）。
 
 设计要点：
+  * `/发送` 自动识别目标是联系人还是群聊；同名冲突时用旧口令强制指定，避免误发。
   * 目标按姓名/群名解析为唯一 openConversationId，避免误发；群名中的空格可用 `_` 代替。
   * 只管理员可用（默认），复用 feedback_patch_ctl.is_admin，不在源码写真实人名/群名。
   * 有源消息 ID 的历史消息走 dws +messages-combine-forward（单条走 +messages-forward）。
@@ -36,14 +37,14 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_FILE = os.path.join(BASE_DIR, "config.json")
 
-CMD_PERSON_DEFAULT = "/转发给"
-CMD_GROUP_DEFAULT = "/发送"
+CMD_SEND_DEFAULT = "/发送"
+CMD_PERSON_LEGACY = "/转发给"
 CMD_GROUP_LEGACY = "/转发到"
 ITEM_SEPARATOR_DEFAULT = "==="
 MERGE_SEPARATOR = "\n\n---\n\n"
 MERGED_MIN_CHARS = 4000
 USAGE_DEFAULT = (
-    "用法：{person} <姓名> [内容] 转发给个人；{group} <群名> [内容] 转发到群聊。"
+    "用法：{person} <姓名> [内容] 转发给个人；{group} <群名> [内容] 转发到群聊（目标自动识别）。"
     " 不写内容则转发引用的消息；引用消息+手写内容时先发引用再单独发手写内容；"
     "『上面10条/左边5条/右边2条』按口语指定历史条数，用钉钉原生合并转发，"
     "后面再写内容则先发历史再单独发手写；手写多条用单独一行 {sep} 分隔，合并为一条 markdown。"
@@ -89,23 +90,26 @@ def _log(level: str, text: str) -> None:
 
 
 def _primary_cmd_pairs() -> List[Tuple[str, str]]:
-    """Commands shown in help text: person target and the new group target."""
-    pairs = [
-        (str(FWD.get("to_person_command") or CMD_PERSON_DEFAULT).strip(), "person"),
-        (str(FWD.get("to_group_command") or CMD_GROUP_DEFAULT).strip(), "group"),
-    ]
-    return [p for p in pairs if p[0]]
+    """Commands shown in help text: one auto command for both target types."""
+    send = str(FWD.get("send_command") or CMD_SEND_DEFAULT).strip()
+    return [(send, "auto")] if send else []
 
 
 def _cmd_pairs() -> List[Tuple[str, str]]:
-    """All accepted commands, including the legacy group alias.
+    """All accepted commands, including legacy target-specific aliases.
 
     Longest command is tried first so aliases cannot shadow each other.
     """
     pairs = list(_primary_cmd_pairs())
-    primary = {cmd for cmd, _ in pairs}
-    if CMD_GROUP_LEGACY and CMD_GROUP_LEGACY not in primary:
-        pairs.append((CMD_GROUP_LEGACY, "group"))
+    seen = {cmd for cmd, _ in pairs}
+    legacy = (
+        (str(FWD.get("to_person_command") or CMD_PERSON_LEGACY).strip(), "person"),
+        (str(FWD.get("to_group_command") or CMD_GROUP_LEGACY).strip(), "group"),
+    )
+    for cmd, kind in legacy:
+        if cmd and cmd not in seen:
+            pairs.append((cmd, kind))
+            seen.add(cmd)
     return pairs
 
 
@@ -344,9 +348,9 @@ def build_message(sender: str, payload: str, cap: Optional[int] = None) -> str:
 def usage() -> str:
     template = str(FWD.get("usage") or USAGE_DEFAULT)
     cmds = dict(_primary_cmd_pairs())
+    send = cmds.get("auto", str(FWD.get("send_command") or CMD_SEND_DEFAULT).strip())
     try:
-        return template.format(person=cmds.get("person", CMD_PERSON_DEFAULT),
-                               group=cmds.get("group", CMD_GROUP_DEFAULT),
+        return template.format(person=send, group=send,
                                sep=str(FWD.get("item_separator") or ITEM_SEPARATOR_DEFAULT))
     except Exception:
         return USAGE_DEFAULT
@@ -438,6 +442,30 @@ def resolve_dest_conversation(kind: str, target: str) -> str:
     if not cid:
         raise RuntimeError(f"目标「{target}」无法解析会话 ID")
     return cid
+
+
+def detect_kind(target: str) -> str:
+    """Auto-detect whether /发送 target is a person or a group.
+
+    Both lookups are read-only.  If both resolve, the command is ambiguous:
+    use the legacy /转发给 or /转发到 command to force the target type.
+    """
+    target = str(target or "").strip()
+    hits: List[str] = []
+    errors: List[str] = []
+    for kind in ("person", "group"):
+        try:
+            resolve_dest_conversation(kind, target)
+            hits.append(kind)
+        except Exception as exc:
+            errors.append(f"{kind}: {type(exc).__name__}: {exc}")
+    if len(hits) == 1:
+        return hits[0]
+    if len(hits) > 1:
+        raise RuntimeError(
+            f"目标「{target}」同时匹配联系人和群聊，请改用 /转发给 或 /转发到 明确目标"
+        )
+    raise RuntimeError(f"目标「{target}」无法识别为联系人或群聊：{'；'.join(errors)}")
 
 
 def send_combine_forward(src_cid: str, msg_ids: List[str], dest_cid: str) -> Dict[str, Any]:
@@ -532,6 +560,14 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
     if not target:
         reply(usage())
         return True
+    if kind == "auto":
+        try:
+            kind = detect_kind(target)
+        except Exception as exc:
+            _log("WARN", f"target detection failed target={target}: "
+                         f"{type(exc).__name__}: {exc}")
+            reply(f"目标识别失败：{type(exc).__name__}: {exc}")
+            return True
     payload = payload.strip()
     ev = event or {}
     native_ids: List[str] = []
