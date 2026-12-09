@@ -971,19 +971,21 @@ def _save_scan_seen(ids):
 
 
 def _scan_chat_ids(cid):
-    """READ-ONLY: messageIds currently present in a single chat + time span.
+    """READ-ONLY: messageIds currently present in a chat + time span.
 
-    `--limit N` is used first because `--page-all` on single chats can return
-    rc=1 ("hasMore=true 但当前页没有消息") even though it still yields rows.
-    Returns (ids, oldest_time, newest_time, row_count) or an empty result.
+    Try every read variant and keep the result with the OLDEST first message:
+    `--limit 200` is capped at 100 rows by dws and can hide messages that
+    are still inside SCAN_LOOKBACK, while `--page-all --max-items 500` gives
+    a much wider window.  Returns (ids, oldest_time, newest_time, row_count).
     """
     base = ["chat", "+chat-messages", "--group", cid,
             "--no-reactions", "-f", "json"]
     variants = [
-        ["--limit", str(SCAN_MAX_ITEMS)],
         ["--page-all", "--max-items", str(SCAN_MAX_ITEMS)],
+        ["--limit", str(SCAN_MAX_ITEMS)],
         [],
     ]
+    best = None
     for extra in variants:
         try:
             data = _dws_json(base + extra)
@@ -999,8 +1001,12 @@ def _scan_chat_ids(cid):
         ids.discard("")
         times = sorted(str(m.get("createTime") or "") for m in rows
                        if m.get("createTime"))
-        return ids, (times[0] if times else ""), (times[-1] if times else ""), len(rows)
-    return set(), "", "", 0
+        t_oldest = times[0] if times else ""
+        t_newest = times[-1] if times else ""
+        candidate = (ids, t_oldest, t_newest, len(rows))
+        if best is None or (t_oldest and (not best[1] or t_oldest < best[1])):
+            best = candidate
+    return best or (set(), "", "", 0)
 
 
 def format_diff_notice(row, api_text):
@@ -1059,11 +1065,20 @@ def scan_private_recalls():
         ids, t_oldest, t_newest, nrows = _scan_chat_ids(cid)
         if not ids:
             continue
-        # A full page means the list may be TRUNCATED -- old messages could
-        # legitimately be missing. Skip this round rather than false-positive.
+        # A full page can mean TRUNCATION, but only skip when the returned
+        # window does not already cover the full lookback period.  A 500-row
+        # page spanning >48h is safe even though it hit the cap.
         if nrows >= SCAN_MAX_ITEMS:
-            log("DEBUG", f"private-scan skip cid={cid[:16]}: list may be truncated rows={nrows}")
-            continue
+            oldest_ts = 0
+            try:
+                oldest_ts = datetime.strptime(
+                    t_oldest[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+            except Exception:
+                pass
+            if not oldest_ts or (now - oldest_ts) < SCAN_LOOKBACK:
+                log("DEBUG", f"private-scan skip cid={cid[:16]}: "
+                             f"list may be truncated rows={nrows} oldest={t_oldest}")
+                continue
 
         for row in archived:
             mid = str(row.get("message_id") or "").strip()

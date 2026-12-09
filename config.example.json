@@ -341,7 +341,7 @@
     "initial_delay_seconds": 20,
     "grace_seconds": 90,
     "lookback_hours": 48,
-    "max_items": 200,
+    "max_items": 500,
     "min_list_rows": 1,
     "api_confirm": true,
     "notify_unknown": true,

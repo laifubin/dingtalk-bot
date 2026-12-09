@@ -2,12 +2,16 @@
 # -*- coding: utf-8 -*-
 """Unified group-chat service for 示例群聊.
 
-Merges the three former group daemons into ONE process with ONE dws
-subscription:
+Merges the three former group daemons into ONE process with ONE shared
+message subscription plus per-group recall subscriptions:
 
   * bot.py          -> main @bot-a assistant (``g.process_event``)
   * group_chat.py   -> owner-identity "代聊" auto-chat
   * companion.py    -> webhook-identity "陪聊" auto-chat
+  * recall events   -> one `--kind group --events recall` listener per group
+    (`--kind all-group` rejects recall events, so the shared message stream
+    cannot deliver them; without these listeners recalls rely on the slower
+    local archive-vs-list diff scan in direct_reply.py).
 
 Previously each daemon started its own Python process and its own
 ``dws event +listen-im --kind group`` listener; 代聊 and 陪聊 even subscribed
@@ -793,6 +797,14 @@ def main():
         log("INFO", "jenkins build monitor started")
 
     g.start_housekeeping()
+    # all-group cannot subscribe recall events; add one group-scoped recall
+    # listener per configured group so recalls are delivered in seconds
+    # instead of waiting for the local archive-vs-list diff scan.
+    for _cid in GROUP_IDS:
+        threading.Thread(
+            target=_recall_listener_loop, args=(_cid,), daemon=True,
+            name=f"recall-{_cid[:8]}",
+        ).start()
     failures = 0
     while _running:
         started = time.time()
@@ -837,6 +849,95 @@ def _spawn_listener():
     return proc, stderr_file
 
 
+def _spawn_recall_listener(cid):
+    """Dedicated recall subscription for one group.
+
+    `--kind all-group` explicitly rejects `--events recall`, so the shared
+    message stream can never deliver recall events.  A group-scoped listener
+    is the only reliable real-time source; the local archive diff scan in
+    direct_reply.py remains a fallback.
+    """
+    cmd, kwargs = _dws_cmd([
+        "event", "+listen-im",
+        "--kind", "group",
+        "--chat-id", str(cid),
+        "--events", "recall",
+        "-f", "ndjson",
+    ])
+    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    if kwargs:  # .cmd shim uses shell=True, cannot set creationflags
+        creationflags = 0
+    stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=stderr_file,
+        text=True,
+        encoding="utf-8",
+        bufsize=1,
+        creationflags=creationflags,
+        **kwargs,
+    )
+    return proc, stderr_file
+
+
+def _handle_recall_event_async(event, mid):
+    def _worker(ev=event, msg_id=mid):
+        try:
+            dr.handle_recall_event(ev)
+        except Exception as exc:
+            log("ERROR", f"recall handling failed msg={msg_id}: {type(exc).__name__}: {exc}")
+    threading.Thread(target=_worker, daemon=True).start()
+
+
+def _recall_listener_loop(cid):
+    """Keep one group-scoped recall listener alive until shutdown."""
+    while _running:
+        proc, stderr_file, last_event_ts = None, None, time.time()
+        try:
+            proc, stderr_file = _spawn_recall_listener(cid)
+            log("INFO", f"recall listener started pid={proc.pid} cid={cid[:16]}")
+            while _running and proc.poll() is None:
+                line = proc.stdout.readline()
+                if not line:
+                    if proc.poll() is not None:
+                        break
+                    if LISTENER_IDLE_RESTART > 0 and (
+                            time.time() - last_event_ts > LISTENER_IDLE_RESTART):
+                        log("WARN", f"recall listener idle for "
+                                    f"{int(time.time() - last_event_ts)}s, restarting")
+                        break
+                    time.sleep(0.2)
+                    continue
+                event = parse_line(line)
+                if not event:
+                    continue
+                etype = str(event.get("type") or "")
+                if etype not in RECALL_EVENT_TYPES and "recall" not in etype:
+                    continue
+                last_event_ts = time.time()
+                _handle_recall_event_async(event, str(event.get("message_id") or ""))
+        except Exception as exc:
+            log("ERROR", f"recall listener crashed cid={cid[:16]}: "
+                         f"{type(exc).__name__}: {exc}")
+        finally:
+            if proc is not None:
+                log("INFO", f"terminating recall listener cid={cid[:16]}")
+                g.kill_process_tree(proc.pid)
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    pass
+            if stderr_file is not None:
+                try:
+                    stderr_file.close()
+                except Exception:
+                    pass
+        if _running:
+            time.sleep(3)
+
+
 def _listen_once(seen):
     proc, stderr_file = _spawn_listener()
     log("INFO", f"multi-group listener started pid={proc.pid} groups={len(GROUP_IDS)}")
@@ -867,15 +968,10 @@ def _listen_once(seen):
             # likely already in `seen`.  handle_recall_event() dedups by
             # event_id instead, and never enters the reply dispatch path.
             if event.get("type") in RECALL_EVENT_TYPES or "recall" in str(event.get("type") or ""):
-                # send_dm / mget can take up to 45s; never block the group
-                # message loop.  dr.handle_recall_event dedups by event_id
-                # under its own lock, so concurrent delivery is safe.
-                def _recall_worker(ev=event, mid=msg_id):
-                    try:
-                        dr.handle_recall_event(ev)
-                    except Exception as exc:
-                        log("ERROR", f"recall handling failed msg={mid}: {type(exc).__name__}: {exc}")
-                threading.Thread(target=_recall_worker, daemon=True).start()
+                # Keep this path for backwards compatibility if dws ever
+                # starts delivering recall events on the shared stream.
+                # Normal delivery now comes from per-group recall listeners.
+                _handle_recall_event_async(event, msg_id)
                 continue
 
             # Archive every received group message so a later recall event can
