@@ -7,13 +7,15 @@
     /转发到 <群名> [内容]      转发到某个群
     /转发给 <姓名>             转发「引用消息」的原文
     /转发到 <群名>             同上
-    多条内容用单独一行 === 分隔，逐条发送；也支持事件里的引用消息列表。
+    多条内容用单独一行 === 分隔，合并为一条 markdown 发送。
+    口语条数：上面/最近 N 条、左边 N 条（他人）、右边 N 条（本人）。
 
 设计要点：
   * 目标由 dws 自己解析：--user-query / --chat-query 要求唯一匹配，避免误发。
   * 只管理员可用（默认），复用 feedback_patch_ctl.is_admin，不在源码写真实人名/群名。
-  * 原文以 markdown 发送、默认不加转发头；多条内容逐条发送，保留每段内部格式。
-  * 单条消息长度有上限，超出截断；失败只回错误说明，不猜测目标、不重试。
+  * 原文以 markdown 发送、默认不加转发头；多段内容合并为一条，保留每段内部格式。
+  * 口语条数通过只读 dws 接口拉取当前会话历史，左侧=他人发言、右侧=本人发言。
+  * 消息长度有上限，超出截断；失败只回错误说明，不猜测目标、不重试。
   * 纯函数负责解析/拼装，便于单元测试；真正发送走 send_forward()。
 """
 
@@ -33,10 +35,20 @@ CFG_FILE = os.path.join(BASE_DIR, "config.json")
 CMD_PERSON_DEFAULT = "/转发给"
 CMD_GROUP_DEFAULT = "/转发到"
 ITEM_SEPARATOR_DEFAULT = "==="
+MERGE_SEPARATOR = "\n\n---\n\n"
+MERGED_MIN_CHARS = 4000
 USAGE_DEFAULT = (
     "用法：{person} <姓名> [内容] 转发给个人；{group} <群名> [内容] 转发到群聊。"
-    " 不写内容则转发你引用的消息；多条内容用单独一行 {sep} 分隔，逐条以 markdown 原样发送。"
+    " 不写内容则转发引用的消息；多条用单独一行 {sep} 分隔，合并为一条 markdown。"
+    " 也支持『上面10条/左边5条/右边2条』按口语指定历史条数。"
 )
+# 口语条数：上面/最近=全部，左边=他人，右边=本人。
+_COUNT_RE = re.compile(
+    r"(?P<side>上面|上边|以上|前面|最近|左边|左侧|右边|右侧)\s*"
+    r"(?P<num>\d+|[一二三四五六七八九十百]+)\s*条"
+)
+_CN_DIGITS = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 
 
 def load_cfg() -> Dict[str, Any]:
@@ -166,9 +178,126 @@ def split_items(payload: str) -> List[str]:
     return items
 
 
-def build_message(sender: str, payload: str) -> str:
+def _cn_number(text: str) -> int:
+    """Parse 10 / 十 / 十五 / 二十 / 一百零五 style counts."""
+    text = str(text or "").strip()
+    if text.isdigit():
+        return int(text)
+    if not text:
+        return 0
+    text = text.lstrip("零") or "零"
+    if "百" in text:
+        head, tail = text.split("百", 1)
+        return (_cn_number(head) if head else 1) * 100 + _cn_number(tail)
+    if "十" in text:
+        head, tail = text.split("十", 1)
+        return (_cn_number(head) if head else 1) * 10 + _cn_number(tail)
+    if text == "零":
+        return 0
+    return _CN_DIGITS.get(text, 0)
+
+
+def parse_count_request(payload: str) -> Optional[Tuple[str, int]]:
+    """Return (side, count) for '上面10条' / '左边5条' / '右边2条'."""
+    m = _COUNT_RE.search(str(payload or ""))
+    if not m:
+        return None
+    count = _cn_number(m.group("num"))
+    if count <= 0:
+        return None
+    word = m.group("side")
+    side = "self" if word in ("右边", "右侧") else \
+           "others" if word in ("左边", "左侧") else "all"
+    return side, count
+
+
+def fetch_recent_messages(conversation_id: str, limit: int) -> List[Dict[str, Any]]:
+    """READ-ONLY: newest messages of a group/single chat (newest first)."""
+    cid = str(conversation_id or "").strip()
+    if not cid or limit <= 0:
+        return []
+    take = max(50, limit * 4)
+    base = ["chat", "+chat-messages", "--group", cid,
+            "--order", "desc", "--no-reactions", "-f", "json"]
+    # --page-all occasionally returns an empty page with hasMore=true; a
+    # single-page --limit is the known-good fallback (see direct_reply.py).
+    variants = [
+        base + ["--page-all", "--max-items", str(take)],
+        base + ["--limit", str(take)],
+    ]
+    last_exc: Optional[Exception] = None
+    for args in variants:
+        try:
+            cmd, kwargs = _dws_cmd(args)
+            proc = subprocess.run(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, encoding="utf-8", timeout=60, **kwargs,
+            )
+            if proc.returncode != 0:
+                raise RuntimeError(
+                    f"dws history failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
+                )
+            data = json.loads((proc.stdout or "").strip())
+            if isinstance(data, dict) and data.get("error"):
+                raise RuntimeError(f"dws history error: {str(data['error'])[:200]}")
+            rows = (data.get("messages") or []) if isinstance(data, dict) else []
+            out = [m for m in rows if isinstance(m, dict)]
+            if out:
+                return out
+        except Exception as exc:
+            last_exc = exc
+    if last_exc is not None:
+        raise last_exc
+    return []
+
+
+def _message_sender_id(m: Dict[str, Any]) -> str:
+    return str(m.get("senderId") or m.get("sender_open_dingtalk_id") or "").strip()
+
+
+def _is_self_message(m: Dict[str, Any], sender: str, sender_id: str) -> bool:
+    sid = _message_sender_id(m)
+    if sender_id and sid:
+        return sid == str(sender_id)
+    return bool(sender) and str(m.get("sender") or "").strip() == str(sender).strip()
+
+
+def history_items(rows: List[Dict[str, Any]], side: str, count: int,
+                  sender: str, sender_id: str,
+                  skip_message_id: str = "") -> List[str]:
+    """Format the last `count` matching messages, oldest first."""
+    chosen: List[Dict[str, Any]] = []
+    for m in list(rows or []):  # dws returns newest-first
+        if skip_message_id and str(m.get("messageId") or m.get("message_id") or "") \
+                == str(skip_message_id):
+            continue
+        mine = _is_self_message(m, sender, sender_id)
+        if side == "self" and not mine:
+            continue
+        if side == "others" and mine:
+            continue
+        text = str(m.get("text") or m.get("content") or "").strip()
+        if not text:
+            continue
+        chosen.append(m)
+        if len(chosen) >= count:
+            break
+    chosen.reverse()  # forward in chronological order
+    out: List[str] = []
+    for m in chosen:
+        who = str(m.get("sender") or "").strip()
+        when = str(m.get("createTime") or m.get("time") or "").strip()
+        head = f"**{who}**" if who else "**消息**"
+        if when:
+            head += f"（{when[:19]}）"
+        text = str(m.get("text") or m.get("content") or "").strip()
+        out.append(f"{head}\n{text}")
+    return out
+
+
+def build_message(sender: str, payload: str, cap: Optional[int] = None) -> str:
     """Send the original text as-is; header only when explicitly configured."""
-    cap = int(FWD.get("max_chars") or 2000)
+    cap = int(cap if cap is not None else (FWD.get("max_chars") or 2000))
     text = str(payload or "").strip()
     if len(text) > cap:
         text = text[:cap] + "…"
@@ -247,27 +376,41 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
         reply(usage())
         return True
     payload = payload.strip()
-    items = split_items(payload) if payload else quoted_texts(event)
+    ev = event or {}
+    requested = parse_count_request(payload)
+    if requested:
+        side, count = requested
+        cid = str(ev.get("conversation_id") or ev.get("conversationId") or "").strip()
+        try:
+            rows = fetch_recent_messages(cid, count)
+        except Exception as exc:
+            _log("WARN", f"history fetch failed cid={cid}: {type(exc).__name__}: {exc}")
+            reply(f"获取历史消息失败：{type(exc).__name__}: {exc}")
+            return True
+        skip_id = str(ev.get("message_id") or ev.get("messageId") or "").strip()
+        items = history_items(rows, side, count, sender, sender_id, skip_id)
+        if not items:
+            reply(f"没有找到可转发的{count}条历史消息")
+            return True
+    else:
+        items = split_items(payload) if payload else quoted_texts(ev)
     if not items:
-        reply(usage() + "\n（没有可转发的内容：请写内容或引用一条消息）")
+        reply(usage() + "\n（没有可转发的内容：请写内容、引用消息或指定条数）")
         return True
 
     label = "个人" if kind == "person" else "群聊"
-    total = 0
-    for index, item in enumerate(items, 1):
-        message = build_message(sender, item)
-        try:
-            send_forward(kind, target, message)
-        except Exception as exc:
-            _log("WARN", f"forward failed kind={kind} target={target} item={index}: "
-                         f"{type(exc).__name__}: {exc}")
-            reply(f"转发到{label}「{target}」第 {index} 条失败："
-                  f"{type(exc).__name__}: {exc}")
-            return True
-        total += len(message)
-    _log("INFO", f"forwarded kind={kind} target={target} items={len(items)} chars={total}")
+    merged = MERGE_SEPARATOR.join(items)
+    cap = max(int(FWD.get("max_chars") or 2000), MERGED_MIN_CHARS)
+    message = build_message(sender, merged, cap=cap)
+    try:
+        send_forward(kind, target, message)
+    except Exception as exc:
+        _log("WARN", f"forward failed kind={kind} target={target}: {type(exc).__name__}: {exc}")
+        reply(f"转发到{label}「{target}」失败：{type(exc).__name__}: {exc}")
+        return True
+    _log("INFO", f"forwarded kind={kind} target={target} items={len(items)} chars={len(message)}")
     if len(items) > 1:
-        reply(f"已转发 {len(items)} 条到{label}「{target}」（共 {total} 字）")
+        reply(f"已合并转发 {len(items)} 条到{label}「{target}」（共 {len(message)} 字）")
     else:
-        reply(f"已转发到{label}「{target}」（{total} 字）")
+        reply(f"已转发到{label}「{target}」（{len(message)} 字）")
     return True
