@@ -361,15 +361,34 @@ def _unique_match(rows: List[Dict[str, Any]], target: str) -> Dict[str, Any]:
     return hits[0]
 
 
+def _group_name_candidates(target: str) -> List[str]:
+    """Exact name first, then '_' replaced by spaces for chat names."""
+    out = [str(target or "").strip()]
+    spaced = out[0].replace("_", " ").strip()
+    if spaced and spaced not in out:
+        out.append(spaced)
+    return out
+
+
 def resolve_dest_conversation(kind: str, target: str) -> str:
     """Resolve a person/group name to its openConversationId (unique match)."""
     target = str(target or "").strip()
     if not target:
         raise RuntimeError("目标不能为空")
     if kind == "group":
-        data = _dws_json(["chat", "+chat-search", "--query", target, "-f", "json"])
-        rows = [m for m in (data.get("chats") or []) if isinstance(m, dict)]
-        hit = _unique_match(rows, target)
+        hit = None
+        last_error = None
+        for name in _group_name_candidates(target):
+            try:
+                data = _dws_json(["chat", "+chat-search", "--query", name, "-f", "json"])
+                rows = [m for m in (data.get("chats") or []) if isinstance(m, dict)]
+                hit = _unique_match(rows, name)
+                break
+            except RuntimeError as exc:
+                last_error = exc
+                hit = None
+        if hit is None:
+            raise last_error or RuntimeError(f"目标「{target}」无法匹配群聊")
     else:
         data = _dws_json(["contact", "user", "search", "--query", target,
                           "-f", "json"])

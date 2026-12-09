@@ -233,6 +233,28 @@ def test_send_forward_uses_markdown():
         fwd.subprocess.run = old_run
 
 
+def test_resolve_group_target_underscore_to_space():
+    old = fwd._dws_json
+    queries = []
+
+    def fake(args):
+        queries.append(args)
+        q = args[args.index("--query") + 1]
+        if q == "AI 应用开发交流":
+            return {"chats": [{"name": "AI 应用开发交流",
+                                "openConversationId": "cid-spaced"}]}
+        return {"chats": []}
+
+    try:
+        fwd._dws_json = fake
+        cid = fwd.resolve_dest_conversation("group", "AI_应用开发交流")
+        assert cid == "cid-spaced", cid
+        assert queries[0][queries[0].index("--query") + 1] == "AI_应用开发交流"
+        assert queries[1][queries[1].index("--query") + 1] == "AI 应用开发交流"
+    finally:
+        fwd._dws_json = old
+
+
 if __name__ == "__main__":
     for fn in (
         test_match_command,
@@ -247,6 +269,7 @@ if __name__ == "__main__":
         test_handle_command_routes_and_gates,
         test_count_request_uses_native_combine_forward,
         test_send_combine_forward_uses_native_command,
+        test_resolve_group_target_underscore_to_space,
     ):
         fn()
         print("PASS", fn.__name__)
