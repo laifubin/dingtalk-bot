@@ -324,7 +324,9 @@
     "api_lookup": true,
     "notify_unknown": true,
     "include_self_recalls": false,
-    "skip_self_recalls": true
+    "skip_self_recalls": true,
+    "skip_bot_recalls": true,
+    "bot_sender_names": ["<机器人显示名>"]
   },
   "unread_fetch": {
     "enabled": true,

@@ -8875,9 +8875,40 @@ def is_group_member_allowed(event):
 
 
 _JENKINS_LOCAL_RE = re.compile(
-    r"^\s*(?:(dev|test|开发|测试)\s*)?(构建|状态|构建状态|状态查询|重新构建|触发构建|build|status)\s*[～~。.!！]?\s*$",
+    r"^\s*(?:(dev|test|开发|测试)\s*)?(构建|状态|构建状态|状态查询|重新构建|触发构建|build|status)"
+    r"\s*(?P<extra>.*?)\s*[～~。.!！]?\s*$",
     re.I,
 )
+_JENKINS_NAME_SEP_RE = re.compile(r"\s*(?:、|，|,|和|与|及|以及|跟|&)\s*")
+_JENKINS_JOB_WORD_RE = re.compile(
+    r"^(?:dev|test|开发|测试)\s+", re.I)
+
+
+def parse_notify_names(text):
+    """Parse trailing person names such as '张三、李四' from a build command.
+
+    Job words and action words are never treated as recipients.  Names are
+    only used for DMs after a build finishes; an empty list means no DM.
+    """
+    extra = str(text or "").strip(" 　@～~。.!！,，")
+    if not extra:
+        return []
+    out = []
+    for part in _JENKINS_NAME_SEP_RE.split(extra):
+        name = _JENKINS_JOB_WORD_RE.sub("", str(part or "").strip(" 　@～~。.!！"), count=1)
+        name = str(name or "").strip(" 　@～~。.!！")
+        if not name or name.lower() in {
+                "dev", "test", "构建", "build", "状态", "status", "开发", "测试"}:
+            continue
+        out.append(name)
+    return out
+
+
+def notify_names_from_command(content):
+    """Extract the name list after the final 构建/build in any command."""
+    text = re.sub(r"^\s*@\S+\s*", "", str(content or "").strip(), count=1)
+    m = re.search(r"(?:构建|build)\s+(.+?)\s*[～~。.!！]*$", text, re.I)
+    return parse_notify_names(m.group(1) if m else "")
 
 
 def local_jenkins_intent(content):
@@ -8898,17 +8929,16 @@ def local_jenkins_intent(content):
     job_word, action_word = (m.group(1) or "").lower(), m.group(2).lower()
     job = ""
     if job_word in ("dev", "开发"):
-        job = str((JENKINS.get("branch_job_map") or {}).get("dev")
-                  or (JENKINS.get("jobs") or [JENKINS.get("job") or ""])[0])
+        job = "dev"      # resolved to the whitelisted job by _jenkins_resolve_job()
     elif job_word in ("test", "测试"):
-        job = str((JENKINS.get("branch_job_map") or {}).get("test")
-                  or JENKINS.get("default_job")
-                  or (JENKINS.get("jobs") or [JENKINS.get("job") or ""])[0])
+        job = "test"
     if "状态" in action_word or action_word == "status":
         action = "status"
     else:
         action = "trigger"
-    return {"type": "jenkins", "action": action, "job": job, "number": 0}
+    extra = m.groupdict().get("extra") or ""
+    return {"type": "jenkins", "action": action, "job": job, "number": 0,
+            "notify_names": [] if action == "status" else parse_notify_names(extra)}
 
 
 # --------------------------------------------------------------------------
@@ -9196,6 +9226,8 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
     pairs = parse_branch_merge_intents(content)
     if not pairs:
         return False
+    notify_names = notify_names_from_command(content)
+    build_job_override = merge_build_job_from_command(content)
     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
     sources = list(dict.fromkeys(src for src, _, _ in pairs))
     targets = list(dict.fromkeys(dst for _, dst, _ in pairs))
@@ -9208,7 +9240,9 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
     for src, dst, build in pairs:
         try:
             res = gitlab_merge_branches(src, dst, want_build=build,
-                                        requester_at_ids=requester_at_ids)
+                                        requester_at_ids=requester_at_ids,
+                                        notify_names=notify_names,
+                                        build_job_override=build_job_override)
         except Exception as exc:
             details.append(f"❌ {src} → {dst} 合并异常：{type(exc).__name__}")
             log("WARN", f"branch merge failed msg={msg_id} {src}->{dst}: {exc}")
@@ -9218,6 +9252,7 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
                 f"✅ {src} → {dst} 合并成功（MR !{res.get('mr_iid')}）"
                 + (f"\n🔨 {res.get('build_job')} 构建已触发"
                    f"（{res.get('build_message')}），完成后会通知群里"
+                   + (f"，成功后私聊通知：{'、'.join(notify_names)}" if notify_names else "")
                    if res.get("build_job") else
                    (f"\n⏭️ {res.get('build_skipped')}" if res.get("build_skipped") else ""))
             )
@@ -9376,6 +9411,7 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
     requester_at_ids = at_ids
     action = str(intent.get("action") or "status").strip().lower()
     job_name = str(intent.get("job") or "").strip()
+    notify_names = intent.get("notify_names") or notify_names_from_command(content)
     # local fallback: LLM sometimes leaves job blank for "test状态"
     if not job_name:
         low = str(content or "").lower()
@@ -9412,13 +9448,14 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
                 + f"触发人：{sender}\n"
                 + (f"链接：{link}\n" if link else "")
                 + "构建完成后会再通知群里～"
+                + (f"\n成功后私聊通知：{'、'.join(notify_names)}" if notify_names else "")
             )
             send_webhook(start_msg, at_user_ids=requester_at_ids)
         else:
             send_webhook(f"{mention} {msg}" + ("，完成后会通知群里～" if n else ""),
                          at_user_ids=requester_at_ids)
         if n:
-            jenkins_start_follow(job_name, n, requester_at_ids)
+            jenkins_start_follow(job_name, n, requester_at_ids, notify_names)
         log("INFO", f"jenkins trigger by {sender}: {msg}")
     elif action == "log":
         text = jenkins_log(number, job=job_name)
@@ -10432,7 +10469,25 @@ def jenkins_build_detail(job, number):
     return _jenkins_request(f"{_jenkins_job_path(job)}/{int(number)}/api/json")
 
 
-def jenkins_follow_build(job, number, requester_at_ids=None):
+def jenkins_dm_finish(notify_names, msg):
+    """DM named recipients once a build reaches a terminal state."""
+    names = [str(n).strip() for n in (notify_names or []) if str(n).strip()]
+    if not names:
+        return
+    try:
+        import forward_msg as fwd
+    except Exception as exc:
+        log("WARN", f"jenkins dm import failed: {type(exc).__name__}: {exc}")
+        return
+    for name in names:
+        try:
+            fwd.send_forward("person", name, msg)
+            log("INFO", f"jenkins dm sent to {name}")
+        except Exception as exc:
+            log("WARN", f"jenkins dm failed {name}: {type(exc).__name__}: {exc}")
+
+
+def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None):
     """One-shot follow: notify once on a terminal build, then STOP polling.
 
     A terminal state (not building + any non-empty result) always ends the
@@ -10467,6 +10522,8 @@ def jenkins_follow_build(job, number, requester_at_ids=None):
                            f"链接：{detail.get('url') or ''}")
                     try:
                         send_webhook(msg, at_user_ids=requester_at_ids)
+                        if result == "SUCCESS":
+                            jenkins_dm_finish(notify_names, msg)
                         _jenkins_mark_notified(key)
                         log("INFO", f"jenkins follow done {job}#{number} {result}")
                     except Exception as exc:
@@ -10486,17 +10543,19 @@ def jenkins_follow_build(job, number, requester_at_ids=None):
         _jenkins_save_pending(pending)
 
 
-def jenkins_start_follow(job, number, requester_at_ids=None):
+def jenkins_start_follow(job, number, requester_at_ids=None, notify_names=None):
     """Register a triggered build for one-shot following (persisted)."""
+    names = [str(n).strip() for n in (notify_names or []) if str(n).strip()]
     pending = _jenkins_pending()
     if any(str(p.get("job")) == job and int(p.get("number") or 0) == int(number)
            for p in pending):
         return
-    pending.append({"job": job, "number": int(number), "ts": time.time()})
+    pending.append({"job": job, "number": int(number), "ts": time.time(),
+                    "notify_names": names})
     _jenkins_save_pending(pending)
     threading.Thread(
         target=jenkins_follow_build,
-        args=(job, number, requester_at_ids),
+        args=(job, number, requester_at_ids, names),
         daemon=True,
         name=f"jenkins-follow-{job}-{number}",
     ).start()
@@ -10540,7 +10599,7 @@ def jenkins_restore_pending():
         kept.append(p)
         threading.Thread(
             target=jenkins_follow_build,
-            args=(job, int(number), None),
+            args=(job, int(number), None, p.get("notify_names") or []),
             daemon=True,
         ).start()
     if len(kept) != len(pending):
@@ -11238,6 +11297,12 @@ def parse_branch_merge_intents(content):
     is merged into every target (cartesian product), skipping src==dst.
     """
     text = re.sub(r"^\s*@\S+\s*", "", str(content or "").strip(), count=1)
+    # Normalise "分支1>分支2 dev build 张三、李四" to the canonical "…>… 构建"
+    # so the existing merge pattern still matches; names/job are read
+    # separately by notify_names_from_command() / merge_build_job_from_command().
+    tail = re.search(r"\s*(?:构建|build)(?:\s+.*)?$", text, re.I)
+    if tail:
+        text = text[:tail.start()].rstrip() + " 构建"
     m = _BRANCH_MERGE_RE.match(text)
     if m:
         sources = [s.strip() for s in _BRANCH_LIST_SEP_RE.split(m.group(1)) if s.strip()]
@@ -11287,6 +11352,16 @@ def parse_branch_merge_intent(content):
     return pairs[0] if pairs else None
 
 
+def merge_build_job_from_command(content):
+    """Explicit Jenkins job word in a merge command: 'A>B dev build 张三'."""
+    m = re.search(r"(?:^|[\s>])(dev|test|开发|测试)\s+(?:构建|build)\b",
+                  str(content or ""), re.I)
+    if not m:
+        return ""
+    word = m.group(1).lower()
+    return "dev" if word in ("dev", "开发") else "test"
+
+
 def _mr_bad_state(mr):
     """Return a human reason when an MR cannot be merged, else ''."""
     if not isinstance(mr, dict):
@@ -11331,7 +11406,8 @@ def _wait_mr_mergeable(project, iid, timeout=30, interval=2, note=None):
 
 
 def gitlab_merge_branches(source, target, want_build=False, progress=None,
-                          requester_at_ids=None):
+                          requester_at_ids=None, notify_names=None,
+                          build_job_override=""):
     """Create (or reuse) an MR source->target, wait until mergeable, then merge.
 
     Returns a dict:
@@ -11408,13 +11484,27 @@ def gitlab_merge_branches(source, target, want_build=False, progress=None,
         # ANY source->target pair may be merged; only dev/test have a job.
         job = ""
         if want_build:
-            job = str((MERGE_CFG.get("branch_job_map") or {}).get(target) or "").strip()
+            job = str(build_job_override or "").strip()
+            if job:
+                try:
+                    job = _jenkins_resolve_job(job)
+                    note(f"构建任务按指令指定：{job}")
+                except ValueError:
+                    note(f"指令指定的构建任务 {job} 不在白名单，忽略该指定")
+                    job = ""
             if not job:
-                note(f"目标分支 {target} 没有构建映射，合并后忽略构建")
-            elif job not in _jenkins_jobs():
-                note(f"Jenkins 任务 {job} 不在白名单，合并后忽略构建")
-                job = ""
-            else:
+                mapped = str((MERGE_CFG.get("branch_job_map") or {}).get(target) or "").strip()
+                if mapped:
+                    try:
+                        job = _jenkins_resolve_job(mapped)
+                    except ValueError:
+                        note(f"Jenkins 任务 {mapped} 不在白名单，合并后忽略构建")
+                else:
+                    try:
+                        job = _jenkins_resolve_job(target)
+                    except ValueError:
+                        note(f"目标分支 {target} 没有构建映射，合并后忽略构建")
+            if job:
                 result["build_job"] = job
 
         # Idempotency: reuse an open MR for the same source->target.
@@ -11537,7 +11627,7 @@ def gitlab_merge_branches(source, target, want_build=False, progress=None,
                     # Same one-shot completion notice as the plain 构建 branch:
                     # the group gets a SUCCESS/FAILURE message when it finishes.
                     try:
-                        jenkins_start_follow(job, number, requester_at_ids)
+                        jenkins_start_follow(job, number, requester_at_ids, notify_names)
                     except Exception as exc:
                         log("WARN", f"jenkins follow start failed {job}#{number}: {exc}")
                 if number is None:

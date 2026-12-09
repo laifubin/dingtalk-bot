@@ -90,6 +90,63 @@ OWNER_NAMES = {
 OWNER_NAMES.add(str(RECALL_MON.get("owner_name") or "").strip()) if RECALL_MON.get("owner_name") else None
 OWNER_NAMES.discard("")
 
+# Bot identities that must never appear in the recall ledger: a bot's own
+# message being withdrawn is normal operation noise, not a user recall.
+# Sources: shared bot.py helpers, per-group `bots`, `relay.bots` aliases and
+# the legacy `bot_senders` list.  Values are compared case-insensitively.
+BOT_IDENTITIES = {n.lower() for n in g._all_bot_names()}
+for _b in (CFG.get("bots") or []):
+    for _k in ("name", "mention_token", "open_dingtalk_id", "open_bot_id"):
+        _v = str(_b.get(_k) or "").strip().lstrip("@")
+        if _v:
+            BOT_IDENTITIES.add(_v.lower())
+for _b in ((CFG.get("relay") or {}).get("bots") or []):
+    for _k in ("name", "open_dingtalk_id", "open_bot_id"):
+        _v = str(_b.get(_k) or "").strip().lstrip("@")
+        if _v:
+            BOT_IDENTITIES.add(_v.lower())
+    for _v in (_b.get("aliases") or []):
+        _v = str(_v or "").strip().lstrip("@")
+        if _v:
+            BOT_IDENTITIES.add(_v.lower())
+for _v in (CFG.get("bot_senders") or []):
+    _v = str(_v or "").strip().lstrip("@")
+    if _v:
+        BOT_IDENTITIES.add(_v.lower())
+for _v in (RECALL_MON.get("bot_sender_names") or []):
+    _v = str(_v or "").strip().lstrip("@")
+    if _v:
+        BOT_IDENTITIES.add(_v.lower())
+BOT_IDENTITIES.discard("")
+SKIP_BOT_RECALLS = bool(RECALL_MON.get("skip_bot_recalls", True))
+
+
+def _is_bot_identity(value=""):
+    s = str(value or "").strip().lstrip("@").lower()
+    return bool(s) and s in BOT_IDENTITIES
+
+
+def _group_name_for_cid(conversation_id=""):
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return "未知群"
+    for b in (CFG.get("bots") or []):
+        if str(b.get("conversation_id") or "").strip() == cid:
+            return str(b.get("group_name") or b.get("name") or "未知群").strip()
+    if cid == str(CFG.get("conversation_id") or "").strip():
+        return str(CFG.get("group_name") or "未知群").strip()
+    return f"未知群({cid[:8]})"
+
+
+def _recaller_name(event, row):
+    """The person who pressed recall -- never the original sender."""
+    for key in ("recaller", "recaller_name", "operator_name", "user_name"):
+        v = str(event.get(key) or "").strip()
+        if v:
+            return v
+    v = str(event.get("recaller_open_dingtalk_id") or "").strip()
+    return v or "未知"
+
 
 def _is_owner_recall(recaller="", recaller_id=""):
     """True when the recaller is the owner (by id or display name)."""
@@ -495,15 +552,16 @@ def lookup_message_by_api(message_id):
 
 
 def format_recall_notice(event, row):
-    """Minimal DM per owner preference (2026-12-01): title with
-    「群聊/撤回人」, send time and recalled content ONLY."""
-    recaller = str(event.get("recaller") or (row or {}).get("sender") or "未知").strip()
+    """Minimal DM: real group name + real recaller, send time, content only."""
+    group = _group_name_for_cid(
+        event.get("conversation_id") or (row or {}).get("conversation_id") or "")
+    recaller = _recaller_name(event, row or {})
     sent_time = str((row or {}).get("time") or "").strip()
     text = str((row or {}).get("content") or (row or {}).get("text") or "").strip()
     if len(text) > RECALL_MAX_CHARS:
         text = text[:RECALL_MAX_CHARS] + "…"
     return "\n".join([
-        f"【撤回记录】 群聊/{recaller}",
+        f"【撤回记录】 {group}/{recaller}",
         f"发送时间：{sent_time or '未知'}",
         "撤回内容：",
         text or "（未取回）",
@@ -529,6 +587,11 @@ def handle_recall_event(event):
     if SKIP_SELF_RECALLS and _is_owner_recall(
             event.get("recaller"), event.get("recaller_open_dingtalk_id")):
         _log("INFO", f"recall skipped: owner self-recall msg={mid}")
+        return False
+    if SKIP_BOT_RECALLS and any(_is_bot_identity(v) for v in (
+            event.get("sender"), event.get("sender_open_dingtalk_id"),
+            event.get("recaller"), event.get("recaller_open_dingtalk_id"))):
+        _log("INFO", f"recall skipped: bot message msg={mid}")
         return False
     if not RECALL_MON.get("include_self_recalls", True):
         if str(event.get("recaller_open_dingtalk_id") or "") == SELF_ID:
@@ -558,7 +621,8 @@ def handle_recall_event(event):
         "event_id": key,
         "message_id": mid,
         "conversation_id": str(event.get("conversation_id") or ""),
-        "recaller": str(event.get("recaller") or ""),
+        "group_name": _group_name_for_cid(event.get("conversation_id") or ""),
+        "recaller": _recaller_name(event, row or {}),
         "sender": str(event.get("sender") or (row or {}).get("sender") or ""),
         "recall_time": str(event.get("recall_time") or ""),
         "content": str((row or {}).get("content") or ""),
@@ -973,6 +1037,9 @@ def scan_private_recalls():
     by_cid = {}
     for row in rows:
         if str(row.get("sender_open_dingtalk_id") or "").strip() == SELF_ID:
+            continue
+        if SKIP_BOT_RECALLS and any(_is_bot_identity(v) for v in (
+                row.get("sender"), row.get("sender_open_dingtalk_id"))):
             continue
         if SKIP_SELF_RECALLS and str(row.get("sender") or "").strip() in OWNER_NAMES:
             continue
