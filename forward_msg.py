@@ -7,13 +7,14 @@
     /转发到 <群名> [内容]      转发到某个群
     /转发给 <姓名>             转发「引用消息」的原文
     /转发到 <群名>             同上
-    多条内容用单独一行 === 分隔，合并为一条 markdown 发送。
-    口语条数：上面/最近 N 条、左边 N 条（他人）、右边 N 条（本人）。
+    多条历史消息（上面/最近 N 条、左边 N 条、右边 N 条）用钉钉原生合并转发。
+    手写内容用单独一行 === 分隔，合并为一条 markdown 发送（无源消息 ID）。
 
 设计要点：
-  * 目标由 dws 自己解析：--user-query / --chat-query 要求唯一匹配，避免误发。
+  * 目标按姓名/群名解析为唯一 openConversationId，避免误发。
   * 只管理员可用（默认），复用 feedback_patch_ctl.is_admin，不在源码写真实人名/群名。
-  * 原文以 markdown 发送、默认不加转发头；多段内容合并为一条，保留每段内部格式。
+  * 有源消息 ID 的历史消息走 dws +messages-combine-forward（单条走 +messages-forward）。
+  * 无源消息 ID 的手写内容以 markdown 合并发送、默认不加转发头，保留每段内部格式。
   * 口语条数通过只读 dws 接口拉取当前会话历史，左侧=他人发言、右侧=本人发言。
   * 消息长度有上限，超出截断；失败只回错误说明，不猜测目标、不重试。
   * 纯函数负责解析/拼装，便于单元测试；真正发送走 send_forward()。
@@ -39,8 +40,8 @@ MERGE_SEPARATOR = "\n\n---\n\n"
 MERGED_MIN_CHARS = 4000
 USAGE_DEFAULT = (
     "用法：{person} <姓名> [内容] 转发给个人；{group} <群名> [内容] 转发到群聊。"
-    " 不写内容则转发引用的消息；多条用单独一行 {sep} 分隔，合并为一条 markdown。"
-    " 也支持『上面10条/左边5条/右边2条』按口语指定历史条数。"
+    " 不写内容则转发引用的消息；『上面10条/左边5条/右边2条』按口语指定历史条数，"
+    "用钉钉原生合并转发；手写多条用单独一行 {sep} 分隔，合并为一条 markdown。"
 )
 # 口语条数：上面/最近=全部，左边=他人，右边=本人。
 _COUNT_RE = re.compile(
@@ -228,19 +229,8 @@ def fetch_recent_messages(conversation_id: str, limit: int) -> List[Dict[str, An
     last_exc: Optional[Exception] = None
     for args in variants:
         try:
-            cmd, kwargs = _dws_cmd(args)
-            proc = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                text=True, encoding="utf-8", timeout=60, **kwargs,
-            )
-            if proc.returncode != 0:
-                raise RuntimeError(
-                    f"dws history failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
-                )
-            data = json.loads((proc.stdout or "").strip())
-            if isinstance(data, dict) and data.get("error"):
-                raise RuntimeError(f"dws history error: {str(data['error'])[:200]}")
-            rows = (data.get("messages") or []) if isinstance(data, dict) else []
+            data = _dws_json(args)
+            rows = data.get("messages") or []
             out = [m for m in rows if isinstance(m, dict)]
             if out:
                 return out
@@ -262,10 +252,10 @@ def _is_self_message(m: Dict[str, Any], sender: str, sender_id: str) -> bool:
     return bool(sender) and str(m.get("sender") or "").strip() == str(sender).strip()
 
 
-def history_items(rows: List[Dict[str, Any]], side: str, count: int,
-                  sender: str, sender_id: str,
-                  skip_message_id: str = "") -> List[str]:
-    """Format the last `count` matching messages, oldest first."""
+def select_history_messages(rows: List[Dict[str, Any]], side: str, count: int,
+                            sender: str, sender_id: str,
+                            skip_message_id: str = "") -> List[Dict[str, Any]]:
+    """Pick the last `count` matching messages, chronological (oldest first)."""
     chosen: List[Dict[str, Any]] = []
     for m in list(rows or []):  # dws returns newest-first
         if skip_message_id and str(m.get("messageId") or m.get("message_id") or "") \
@@ -276,15 +266,22 @@ def history_items(rows: List[Dict[str, Any]], side: str, count: int,
             continue
         if side == "others" and mine:
             continue
-        text = str(m.get("text") or m.get("content") or "").strip()
-        if not text:
+        if not str(m.get("text") or m.get("content") or "").strip():
             continue
         chosen.append(m)
         if len(chosen) >= count:
             break
-    chosen.reverse()  # forward in chronological order
+    chosen.reverse()
+    return chosen
+
+
+def history_items(rows: List[Dict[str, Any]], side: str, count: int,
+                  sender: str, sender_id: str,
+                  skip_message_id: str = "") -> List[str]:
+    """Format the last `count` matching messages, oldest first."""
     out: List[str] = []
-    for m in chosen:
+    for m in select_history_messages(rows, side, count, sender, sender_id,
+                                     skip_message_id):
         who = str(m.get("sender") or "").strip()
         when = str(m.get("createTime") or m.get("time") or "").strip()
         head = f"**{who}**" if who else "**消息**"
@@ -328,6 +325,100 @@ def _dws_cmd(args: List[str]) -> Tuple[Any, Dict[str, Any]]:
     if os.name == "nt" and str(dws).lower().endswith(".cmd"):
         return " ".join('"' + str(a) + '"' for a in full), {"shell": True}
     return full, {}
+
+
+def _dws_json(args: List[str], timeout: int = 60) -> Dict[str, Any]:
+    """Run a dws command that prints a JSON document."""
+    cmd, kwargs = _dws_cmd(args)
+    proc = subprocess.run(
+        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", timeout=timeout, **kwargs,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"dws failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
+        )
+    try:
+        data = json.loads((proc.stdout or "").strip())
+    except ValueError:
+        raise RuntimeError(f"bad dws output: {(proc.stdout or '')[:200]}")
+    if isinstance(data, dict) and data.get("error"):
+        raise RuntimeError(f"dws error: {str(data['error'])[:200]}")
+    return data if isinstance(data, dict) else {}
+
+
+def _unique_match(rows: List[Dict[str, Any]], target: str) -> Dict[str, Any]:
+    """Require exactly one exact name match; never guess a recipient."""
+    want = str(target or "").strip()
+    hits = [row for row in rows
+            if want and want in (str(row.get("name") or "").strip(),
+                                 str(row.get("title") or "").strip(),
+                                 str(row.get("nick") or "").strip())]
+    if len(hits) != 1:
+        names = [str(hit.get("name") or hit.get("title") or hit.get("nick") or "")
+                 for hit in hits]
+        raise RuntimeError(f"目标「{want}」匹配 {len(hits)} 个候选：{', '.join(names) or '无'}")
+    return hits[0]
+
+
+def resolve_dest_conversation(kind: str, target: str) -> str:
+    """Resolve a person/group name to its openConversationId (unique match)."""
+    target = str(target or "").strip()
+    if not target:
+        raise RuntimeError("目标不能为空")
+    if kind == "group":
+        data = _dws_json(["chat", "+chat-search", "--query", target, "-f", "json"])
+        rows = [m for m in (data.get("chats") or []) if isinstance(m, dict)]
+        hit = _unique_match(rows, target)
+    else:
+        data = _dws_json(["contact", "user", "search", "--query", target,
+                          "-f", "json"])
+        rows = [m for m in (data.get("result") or []) if isinstance(m, dict)]
+        hit = _unique_match(rows, target)
+        oid = str(hit.get("openDingTalkId") or "").strip()
+        if not oid:
+            raise RuntimeError(f"目标「{target}」缺少 openDingTalkId")
+        info = _dws_json(["chat", "+conversation-info", "--open-dingtalk-id", oid,
+                          "-f", "json"])
+        conv = (info.get("result") or {}).get("conversationInfo") or {}
+        hit = conv if isinstance(conv, dict) else {}
+    cid = str(hit.get("openConversationId") or "").strip()
+    if not cid:
+        raise RuntimeError(f"目标「{target}」无法解析会话 ID")
+    return cid
+
+
+def send_combine_forward(src_cid: str, msg_ids: List[str], dest_cid: str) -> Dict[str, Any]:
+    """Use DingTalk's native combined-forward for existing source messages."""
+    ids = [str(mid).strip() for mid in msg_ids if str(mid).strip()]
+    if len(ids) < 2:
+        raise RuntimeError("合并转发至少需要 2 条消息")
+    args = [
+        "chat", "+messages-combine-forward",
+        "--src-conversation-id", str(src_cid),
+        "--msg-ids", ",".join(ids),
+        "--dest-conversation-id", str(dest_cid),
+        "--yes", "-f", "json",
+    ]
+    result = _dws_json(args)
+    if result.get("ok") is False or result.get("success") is False:
+        raise RuntimeError(f"dws combine forward failed: {str(result)[:200]}")
+    return result
+
+
+def send_single_forward(src_cid: str, msg_id: str, dest_cid: str) -> Dict[str, Any]:
+    """Use DingTalk's native single-message forward."""
+    args = [
+        "chat", "+messages-forward",
+        "--src-conversation-id", str(src_cid),
+        "--msg-id", str(msg_id),
+        "--dest-conversation-id", str(dest_cid),
+        "--yes", "-f", "json",
+    ]
+    result = _dws_json(args)
+    if result.get("ok") is False or result.get("success") is False:
+        raise RuntimeError(f"dws forward failed: {str(result)[:200]}")
+    return result
 
 
 def send_forward(kind: str, target: str, message: str) -> Dict[str, Any]:
@@ -377,21 +468,28 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
         return True
     payload = payload.strip()
     ev = event or {}
+    native_ids: List[str] = []
+    src_cid = ""
     requested = parse_count_request(payload)
     if requested:
         side, count = requested
-        cid = str(ev.get("conversation_id") or ev.get("conversationId") or "").strip()
+        src_cid = str(ev.get("conversation_id") or ev.get("conversationId") or "").strip()
         try:
-            rows = fetch_recent_messages(cid, count)
+            rows = fetch_recent_messages(src_cid, count)
         except Exception as exc:
-            _log("WARN", f"history fetch failed cid={cid}: {type(exc).__name__}: {exc}")
+            _log("WARN", f"history fetch failed cid={src_cid}: {type(exc).__name__}: {exc}")
             reply(f"获取历史消息失败：{type(exc).__name__}: {exc}")
             return True
         skip_id = str(ev.get("message_id") or ev.get("messageId") or "").strip()
-        items = history_items(rows, side, count, sender, sender_id, skip_id)
-        if not items:
+        selected = select_history_messages(rows, side, count, sender, sender_id, skip_id)
+        if not selected:
             reply(f"没有找到可转发的{count}条历史消息")
             return True
+        items = history_items(rows, side, count, sender, sender_id, skip_id)
+        ids = [str(m.get("messageId") or m.get("message_id") or "").strip()
+               for m in selected]
+        if src_cid and all(ids):
+            native_ids = ids
     else:
         items = split_items(payload) if payload else quoted_texts(ev)
     if not items:
@@ -399,6 +497,25 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
         return True
 
     label = "个人" if kind == "person" else "群聊"
+    if native_ids:
+        try:
+            dest_cid = resolve_dest_conversation(kind, target)
+            if len(native_ids) > 1:
+                send_combine_forward(src_cid, native_ids, dest_cid)
+            else:
+                send_single_forward(src_cid, native_ids[0], dest_cid)
+        except Exception as exc:
+            _log("WARN", f"native forward failed kind={kind} target={target}: "
+                         f"{type(exc).__name__}: {exc}")
+            reply(f"转发到{label}「{target}」失败：{type(exc).__name__}: {exc}")
+            return True
+        _log("INFO", f"native forwarded kind={kind} target={target} ids={len(native_ids)}")
+        if len(native_ids) > 1:
+            reply(f"已用钉钉合并转发 {len(native_ids)} 条到{label}「{target}」")
+        else:
+            reply(f"已用钉钉转发 1 条到{label}「{target}」")
+        return True
+
     merged = MERGE_SEPARATOR.join(items)
     cap = max(int(FWD.get("max_chars") or 2000), MERGED_MIN_CHARS)
     message = build_message(sender, merged, cap=cap)

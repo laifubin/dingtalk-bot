@@ -148,9 +148,11 @@ def test_history_items_side_and_order():
     assert len(fwd.history_items(rows, "others", 2, "管理员", "id1", "cmd")) == 1
 
 
-def test_count_request_merges_history():
-    old = (fwd.is_enabled, fwd.is_admin, fwd.send_forward, fwd.fetch_recent_messages)
-    sent = []
+def test_count_request_uses_native_combine_forward():
+    old = (fwd.is_enabled, fwd.is_admin, fwd.fetch_recent_messages,
+           fwd.resolve_dest_conversation, fwd.send_combine_forward,
+           fwd.send_single_forward, fwd.send_forward)
+    calls = []
     replies = []
     rows = [
         {"messageId": "cmd", "sender": "管理员", "senderId": "id1",
@@ -162,22 +164,48 @@ def test_count_request_merges_history():
         fwd.is_enabled = lambda: True
         fwd.is_admin = lambda sender, sid: sender == "管理员"
         fwd.fetch_recent_messages = lambda cid, n: rows
-        fwd.send_forward = lambda kind, target, message: sent.append(
-            (kind, target, message))
-        event = {"conversation_id": "cid", "message_id": "cmd"}
+        fwd.resolve_dest_conversation = lambda kind, target: "cidDEST"
+        fwd.send_combine_forward = lambda src, ids, dest: calls.append(
+            ("combine", src, ids, dest))
+        fwd.send_single_forward = lambda src, mid, dest: calls.append(
+            ("single", src, mid, dest))
+        fwd.send_forward = lambda kind, target, message: calls.append(
+            ("markdown", kind, target, message))
+        event = {"conversation_id": "cidSRC", "message_id": "cmd"}
+
         assert fwd.handle_command("管理员", "id1", event, "/转发给 张三 上面2条",
                                   replies.append) is True
-        assert len(sent) == 1 and "一" in sent[0][2] and "**二**" in sent[0][2], sent
-        assert sent[0][2].index("一") < sent[0][2].index("**二**")
-        assert "已合并转发 2 条" in replies[-1]
+        assert calls == [("combine", "cidSRC", ["m1", "m2"], "cidDEST")], calls
+        assert "钉钉合并转发" in replies[-1]
 
-        sent.clear()
+        calls.clear()
         assert fwd.handle_command("管理员", "id1", event, "/转发给 张三 右边1条",
                                   replies.append) is True
-        assert len(sent) == 1 and "**管理员**" in sent[0][2], sent
+        assert calls == [("single", "cidSRC", "m2", "cidDEST")], calls
+        assert "钉钉转发" in replies[-1]
     finally:
-        (fwd.is_enabled, fwd.is_admin, fwd.send_forward,
-         fwd.fetch_recent_messages) = old
+        (fwd.is_enabled, fwd.is_admin, fwd.fetch_recent_messages,
+         fwd.resolve_dest_conversation, fwd.send_combine_forward,
+         fwd.send_single_forward, fwd.send_forward) = old
+
+
+def test_send_combine_forward_uses_native_command():
+    old_json = fwd._dws_json
+    seen = {}
+
+    def fake_json(args):
+        seen["args"] = args
+        return {"ok": True}
+
+    try:
+        fwd._dws_json = fake_json
+        fwd.send_combine_forward("cidSRC", ["m1", "m2"], "cidDEST")
+        args = seen["args"]
+        assert args[1] == "+messages-combine-forward", args
+        assert args[args.index("--msg-ids") + 1] == "m1,m2", args
+        assert "--yes" in args, args
+    finally:
+        fwd._dws_json = old_json
 
 
 def test_send_forward_uses_markdown():
@@ -217,7 +245,8 @@ if __name__ == "__main__":
         test_build_message_header_and_cap,
         test_send_forward_uses_markdown,
         test_handle_command_routes_and_gates,
-        test_count_request_merges_history,
+        test_count_request_uses_native_combine_forward,
+        test_send_combine_forward_uses_native_command,
     ):
         fn()
         print("PASS", fn.__name__)
