@@ -58,7 +58,7 @@ python -u unified_workers.py
 - 机器人名、管理员姓名、群名等身份信息全部由 `identity` / `bots` / `query_whitelist` 等配置驱动，源码中没有真实名称；不填 `identity` 时程序会从既有白名单自动回退。
 - `dify.merged_text_workflow=true` 时所有文本生成子模块统一走 `dify.text_analyst` 应用。
 - `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=60`（1 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
-- `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。可用 `python req_scanner.py --status` 查看队列状态。
+- `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。需求写入 `done/failed` 后，worker 的完成通知线程（默认 10 秒检查一次）会自动私聊通知管理员，首次启动只建基线、不补发历史需求。可用 `python req_scanner.py --status` 查看队列状态。
 - `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
 - 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
 

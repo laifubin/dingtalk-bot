@@ -23,6 +23,7 @@ req_scanner_state.json
 req_scanner_worktrees/
 req_scanner_patches/
 req_delegate_state.json
+req_result_notify_state.json
 companion_state.json
 companion_seen.json
 group_chat_seen.json

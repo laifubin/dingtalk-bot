@@ -360,6 +360,64 @@ def notify_owner(cfg: Dict[str, Any], scfg: Dict[str, Any], text: str) -> None:
 
 
 # ---------------------------------------------------------------------------
+# completion notifications
+# ---------------------------------------------------------------------------
+
+def notify_finished_results(cfg: Dict[str, Any], scfg: Dict[str, Any]) -> None:
+    """DM the owner once for every newly finished dev request."""
+    state_path = path_cfg(scfg, "result_notify_state_file",
+                          "req_result_notify_state.json")
+    result_file = path_cfg(scfg, "result_file", "req_results.jsonl")
+    results = load_jsonl(result_file)
+    terminal = [r for r in results
+                if str(r.get("status") or "") in ("done", "failed", "cancelled")]
+    state = load_state(state_path)
+
+    # First run: seed from current results so historical requests are not
+    # re-announced.  Later runs: only notify ids added since the last check.
+    if not state_path.exists():
+        state["notified"] = [str(r.get("id") or "") for r in terminal
+                             if r.get("id")]
+        save_state(state_path, state)
+        return
+
+    notified = set(state.get("notified") or [])
+    fresh: List[Dict[str, Any]] = []
+    for r in terminal:
+        rid = str(r.get("id") or "")
+        if rid and rid not in notified:
+            fresh.append(r)
+            notified.add(rid)
+    if not fresh:
+        return
+
+    for r in fresh:
+        status = str(r.get("status") or "")
+        rid = str(r.get("id") or "")
+        summary = str(r.get("summary") or "")[:300]
+        commit = str(r.get("commit") or "")
+        label = "完成" if status == "done" else (
+            "失败" if status == "failed" else "已取消")
+        text = f"【需求{label}】{rid}\n{summary}"
+        if commit:
+            text += f"\ncommit {commit}"
+        notify_owner(cfg, scfg, text)
+    state["notified"] = sorted(notified)[-200:]
+    save_state(state_path, state)
+
+
+def _result_notify_loop(cfg: Dict[str, Any], scfg: Dict[str, Any]) -> None:
+    interval = max(5, int(scfg.get("result_notify_poll_seconds", 10)))
+    while True:
+        try:
+            current = load_config()
+            notify_finished_results(current, scanner_cfg(current))
+        except Exception as exc:
+            log("WARN", f"result notify failed: {type(exc).__name__}: {exc}")
+        time.sleep(interval)
+
+
+# ---------------------------------------------------------------------------
 # LLM helpers
 # ---------------------------------------------------------------------------
 
@@ -822,7 +880,8 @@ def process_once(cfg: Dict[str, Any], dry_run: bool = False) -> int:
                 "git -C D:/bot/dingtalk-bot commit -m \"feat: <摘要>\"，只提交本地 main。\n"
                 f"6. 回写：python req_bridge.py --done {rid} \"<完成摘要>\" <短hash>；"
                 f"失败则撤销改动并 python req_bridge.py --fail {rid} \"<原因>\"。\n"
-                "7. 汇报：给出单号/改动文件/commit/测试结果/是否重启服务的简明摘要。\n\n"
+                "7. 汇报：给出单号/改动文件/commit/测试结果/是否重启服务的简明摘要；"
+                "worker 会自动私聊通知管理员，无需手动发 DM。\n\n"
                 "【安全】\n"
                 "- 绝不 git push、不删文件、不 reset --hard / force push。\n"
                 "- 不把真实人名、群名、机器人名、webhook、token 写进源码或提交信息。\n"
@@ -942,6 +1001,10 @@ def daemon() -> None:
 
     log("INFO", f"req_scanner daemon started (event-driven, "
                 f"fallback={fallback}s enabled={scfg.get('enabled', False)})")
+    notify_interval = max(5, int(scfg.get("result_notify_poll_seconds", 10)))
+    threading.Thread(target=_result_notify_loop, args=(cfg, scfg),
+                     daemon=True, name="req-result-notify").start()
+    log("INFO", f"result notifier started poll={notify_interval}s")
     while True:
         triggered = wake.wait(timeout=fallback)
         if triggered:
