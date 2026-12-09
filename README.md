@@ -26,7 +26,8 @@
 | `feedback_auto_fix.py` | 负反馈延迟自动修复巡检器 |
 | `config.example.json` | 配置模板（脱敏），复制为 `config.json` 后填写 |
 | `config.json` | 本地真实配置（含密钥，已 gitignore） |
-| `req_scanner.py` | 独立需求扫描守护进程（自动改代码、测试、合并本地 main） |
+| `req_scanner.py` | 需求扫描线程：收到聊天通知后立即扫描 `/需求` 队列，委托 WorkBuddy 会话改代码 |
+| `unified_workers.py` | 独立 worker 进程：同时承载负反馈巡检器与需求扫描线程 |
 | `forward_msg.py` | 管理员转发聊天消息到个人或群聊（群聊/私聊通用） |
 
 ## 快速开始
@@ -45,11 +46,8 @@ python -u group_services.py
 # 4. 启动私聊服务
 python -u direct_reply.py
 
-# 5. 启动负反馈自动修复巡检（可选）
-python -u feedback_auto_fix.py --daemon
-
-# 6. 启动独立需求扫描守护进程（可选，自动处理 /需求 队列）
-python -u req_scanner.py --daemon
+# 5. 启动统一 worker 进程（负反馈巡检 + /需求 扫描）
+python -u unified_workers.py
 ```
 
 > 依赖钉钉 dws CLI（`dws event +listen-im`、`chat`、`oa` 等命令）及对应权限。
@@ -60,8 +58,9 @@ python -u req_scanner.py --daemon
 - 机器人名、管理员姓名、群名等身份信息全部由 `identity` / `bots` / `query_whitelist` 等配置驱动，源码中没有真实名称；不填 `identity` 时程序会从既有白名单自动回退。
 - `dify.merged_text_workflow=true` 时所有文本生成子模块统一走 `dify.text_analyst` 应用。
 - `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=60`（1 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
-- `req_scanner` 段控制独立需求扫描器：管理员在群聊/私聊 `/需求 <描述>` 后由守护进程自动改代码→测试→合并本地 `main`（`auto_push=false`，不推送），`allowed_files` 限制可改文件，`allowed_senders` 限制提交人，`reload_after_merge` 默认关闭（代码改动需手动重启服务才生效）。可用 `python req_scanner.py --status` 查看队列状态。
-- 配置支持热重载，修改 `config.json` 后无需重启服务。
+- `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。可用 `python req_scanner.py --status` 查看队列状态。
+- `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
+- 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
 
 ## 安全
 

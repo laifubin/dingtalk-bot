@@ -50,6 +50,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 from datetime import datetime
@@ -869,6 +870,10 @@ def process_once(cfg: Dict[str, Any], dry_run: bool = False) -> int:
 
 def acquire_lock() -> bool:
     global _LOCK_SOCKET
+    # Same-process supervisor restarts: the socket from a crashed run is still
+    # ours, so reuse it instead of failing to re-bind the same port.
+    if _LOCK_SOCKET is not None:
+        return True
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     try:
         s.bind(("127.0.0.1", LOCK_PORT))
@@ -886,15 +891,48 @@ def daemon() -> None:
         return
     cfg = load_config()
     scfg = scanner_cfg(cfg)
-    poll = max(5, int(scfg.get("poll_seconds", 15)))
-    log("INFO", f"req_scanner daemon started poll={poll}s enabled={scfg.get('enabled', False)}")
+    # Event-driven: chat services POST to a local endpoint when they append a
+    # request.  The long fallback poll only guards against lost notifications.
+    fallback = max(60, int(scfg.get("fallback_poll_seconds", 600)))
+    port = int(scfg.get("notify_port", 47833))
+    wake = threading.Event()
+
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    def make_handler():
+        class NotifyHandler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                wake.set()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, fmt, *args):
+                pass  # keep the bot log clean
+        return NotifyHandler
+
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), make_handler())
+        threading.Thread(target=server.serve_forever, daemon=True,
+                         name="req-notify").start()
+        log("INFO", f"notify endpoint listening on 127.0.0.1:{port}")
+    except Exception as exc:
+        server = None
+        log("ERROR", f"notify endpoint failed: {type(exc).__name__}: {exc}")
+
+    log("INFO", f"req_scanner daemon started (event-driven, "
+                f"fallback={fallback}s enabled={scfg.get('enabled', False)})")
     while True:
+        triggered = wake.wait(timeout=fallback)
+        if triggered:
+            log("INFO", "scan triggered by chat notification")
+        wake.clear()
         try:
-            cfg = load_config()  # hot-reload config every cycle
+            cfg = load_config()  # hot-reload config each cycle
             process_once(cfg)
         except Exception as exc:
-            log("ERROR", f"poll failed: {type(exc).__name__}: {exc}")
-        time.sleep(poll)
+            log("ERROR", f"scan failed: {type(exc).__name__}: {exc}")
 
 
 def show_status(cfg: Dict[str, Any]) -> None:

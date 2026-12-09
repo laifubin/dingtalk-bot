@@ -87,6 +87,22 @@ def load_jsonl(path: Path) -> List[Dict[str, Any]]:
     return out
 
 
+def notify_scanner() -> bool:
+    """Tell the worker to scan now instead of waiting for its fallback poll."""
+    try:
+        import urllib.request
+        with open(CONFIG_FILE, encoding="utf-8") as f:
+            cfg = json.load(f)
+        rs = cfg.get("req_scanner") or {}
+        port = int(rs.get("notify_port", 47833))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/notify", data=b"", method="POST")
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return resp.status == 200
+    except Exception:
+        return False  # worker may be down; its fallback poll still covers it
+
+
 def append_request(sender: str, conversation_id: str, text: str) -> Dict[str, Any]:
     req = {
         "id": uuid.uuid4().hex[:12],
@@ -98,6 +114,7 @@ def append_request(sender: str, conversation_id: str, text: str) -> Dict[str, An
         "status": "pending",
     }
     _atomic_append(REQUEST_FILE, req)
+    notify_scanner()
     return req
 
 
@@ -120,7 +137,8 @@ def format_ack(req: Dict[str, Any]) -> str:
     rid = str(req.get("id") or "")
     text = str(req.get("text") or "")
     return (f"已收到开发需求（单号 {rid}）：{text[:80]}\n"
-            f"已记入需求队列，独立扫描器会自动接单：改代码→跑测试→合并本地 main（不推送）。"
+            f"已记入需求队列，worker 已收到通知，会自动创建任务接单："
+            f"改代码→跑测试→合并本地 main（不推送）。"
             f"可发「/需求状态 {rid}」查询进度。")
 
 
@@ -129,7 +147,7 @@ def format_status(req_id: str) -> str:
     if not st:
         return f"未找到需求单 {req_id}。"
     labels = {
-        "pending": "排队中（请回主会话发「处理需求」接单）",
+        "pending": "排队中（worker 已收到通知，会自动创建任务接单）",
         "processing": "处理中（正在改代码/跑测试）",
         "done": "已完成（已合并本地 main）",
         "failed": "失败（请看结果说明）",

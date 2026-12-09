@@ -726,7 +726,9 @@
     "delegate_to_session": true,
     "delegate_state_file": "req_delegate_state.json",
     "delegate_task_delay_seconds": 10,
-    "delegate_cwds": "D://Administrator//2026-11-26-11-01-26"
+    "delegate_cwds": "D://Administrator//2026-11-26-11-01-26",
+    "notify_port": 47833,
+    "fallback_poll_seconds": 600
   },
   "unified_workers": {
     "enabled": true,
