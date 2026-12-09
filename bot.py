@@ -1651,12 +1651,9 @@ def dify_chat(query, conversation_id="", user=None):
         "conversation_id": str(conversation_id or ""),
     })
     answer = str(data.get("answer") or "").strip()
-    # 推理模型（如 openrouter/auto 路由到 R1 系）会输出 <think>...</think>
-    # 思考块，剥掉后再交给 json.loads()（owner 2026-12-07）
-    if "<think>" in answer:
-        answer = re.sub(r"<think>.*?</think>", "", answer,
-                        flags=re.S | re.I).strip()
-    return answer
+    # 推理模型会输出 <think>...</think>；未闭合或泄露分析时直接判空。
+    # 意图分类会 json.loads() 这个结果，宁可回退本地链也不能把分析发出去。
+    return _strip_think_blocks(answer)
 
 
 def dify_workflow(workflow_id, inputs, user=None, cfg=None, timeout=None):
@@ -1702,11 +1699,42 @@ def _dify_webpage_run(inputs):
         return {}
 
 
-def _clean_dify_text(raw):
-    """Remove <think> blocks and markdown fences from a Dify text output."""
+_REASONING_LEAK_MARKERS = (
+    "i'll respond", "i should respond", "system prompt",
+    "based on the structured json", "make sure not to",
+    "i should consider", "the user question includes", "i can only infer",
+)
+
+
+def _looks_like_reasoning_leak(text):
+    """Catch English chain-of-thought leaked before/without a final answer."""
+    low = str(text or "").lower()
+    return sum(marker in low for marker in _REASONING_LEAK_MARKERS) >= 2
+
+
+def _strip_think_blocks(raw):
+    """Return final text only; reject truncated/leaked reasoning output.
+
+    Some reasoning models emit an unclosed ``<think>`` block when max_tokens is
+    hit.  Sending that to a group leaks the prompt and analysis, so we return
+    '' and let the caller fall back to the next model instead.
+    """
     text = str(raw or "").strip()
-    if "<think>" in text:
-        text = re.sub(r"<think>.*?</think>", "", text, flags=re.S | re.I).strip()
+    if re.search(r"<think\b", text, re.I):
+        text = re.sub(r"<think>.*?</think>", "", text,
+                      flags=re.S | re.I).strip()
+        if re.search(r"<think\b", text, re.I):
+            return ""
+    if _looks_like_reasoning_leak(text):
+        return ""
+    return text
+
+
+def _clean_dify_text(raw):
+    """Remove <think> blocks, reasoning leaks and markdown fences."""
+    text = _strip_think_blocks(raw)
+    if not text:
+        return ""
     if text.startswith("```"):
         text = re.sub(r"^```[a-zA-Z]*\s*", "", text).strip()
         text = re.sub(r"\s*```$", "", text).strip()
@@ -3326,7 +3354,10 @@ def _llm_once(model, messages, max_tokens, temperature):
     content = message.get("content")
     if not content:
         raise RuntimeError(f"empty content (reasoning_len={len(message.get('reasoning') or '')})")
-    return content.strip()
+    cleaned = _strip_think_blocks(content)
+    if not cleaned:
+        raise RuntimeError("reasoning leak or unclosed think block")
+    return cleaned
 
 
 def _is_transient_llm_error(exc):
@@ -8931,7 +8962,14 @@ def answer_grounded_inference(question, sender, at_ids=None, msg_id="",
             return (f"【推测】群里最近聊到的是「{top[2][:40]}」"
                     f"（{top[0]} {top[1]}），"
                     f"所以推测可能是这个方向，仅供参考，实际以本人说法为准。")
-    # 最后一道防线：模型偶尔会把 messageId 带进结论，发出去前统一清掉。
+    # 最后一道防线：推理泄露/未闭合 think 直接改走确定性兜底；
+    # 模型偶尔还会把 messageId 带进结论，发出去前统一清掉。
+    answer = _strip_think_blocks(answer or "")
+    if not answer:
+        top = evidence[0].split("｜")
+        answer = (f"【推测】群里最近聊到的是「{top[2][:40]}」"
+                  f"（{top[0]} {top[1]}），"
+                  f"所以推测可能是这个方向，仅供参考，实际以本人说法为准。")
     answer = re.sub(r"\bmsg[A-Za-z0-9+/=_-]{2,}\b", "", answer or "")
     answer = re.sub(r"(?:messageId|消息ID|消息编号)\s*[:：]?\s*\S+", "", answer,
                     flags=re.I)
