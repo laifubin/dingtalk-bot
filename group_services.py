@@ -554,38 +554,37 @@ def handle_companion(event):
         return
     log("INFO", f"陪聊 msg from={sender} content={content[:80]}")
     try:
-        if g.is_model_question(content):
-            reply = f"当前调用的是 {g.current_model_name()}。"
-        else:
-            # Shared task-specific intent analysis (same pipeline as @ and
-            # 代聊): context → reference resolution → classifier → intent_words.
-            # 陪聊 only uses words to ground the reply, never executes tasks.
-            # owner 2026-12-04 自检修复：两阶段关闭时跳过意图分析，
-            # 否则分类器 LLM 仍被调用，开关形同虚设。
-            words = ""
-            if COMP_TWO_STAGE:
-                _, words, _ = g.analyse_intent_for_mode(
-                    event, content, msg_id=str(event.get("message_id") or ""),
-                    low_conf_ask=False, mode="陪聊",
-                )
-            system = COMPANION_SYSTEM
-            if words:
-                system += (
-                    "\n6. 已结合最近群聊上下文总结出当前意图：「%s」。"
-                    "请基于这个意图接话，不要脱离上文，也不要复述意图分析结果。" % words
-                )
-            fb = g.feedback_context(content, event.get("conversation_id", ""))
-            if fb:
-                system += "\n7. " + fb.strip()
-            user_msg = f"群里 {sender} 说：{content}\n\n请只回一句话接话。"
-            # owner 2026-12-08：生成层优先走 Dify conversation-agent（mode=companion）。
-            answer = g.dify_conversation_reply("companion", system, user_msg)
-            if not answer:
-                answer = g.llm_request([
-                    {"role": "system", "content": system},
-                    {"role": "user", "content": user_msg},
-                ])
-            reply = (answer or "").strip()[:COMP_MAX_CHARS]
+        # Shared task-specific intent analysis (same pipeline as @ and
+        # 代聊): context → reference resolution → classifier → intent_words.
+        # 陪聊 only uses words to ground the reply, never executes tasks.
+        # owner 2026-12-04 自检修复：两阶段关闭时跳过意图分析，
+        # 否则分类器 LLM 仍被调用，开关形同虚设。
+        words = ""
+        if COMP_TWO_STAGE:
+            _, words, _ = g.analyse_intent_for_mode(
+                event, content, msg_id=str(event.get("message_id") or ""),
+                low_conf_ask=False, mode="陪聊",
+            )
+        system = COMPANION_SYSTEM
+        if words:
+            system += (
+                "\n6. 已结合最近群聊上下文总结出当前意图：「%s」。"
+                "请基于这个意图接话，不要脱离上文，也不要复述意图分析结果。" % words
+            )
+        fb = g.feedback_context(content, event.get("conversation_id", ""))
+        if fb:
+            system += "\n7. " + fb.strip()
+        user_msg = f"群里 {sender} 说：{content}\n\n请只回一句话接话。"
+        # owner 2026-12-08：生成层优先走 Dify conversation-agent（mode=companion）。
+        # owner 2026-12-09：模型类问题不再在 Python 侧短路，统一交给 Dify 回答，
+        # 这样 Dify 画布里配置的模型（如 Kimi）才是实际答复来源。
+        answer = g.dify_conversation_reply("companion", system, user_msg)
+        if not answer:
+            answer = g.llm_request([
+                {"role": "system", "content": system},
+                {"role": "user", "content": user_msg},
+            ])
+        reply = (answer or "").strip()[:COMP_MAX_CHARS]
         if not reply:
             return
         g.send_webhook(reply)
