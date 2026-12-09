@@ -11,7 +11,7 @@
     手写内容用单独一行 === 分隔，合并为一条 markdown 发送（无源消息 ID）。
 
 设计要点：
-  * 目标按姓名/群名解析为唯一 openConversationId，避免误发。
+  * 目标按姓名/群名解析为唯一 openConversationId，避免误发；群名中的空格可用 `_` 代替。
   * 只管理员可用（默认），复用 feedback_patch_ctl.is_admin，不在源码写真实人名/群名。
   * 有源消息 ID 的历史消息走 dws +messages-combine-forward（单条走 +messages-forward）。
   * 无源消息 ID 的手写内容以 markdown 合并发送、默认不加转发头，保留每段内部格式。
