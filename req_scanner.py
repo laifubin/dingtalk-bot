@@ -880,14 +880,16 @@ def process_once(cfg: Dict[str, Any], dry_run: bool = False) -> int:
                 "git -C D:/bot/dingtalk-bot commit -m \"feat: <摘要>\"，只提交本地 main。\n"
                 f"6. 回写：python req_bridge.py --done {rid} \"<完成摘要>\" <短hash>；"
                 f"失败则撤销改动并 python req_bridge.py --fail {rid} \"<原因>\"。\n"
-                "7. 汇报：给出单号/改动文件/commit/测试结果/是否重启服务的简明摘要；"
-                "worker 会自动私聊通知管理员，无需手动发 DM。\n\n"
+                "7. 汇报：给出单号/改动文件/commit/测试结果/是否需要重启服务的简明摘要；"
+                "只写结论，不要执行重启。worker 会自动私聊通知管理员，无需手动发 DM。\n\n"
                 "【安全】\n"
                 "- 绝不 git push、不删文件、不 reset --hard / force push。\n"
                 "- 不把真实人名、群名、机器人名、webhook、token 写进源码或提交信息。\n"
                 "- 需求不明确或改动范围过大，标 failed 并说明，不猜着改。\n"
-                "- 涉及群聊/私聊/bot.py 时，用后台任务重启 group_services.py 与 "
-                "direct_reply.py，不要停止 unified_workers.py。"
+                "- 禁止启动或重启任何服务：不要运行 group_services.py / direct_reply.py / "
+                "unified_workers.py，也不要调用 hot_reload.py 或 schedule_reload。"
+                "改动涉及 bot.py/群聊/私聊时，只需在摘要里写「需重启服务：group/direct」，"
+                "由主会话统一重启。"
             )
             tid = None
             if wt is not None:
