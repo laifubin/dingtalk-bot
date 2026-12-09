@@ -4,10 +4,12 @@
 
 用法（命令词可在 config.json 的 forward 段改）：
     /转发给 <姓名> [内容]      转发给某个人
-    /转发到 <群名> [内容]      转发到某个群
+    /发送 <群名> [内容]        转发到某个群（旧口令 /转发到 仍兼容）
     /转发给 <姓名>             转发「引用消息」的原文
-    /转发到 <群名>             同上
-    多条历史消息（上面/最近 N 条、左边 N 条、右边 N 条）用钉钉原生合并转发。
+    /发送 <群名>               同上
+    引用消息 + 手写内容：先发引用消息，再单独发手写内容。
+    多条历史消息（上面/最近 N 条、左边 N 条、右边 N 条）用钉钉原生合并转发；
+    后面再写内容时，先发历史消息，再单独发手写内容。
     手写内容用单独一行 === 分隔，合并为一条 markdown 发送（无源消息 ID）。
 
 设计要点：
@@ -15,6 +17,7 @@
   * 只管理员可用（默认），复用 feedback_patch_ctl.is_admin，不在源码写真实人名/群名。
   * 有源消息 ID 的历史消息走 dws +messages-combine-forward（单条走 +messages-forward）。
   * 无源消息 ID 的手写内容以 markdown 合并发送、默认不加转发头，保留每段内部格式。
+  * 引用/历史消息与手写内容分开发送，不再互相覆盖。
   * 口语条数通过只读 dws 接口拉取当前会话历史，左侧=他人发言、右侧=本人发言。
   * 消息长度有上限，超出截断；失败只回错误说明，不猜测目标、不重试。
   * 纯函数负责解析/拼装，便于单元测试；真正发送走 send_forward()。
@@ -34,14 +37,16 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG_FILE = os.path.join(BASE_DIR, "config.json")
 
 CMD_PERSON_DEFAULT = "/转发给"
-CMD_GROUP_DEFAULT = "/转发到"
+CMD_GROUP_DEFAULT = "/发送"
+CMD_GROUP_LEGACY = "/转发到"
 ITEM_SEPARATOR_DEFAULT = "==="
 MERGE_SEPARATOR = "\n\n---\n\n"
 MERGED_MIN_CHARS = 4000
 USAGE_DEFAULT = (
     "用法：{person} <姓名> [内容] 转发给个人；{group} <群名> [内容] 转发到群聊。"
-    " 不写内容则转发引用的消息；『上面10条/左边5条/右边2条』按口语指定历史条数，"
-    "用钉钉原生合并转发；手写多条用单独一行 {sep} 分隔，合并为一条 markdown。"
+    " 不写内容则转发引用的消息；引用消息+手写内容时先发引用再单独发手写内容；"
+    "『上面10条/左边5条/右边2条』按口语指定历史条数，用钉钉原生合并转发，"
+    "后面再写内容则先发历史再单独发手写；手写多条用单独一行 {sep} 分隔，合并为一条 markdown。"
 )
 # 口语条数：上面/最近=全部，左边=他人，右边=本人。
 _COUNT_RE = re.compile(
@@ -83,13 +88,25 @@ def _log(level: str, text: str) -> None:
           flush=True)
 
 
-def _cmd_pairs() -> List[Tuple[str, str]]:
-    """(command, kind); longest command first so aliases cannot shadow each other."""
+def _primary_cmd_pairs() -> List[Tuple[str, str]]:
+    """Commands shown in help text: person target and the new group target."""
     pairs = [
         (str(FWD.get("to_person_command") or CMD_PERSON_DEFAULT).strip(), "person"),
         (str(FWD.get("to_group_command") or CMD_GROUP_DEFAULT).strip(), "group"),
     ]
     return [p for p in pairs if p[0]]
+
+
+def _cmd_pairs() -> List[Tuple[str, str]]:
+    """All accepted commands, including the legacy group alias.
+
+    Longest command is tried first so aliases cannot shadow each other.
+    """
+    pairs = list(_primary_cmd_pairs())
+    primary = {cmd for cmd, _ in pairs}
+    if CMD_GROUP_LEGACY and CMD_GROUP_LEGACY not in primary:
+        pairs.append((CMD_GROUP_LEGACY, "group"))
+    return pairs
 
 
 def _strip_leading_mentions(raw: str) -> str:
@@ -198,9 +215,15 @@ def _cn_number(text: str) -> int:
     return _CN_DIGITS.get(text, 0)
 
 
-def parse_count_request(payload: str) -> Optional[Tuple[str, int]]:
-    """Return (side, count) for '上面10条' / '左边5条' / '右边2条'."""
-    m = _COUNT_RE.search(str(payload or ""))
+def parse_count_request_with_rest(payload: str) -> Optional[Tuple[str, int, str]]:
+    """Return (side, count, remaining_text) for a spoken count request.
+
+    The count phrase may be followed by handwritten text, e.g.
+    '上面10条 请重点看第二条'.  The remaining text is sent as a separate
+    markdown message after the native history forward.
+    """
+    text = str(payload or "")
+    m = _COUNT_RE.search(text)
     if not m:
         return None
     count = _cn_number(m.group("num"))
@@ -209,7 +232,17 @@ def parse_count_request(payload: str) -> Optional[Tuple[str, int]]:
     word = m.group("side")
     side = "self" if word in ("右边", "右侧") else \
            "others" if word in ("左边", "左侧") else "all"
-    return side, count
+    rest = (text[:m.start()] + " " + text[m.end():]).strip()
+    rest = re.sub(r"^[，,、。：:\s]+", "", rest).strip()
+    return side, count, rest
+
+
+def parse_count_request(payload: str) -> Optional[Tuple[str, int]]:
+    """Return (side, count) for '上面10条' / '左边5条' / '右边2条'."""
+    parsed = parse_count_request_with_rest(payload)
+    if not parsed:
+        return None
+    return parsed[0], parsed[1]
 
 
 def fetch_recent_messages(conversation_id: str, limit: int) -> List[Dict[str, Any]]:
@@ -310,7 +343,7 @@ def build_message(sender: str, payload: str, cap: Optional[int] = None) -> str:
 
 def usage() -> str:
     template = str(FWD.get("usage") or USAGE_DEFAULT)
-    cmds = dict(_cmd_pairs())
+    cmds = dict(_primary_cmd_pairs())
     try:
         return template.format(person=cmds.get("person", CMD_PERSON_DEFAULT),
                                group=cmds.get("group", CMD_GROUP_DEFAULT),
@@ -468,9 +501,23 @@ def send_forward(kind: str, target: str, message: str) -> Dict[str, Any]:
     return result
 
 
+def _send_markdown_items(sender: str, kind: str, target: str,
+                         items: List[str]) -> int:
+    """JoinItems into one markdown message and send it; return char count."""
+    merged = MERGE_SEPARATOR.join(items)
+    cap = max(int(FWD.get("max_chars") or 2000), MERGED_MIN_CHARS)
+    message = build_message(sender, merged, cap=cap)
+    send_forward(kind, target, message)
+    return len(message)
+
+
 def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
                    content: str, reply: Callable[[str], None]) -> bool:
-    """Route a forward command.  Returns True when the message was consumed."""
+    """Route a forward command.  Returns True when the message was consumed.
+
+    Quoted/history messages and handwritten text are sent as separate messages:
+    quoted/history first, handwritten text second.
+    """
     if not is_enabled():
         return False
     matched = match_command(content)
@@ -489,9 +536,11 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
     ev = event or {}
     native_ids: List[str] = []
     src_cid = ""
-    requested = parse_count_request(payload)
+    primary_items: List[str] = []
+    extra_items: List[str] = []
+    requested = parse_count_request_with_rest(payload)
     if requested:
-        side, count = requested
+        side, count, rest = requested
         src_cid = str(ev.get("conversation_id") or ev.get("conversationId") or "").strip()
         try:
             rows = fetch_recent_messages(src_cid, count)
@@ -504,49 +553,55 @@ def handle_command(sender: str, sender_id: str, event: Optional[Dict[str, Any]],
         if not selected:
             reply(f"没有找到可转发的{count}条历史消息")
             return True
-        items = history_items(rows, side, count, sender, sender_id, skip_id)
+        primary_items = history_items(rows, side, count, sender, sender_id, skip_id)
         ids = [str(m.get("messageId") or m.get("message_id") or "").strip()
                for m in selected]
         if src_cid and all(ids):
             native_ids = ids
+        extra_items = split_items(rest) if rest else []
     else:
-        items = split_items(payload) if payload else quoted_texts(ev)
-    if not items:
+        quoted = quoted_texts(ev)
+        written = split_items(payload) if payload else []
+        if quoted and written:
+            primary_items = quoted
+            extra_items = written
+        elif written:
+            primary_items = written
+        else:
+            primary_items = quoted
+    if not primary_items and not extra_items:
         reply(usage() + "\n（没有可转发的内容：请写内容、引用消息或指定条数）")
         return True
 
     label = "个人" if kind == "person" else "群聊"
-    if native_ids:
-        try:
+    parts: List[str] = []
+    try:
+        if native_ids:
             dest_cid = resolve_dest_conversation(kind, target)
             if len(native_ids) > 1:
                 send_combine_forward(src_cid, native_ids, dest_cid)
+                parts.append(f"钉钉合并转发 {len(native_ids)} 条")
             else:
                 send_single_forward(src_cid, native_ids[0], dest_cid)
-        except Exception as exc:
-            _log("WARN", f"native forward failed kind={kind} target={target}: "
-                         f"{type(exc).__name__}: {exc}")
-            reply(f"转发到{label}「{target}」失败：{type(exc).__name__}: {exc}")
-            return True
-        _log("INFO", f"native forwarded kind={kind} target={target} ids={len(native_ids)}")
-        if len(native_ids) > 1:
-            reply(f"已用钉钉合并转发 {len(native_ids)} 条到{label}「{target}」")
-        else:
-            reply(f"已用钉钉转发 1 条到{label}「{target}」")
+                parts.append("钉钉转发 1 条")
+            _log("INFO", f"native forwarded kind={kind} target={target} ids={len(native_ids)}")
+        elif primary_items:
+            chars = _send_markdown_items(sender, kind, target, primary_items)
+            parts.append(f"转发 {len(primary_items)} 条（{chars} 字）")
+            _log("INFO", f"forwarded kind={kind} target={target} "
+                         f"stage=primary items={len(primary_items)} chars={chars}")
+        if extra_items:
+            chars = _send_markdown_items(sender, kind, target, extra_items)
+            parts.append(f"单独发送手写内容 {len(extra_items)} 条（{chars} 字）")
+            _log("INFO", f"forwarded kind={kind} target={target} "
+                         f"stage=handwritten items={len(extra_items)} chars={chars}")
+    except Exception as exc:
+        _log("WARN", f"forward failed kind={kind} target={target}: "
+                     f"{type(exc).__name__}: {exc}")
+        prefix = "，".join(parts)
+        reply(f"{prefix + '；' if prefix else ''}转发到{label}「{target}」失败："
+              f"{type(exc).__name__}: {exc}")
         return True
 
-    merged = MERGE_SEPARATOR.join(items)
-    cap = max(int(FWD.get("max_chars") or 2000), MERGED_MIN_CHARS)
-    message = build_message(sender, merged, cap=cap)
-    try:
-        send_forward(kind, target, message)
-    except Exception as exc:
-        _log("WARN", f"forward failed kind={kind} target={target}: {type(exc).__name__}: {exc}")
-        reply(f"转发到{label}「{target}」失败：{type(exc).__name__}: {exc}")
-        return True
-    _log("INFO", f"forwarded kind={kind} target={target} items={len(items)} chars={len(message)}")
-    if len(items) > 1:
-        reply(f"已合并转发 {len(items)} 条到{label}「{target}」（共 {len(message)} 字）")
-    else:
-        reply(f"已转发到{label}「{target}」（{len(message)} 字）")
+    reply(f"已发送到{label}「{target}」：" + "，".join(parts))
     return True

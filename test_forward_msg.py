@@ -6,9 +6,10 @@ import forward_msg as fwd
 
 def test_match_command():
     assert fwd.match_command("@bot-a /转发给 张三 你好") == ("person", "张三 你好")
-    assert fwd.match_command("/转发到 「示例群」 大家好") == ("group", "「示例群」 大家好")
+    assert fwd.match_command("/发送 「示例群」 大家好") == ("group", "「示例群」 大家好")
+    assert fwd.match_command("/转发到 示例群 旧口令兼容") == ("group", "示例群 旧口令兼容")
     assert fwd.match_command("/转发给") == ("person", "")
-    assert fwd.match_command("/转发到\t示例群 hi") == ("group", "示例群 hi")
+    assert fwd.match_command("/发送\t示例群 hi") == ("group", "示例群 hi")
     assert fwd.match_command("普通聊天") is None
 
 
@@ -80,7 +81,7 @@ def test_handle_command_routes_and_gates():
         assert fwd.handle_command("管理员", "id1", event, "/转发给 张三",
                                   replies.append) is True
         assert sent == [("person", "张三", "引用原文")], sent
-        assert "已转发到个人" in replies[-1]
+        assert "已发送到个人" in replies[-1] and "转发 1 条" in replies[-1]
 
         # 多条：合并为一条 markdown，保留各段格式，不加转发头。
         sent.clear()
@@ -89,16 +90,25 @@ def test_handle_command_routes_and_gates():
                                   replies.append) is True
         assert len(sent) == 1, sent
         assert sent[0][2] == "## 一\n\n- a\n\n---\n\n**二**", sent
-        assert "已合并转发 2 条" in replies[-1]
+        assert "转发 2 条" in replies[-1]
 
         # 引用消息列表同样合并转发。
         sent.clear()
         multi = {"quoted_messages": [{"content": "**甲**"}, {"content": "- 乙"}]}
-        assert fwd.handle_command("管理员", "id1", multi, "/转发到 示例群",
+        assert fwd.handle_command("管理员", "id1", multi, "/发送 示例群",
                                   replies.append) is True
         assert len(sent) == 1 and sent[0][2] == "**甲**\n\n---\n\n- 乙", sent
 
-        assert fwd.handle_command("管理员", "id1", {}, "/转发到 示例群 各位好",
+        # 引用消息 + 手写内容：先发引用，再单独发手写内容。
+        sent.clear()
+        quoted = {"quoted_message": {"content": "引用原文"}}
+        assert fwd.handle_command("管理员", "id1", quoted, "/发送 示例群 补充说明",
+                                  replies.append) is True
+        assert sent == [("group", "示例群", "引用原文"),
+                        ("group", "示例群", "补充说明")], sent
+        assert "单独发送手写内容" in replies[-1]
+
+        assert fwd.handle_command("管理员", "id1", {}, "/发送 示例群 各位好",
                                   replies.append) is True
         assert sent[-1][0] == "group" and sent[-1][1] == "示例群"
 
@@ -129,6 +139,15 @@ def test_parse_count_request():
     assert fwd.parse_count_request("右边二条") == ("self", 2)
     assert fwd.parse_count_request("最近 十五条") == ("all", 15)
     assert fwd.parse_count_request("普通内容") is None
+
+
+def test_parse_count_request_with_rest():
+    assert fwd.parse_count_request_with_rest("上面10条") == ("all", 10, "")
+    assert fwd.parse_count_request_with_rest(
+        "上面10条 请重点看第二条") == ("all", 10, "请重点看第二条")
+    assert fwd.parse_count_request_with_rest(
+        "左边5条，帮我看下") == ("others", 5, "帮我看下")
+    assert fwd.parse_count_request_with_rest("普通内容") is None
 
 
 def test_history_items_side_and_order():
@@ -173,7 +192,7 @@ def test_count_request_uses_native_combine_forward():
             ("markdown", kind, target, message))
         event = {"conversation_id": "cidSRC", "message_id": "cmd"}
 
-        assert fwd.handle_command("管理员", "id1", event, "/转发给 张三 上面2条",
+        assert fwd.handle_command("管理员", "id1", event, "/发送 张三 上面2条",
                                   replies.append) is True
         assert calls == [("combine", "cidSRC", ["m1", "m2"], "cidDEST")], calls
         assert "钉钉合并转发" in replies[-1]
@@ -183,6 +202,18 @@ def test_count_request_uses_native_combine_forward():
                                   replies.append) is True
         assert calls == [("single", "cidSRC", "m2", "cidDEST")], calls
         assert "钉钉转发" in replies[-1]
+
+        # 上面N条 + 手写内容：先原生合并转发，再单独发手写内容。
+        calls.clear()
+        assert fwd.handle_command("管理员", "id1", event,
+                                  "/发送 示例群 上面2条 请重点看第二条",
+                                  replies.append) is True
+        assert calls == [
+            ("combine", "cidSRC", ["m1", "m2"], "cidDEST"),
+            ("markdown", "group", "示例群", "请重点看第二条"),
+        ], calls
+        assert "钉钉合并转发" in replies[-1]
+        assert "单独发送手写内容" in replies[-1]
     finally:
         (fwd.is_enabled, fwd.is_admin, fwd.fetch_recent_messages,
          fwd.resolve_dest_conversation, fwd.send_combine_forward,
@@ -263,6 +294,7 @@ if __name__ == "__main__":
         test_quoted_texts,
         test_split_items_keeps_markdown,
         test_parse_count_request,
+        test_parse_count_request_with_rest,
         test_history_items_side_and_order,
         test_build_message_header_and_cap,
         test_send_forward_uses_markdown,
