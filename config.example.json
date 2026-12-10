@@ -478,7 +478,7 @@
     "ack_on_feedback": true,
     "feedback_admins_only": true,
     "ack_template": "收到，已记下这次问题：{category}。下次我会{advice}",
-    "note": "反馈改进：网页评分（feedback_web）为主入口；群聊 0+理由 默认停用，可用 chat_feedback_enabled 重新开启。1-2 分写入 feedback 记录并触发自动修复。",
+    "note": "反馈改进：网页评分（feedback_web）为主入口；群聊 0+理由 默认停用，可用 chat_feedback_enabled 重新开启。≤3 分，或带了评价标签/补充说明，都会写入 feedback 记录并触发自动修复。",
     "chat_feedback_enabled": false
   },
   "feedback_auto_fix": {

@@ -4,8 +4,9 @@
 
 Local mode (default):
     Reads reply_feedback.jsonl directly. Scores are appended to
-    feedback_web_scores.jsonl AND, for low scores, to reply_feedback.jsonl
-    as ``kind=feedback`` so the existing auto-fix watcher picks them up.
+    feedback_web_scores.jsonl. When the score is <= 3, or tags/note were
+    supplied, a ``kind=feedback`` row is also written to reply_feedback.jsonl
+    so the existing auto-fix watcher picks it up.
 
 Public mode (--public):
     Serves a JSON snapshot and stores submitted scores in its own file.
@@ -285,27 +286,42 @@ def classify(reason: str):
         return "general", "未说明原因", "先确认用户真正要什么，给出可核查的结论。"
 
 
-def save_score(record: Dict[str, Any]) -> None:
-    """Persist a web score; in local mode also feed the auto-fix chain."""
-    _append_jsonl(SCORE_FILE, record)
+def save_score(record: Dict[str, Any], *, write_score: bool = True) -> None:
+    """Persist a web score; in local mode also feed the auto-fix chain.
+
+    Auto-fix triggers when any of these is true:
+      * score <= 3
+      * evaluation tags were selected
+      * a free-text note was written
+    """
+    if write_score:
+        _append_jsonl(SCORE_FILE, record)
     if PUBLIC_MODE:
         return
     score = int(record.get("score") or 0)
-    if score > 2:  # only low scores become improvement feedback
-        return
     tags = [str(x) for x in (record.get("tags") or [])]
     reason = str(record.get("note") or "").strip()
+    triggers = []
+    if score <= 3:
+        triggers.append("score<=3")
+    if tags:
+        triggers.append("tags")
+    if reason:
+        triggers.append("note")
+    if not triggers:
+        return
     reason_text = "；".join(tags + ([reason] if reason else []))
     if not reason_text:
         reason_text = f"网页评分 {score} 分，未填写具体理由"
     code, label, advice = classify(reason_text)
+    origin = record.get("source_public_id") or record.get("id") or int(time.time())
     feedback = {
         "kind": "feedback",
         "ts": time.time(),
         "time": time.strftime("%Y-%m-%d %H:%M:%S"),
         "conversation_id": str(record.get("conversation_id") or ""),
         "sender": FEEDBACK_SENDER,
-        "message_id": f"web-score-{record.get('id') or int(time.time())}",
+        "message_id": f"web-score-{origin}",
         "reason": reason_text,
         "category": code,
         "category_label": label,
@@ -314,10 +330,12 @@ def save_score(record: Dict[str, Any]) -> None:
         "reply_preview": str(record.get("answer") or "")[:300],
         "reply_msg_id": str(record.get("reply_msg_id") or ""),
         "web_score": score,
+        "web_tags": tags,
         "applied_count": 0,
     }
     _append_jsonl(LEDGER, feedback)
-    log(f"web feedback recorded score={score} category={code} reason={reason_text[:80]}")
+    log(f"web feedback recorded score={score} trigger={'+'.join(triggers)} "
+        f"category={code} reason={reason_text[:80]}")
 
 
 # --- HTML ------------------------------------------------------------------
@@ -721,16 +739,28 @@ def main() -> int:
     if args.import_scores:
         path = BASE_DIR / "public_scores.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        existing = _load_jsonl(SCORE_FILE)
         added = 0
         for rec in data.get("scores") or []:
-            sid = str(rec.get("reply_msg_id") or "")
-            if not sid or int(rec.get("score") or 0) < 1:
+            if not isinstance(rec, dict):
                 continue
-            exists = any(x.get("id") == f"web-score-{rec.get('id')}"
-                         for x in _load_jsonl(SCORE_FILE))
-            if not exists:
-                _append_jsonl(SCORE_FILE, rec)
-                added += 1
+            sid = str(rec.get("reply_msg_id") or "")
+            origin = str(rec.get("id") or "")
+            score = int(rec.get("score") or 0)
+            if not sid or not origin or score < 1:
+                continue
+            if any(x.get("source_public_id") == origin or
+                   str(x.get("id")) == f"web-score-{origin}" for x in existing):
+                continue
+            local = dict(rec)
+            local["kind"] = "web_score"
+            local["id"] = f"web-score-{origin}"
+            local["source_public_id"] = origin
+            local["score"] = score
+            # Reuse save_score so pulled 公网低分/标签/备注也进入现有改进链路。
+            save_score(local, write_score=False)
+            existing.append(local)
+            added += 1
         print(f"imported {added} scores")
         return 0
     if args.import_statuses:

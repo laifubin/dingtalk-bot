@@ -70,5 +70,33 @@ check("no manual done button", "data-status='done'" not in detail, True)
 check("manual skip button", "data-status='skip'" in detail, True)
 check("manual pending button", "data-status='pending'" in detail, True)
 
+# Auto-fix triggers: score<=3 OR tags OR note.  Imported public scores use
+# write_score=False but must still feed the ledger.
+with tempfile.TemporaryDirectory() as td:
+    old_score, old_ledger, old_public = w.SCORE_FILE, w.LEDGER, w.PUBLIC_MODE
+    try:
+        w.SCORE_FILE = Path(td) / "scores.jsonl"
+        w.LEDGER = Path(td) / "ledger.jsonl"
+        w.PUBLIC_MODE = False
+        base = {"reply_msg_id": "m1", "question": "q", "answer": "a",
+                "conversation_id": "cid"}
+        w.save_score({**base, "id": "s1", "score": 5, "tags": [], "note": ""})
+        check("score5 no feedback", len(w._load_jsonl(w.LEDGER)), 0)
+        w.save_score({**base, "id": "s2", "score": 4, "tags": ["排版乱"], "note": ""})
+        check("score4 with tag", len(w._load_jsonl(w.LEDGER)), 1)
+        w.save_score({**base, "id": "s3", "score": 4, "tags": [], "note": "格式乱"})
+        check("score4 with note", len(w._load_jsonl(w.LEDGER)), 2)
+        w.save_score({**base, "id": "s4", "score": 3, "tags": [], "note": ""})
+        check("score3 alone", len(w._load_jsonl(w.LEDGER)), 3)
+        w.save_score({**base, "id": "s5", "source_public_id": "pub1",
+                      "score": 2, "tags": [], "note": ""}, write_score=False)
+        check("import no score file", len(w._load_jsonl(w.SCORE_FILE)), 4)
+        check("import feeds ledger", len(w._load_jsonl(w.LEDGER)), 4)
+        check("import message id", any(
+            x.get("message_id") == "web-score-pub1"
+            for x in w._load_jsonl(w.LEDGER)), True)
+    finally:
+        w.SCORE_FILE, w.LEDGER, w.PUBLIC_MODE = old_score, old_ledger, old_public
+
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAIL")
 sys.exit(1 if fails else 0)
