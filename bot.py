@@ -4070,7 +4070,7 @@ INTENT_SYSTEM_PROMPT = (
     '或 {"type":"image","keyword":"图片主题关键词","count":数字}\n'
     '或 {"type":"text2image","prompt":"完整的画面描述"}\n'
     '或 {"type":"video","prompt":"完整的视频画面描述"}\n'
-    '或 {"type":"jenkins","action":"status|trigger|log","number":构建号或0,"job":"test.example_repo|dev.example_repo|test|dev|空"}\n'
+    '或 {"type":"jenkins","action":"status|trigger|log","number":构建号或0,"job":"test.example_repo|dev.example_repo|test|dev|空","notify_names":["人名"],"notify_message":"人员后面的自定义成功通知，没写填空"}\n'
     '或 {"type":"websearch","keyword":"搜索关键词"}\n'
     '或 {"type":"send_doc","keyword":"文档名称关键词"}\n'
     '或 {"type":"read_doc","keyword":"文档名称关键词","question":"要问文档的具体问题"}\n'
@@ -4141,7 +4141,7 @@ INTENT_SYSTEM_PROMPT = (
     "  · 判断不了时优先 text2image（生成图更贴合定制语义）\n"
     "- 明确要求AI生成视频/文生视频/做一段视频/生成一段动画（如『文生视频：一只猫在窗台打盹』『AI生成一段海边日落视频』）→ type=video, prompt=去掉@机器人名和指令前缀后的完整画面描述（保留细节）\n"
     "- 只是要现成视频/发个视频链接→ type=chat（机器人不能搜索现成视频），不要判成 video\n"
-    "- 请求 Jenkins 构建相关操作（如『触发一下前端测试构建』『查一下最新构建状态』『看看2875的日志』『Jenkins构建成功了吗』『重新构建一下』）→ type=jenkins, action: 触发/重新构建=trigger、查状态/结果=status、看日志=log, number=用户提到的构建号（没提填0）, job=用户提到的任务：test.example_repo/test/测试 → test.example_repo，dev.example_repo/dev/开发 → dev.example_repo，没提填空字符串；只允许这两个任务，其他任务不要填\n"
+    "- 请求 Jenkins 构建相关操作（如『触发一下前端测试构建』『查一下最新构建状态』『看看2875的日志』『Jenkins构建成功了吗』『重新构建一下』『dev构建 张三 请关注采购订单』）→ type=jenkins, action: 触发/重新构建=trigger、查状态/结果=status、看日志=log, number=用户提到的构建号（没提填0）, job=用户提到的任务：test.example_repo/test/测试 → test.example_repo，dev.example_repo/dev/开发 → dev.example_repo，没提填空字符串；只允许这两个任务，其他任务不要填；构建指令中人员后面的文字填 notify_message（没写填空字符串），人员填 notify_names 数组\n"
     "- 让你去@某个人（如『@一下张三』『帮忙@李四和王五』）→ type=at, at_names=要@的人名数组（去掉@机器人自己）\n"
     "- 请求查询【某个人的个人信息/资料】（如『查一下张三的资料』『李四是哪个部门的』『王五是谁』『某人的工号/邮箱/主管是谁』『前端组有哪些人』）→ type=personal_info, person=人名或部门名（去掉指令词和疑问词）, question=用户具体想问的内容（没指定就填『个人信息』）\n"
     "- 问【公司/组织层面信息】（如『组织架构』『公司有哪些部门』『有哪些部门』『研发部下面有哪些子部门』『研发部的负责人是谁』『财务部有多少人』）→ type=personal_info, person=部门名（问整个公司的部门结构时 person 固定填『组织架构』）, question=用户想问的具体内容（没指定就填『个人信息』）\n"
@@ -9087,29 +9087,60 @@ def parse_notify_names(text):
     return out
 
 
-def parse_build_notify_targets(text):
-    """Parse '群聊名称@张三@李四' into {'group': ..., 'persons': [...]}.
+_JENKINS_JOB_ONLY_RE = re.compile(
+    r"^(?:dev|test|开发|测试|构建|build|状态|status)$", re.I)
 
-    '群聊名称@张三@李四' -> group + @mentions in that group.
+
+def _split_notify_targets_and_message(text):
+    """Split '张三 请关注采购订单' -> ('张三', '请关注采购订单').
+
+    Recipients always come first.  With a single token there is no message,
+    which keeps the old 'dev 构建 张三' behaviour intact.
+    """
+    raw = str(text or "").strip(" 　@～~。.!！,，")
+    if not raw:
+        return "", ""
+    m = re.match(r"^(?:信息|消息|内容)\s*[:：]\s*(.+)$", raw)
+    if m:
+        return "", m.group(1).strip()
+    parts = raw.split(None, 1)
+    if len(parts) == 1:
+        return raw, ""
+    first, rest = parts[0].strip(" 　@～~。.!！,，"), parts[1].strip()
+    if not first or _JENKINS_JOB_ONLY_RE.match(first):
+        return raw, ""
+    if len(first) > 12 or any(ch in first for ch in "。！？!?；;"):
+        # Looks like a sentence, not a person/group name.
+        return "", raw
+    return first, rest
+
+
+def parse_build_notify_targets(text):
+    """Parse recipients and an optional custom success message.
+
+    '群聊名称@张三@李四 请关注' -> group + persons + custom message.
     '@张三@李四' / '张三、李四' -> private DM recipients.
+    '张三 请关注采购订单' -> DM 张三 the custom text instead of the default notice.
     A token matching a configured group name is also treated as a group.
     """
     raw = str(text or "").strip(" 　,，～~。.!！")
     if not raw:
-        return {"group": "", "persons": []}
+        return {"group": "", "persons": [], "message": ""}
     m = re.match(r"^\s*(?P<group>[^@]+?)\s*@(?P<rest>.+)$", raw)
-    if m:
-        group = m.group("group").strip(" 　,，")
-        persons = parse_notify_names(m.group("rest"))
-        return {"group": group, "persons": persons}
-    persons = parse_notify_names(raw)
     known = _known_group_names()
+    if m and m.group("group").strip(" 　,，") in known:
+        group = m.group("group").strip(" 　,，")
+        first, message = _split_notify_targets_and_message(m.group("rest"))
+        persons = parse_notify_names(first)
+        return {"group": group, "persons": persons, "message": message}
+    first, message = _split_notify_targets_and_message(raw)
+    persons = parse_notify_names(first)
     groups = [p for p in persons if p in known]
     if groups:
         group = groups[0]
         persons = [p for p in persons if p != group]
-        return {"group": group, "persons": persons}
-    return {"group": "", "persons": persons}
+        return {"group": group, "persons": persons, "message": message}
+    return {"group": "", "persons": persons, "message": message}
 
 
 def notify_targets_from_command(content):
@@ -9124,13 +9155,19 @@ def notify_names_from_command(content):
     return notify_targets_from_command(content).get("persons") or []
 
 
+def notify_message_from_command(content):
+    """Custom success message written after the recipient names."""
+    return str(notify_targets_from_command(content).get("message") or "").strip()
+
+
 def resolve_build_notify_targets(intent, content, event, sender):
-    """Only admins may choose notification targets; others build silently."""
+    """Only admins may choose notification targets/message; others build silently."""
     parsed = notify_targets_from_command(content)
     intent = intent or {}
     group = str(intent.get("notify_group") or parsed.get("group") or "").strip()
     persons = [str(x).strip() for x in (
         intent.get("notify_names") or parsed.get("persons") or []) if str(x).strip()]
+    message = str(intent.get("notify_message") or parsed.get("message") or "").strip()
     sender_id = str((event or {}).get("sender_open_dingtalk_id") or "")
     try:
         import feedback_patch_ctl as fpc
@@ -9138,10 +9175,10 @@ def resolve_build_notify_targets(intent, content, event, sender):
     except Exception:
         admin = False
     if not admin:
-        if group or persons:
+        if group or persons or message:
             log("INFO", f"jenkins notify targets ignored for non-admin sender={sender}")
-        return "", []
-    return group, persons
+        return "", [], ""
+    return group, persons, message
 
 
 def local_jenkins_intent(content):
@@ -9173,7 +9210,8 @@ def local_jenkins_intent(content):
     targets = {} if action == "status" else parse_build_notify_targets(extra)
     return {"type": "jenkins", "action": action, "job": job, "number": 0,
             "notify_group": targets.get("group", ""),
-            "notify_names": targets.get("persons", [])}
+            "notify_names": targets.get("persons", []),
+            "notify_message": targets.get("message", "")}
 
 
 # --------------------------------------------------------------------------
@@ -9461,7 +9499,8 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
     pairs = parse_branch_merge_intents(content)
     if not pairs:
         return False
-    notify_group, notify_names = resolve_build_notify_targets({}, content, event, sender)
+    notify_group, notify_names, notify_message = resolve_build_notify_targets(
+        {}, content, event, sender)
     build_job_override = merge_build_job_from_command(content)
     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
     sources = list(dict.fromkeys(src for src, _, _ in pairs))
@@ -9478,6 +9517,7 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
                                         requester_at_ids=requester_at_ids,
                                         notify_names=notify_names,
                                         notify_group=notify_group,
+                                        notify_message=notify_message,
                                         build_job_override=build_job_override)
         except Exception as exc:
             details.append(f"❌ {src} → {dst} 合并异常：{type(exc).__name__}")
@@ -9487,11 +9527,17 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
             detail = (
                 f"✅ {src} → {dst} 合并成功（MR !{res.get('mr_iid')}）"
                 + (f"\n🔨 {res.get('build_job')} 构建已触发"
-                   f"（{res.get('build_message')}），完成后会通知群里"
+                   f"（{res.get('build_message')}），"
+                   + (f"完成后把指定信息发给：{'、'.join(notify_names)}"
+                      if notify_message and notify_names and not notify_group else
+                      (f"完成后把指定信息发到群聊：{notify_group}"
+                       if notify_message and notify_group else
+                       "完成后会通知群里"))
                    + (f"，成功后通知群聊：{notify_group}"
                       + (f" 并@{'、'.join(notify_names)}" if notify_names else "")
-                      if notify_group else
-                      (f"，成功后私聊通知：{'、'.join(notify_names)}" if notify_names else ""))
+                      if notify_group and not notify_message else "")
+                   + (f"，成功后私聊通知：{'、'.join(notify_names)}"
+                      if notify_names and not notify_group and not notify_message else "")
                    if res.get("build_job") else
                    (f"\n⏭️ {res.get('build_skipped')}" if res.get("build_skipped") else ""))
             )
@@ -9650,7 +9696,7 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
     requester_at_ids = at_ids
     action = str(intent.get("action") or "status").strip().lower()
     job_name = str(intent.get("job") or "").strip()
-    notify_group, notify_names = resolve_build_notify_targets(
+    notify_group, notify_names, notify_message = resolve_build_notify_targets(
         intent, content, event, sender)
     # local fallback: LLM sometimes leaves job blank for "test状态"
     if not job_name:
@@ -9687,12 +9733,16 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
                 + f"任务：{job_name} #{n}\n"
                 + f"触发人：{sender}\n"
                 + (f"链接：{link}\n" if link else "")
-                + "构建完成后会再通知群里～"
+                + (f"成功后把指定信息发给：{'、'.join(notify_names)}"
+                   if notify_message and notify_names and not notify_group else
+                   (f"成功后把指定信息发到群聊：{notify_group}"
+                    if notify_message and notify_group else
+                    "构建完成后会再通知群里～"))
                 + (f"\n成功后通知群聊：{notify_group}"
                    + (f" 并@{'、'.join(notify_names)}" if notify_names else "")
-                   if notify_group else "")
+                   if notify_group and not notify_message else "")
                 + (f"\n成功后私聊通知：{'、'.join(notify_names)}"
-                   if notify_names and not notify_group else "")
+                   if notify_names and not notify_group and not notify_message else "")
             )
             send_webhook(start_msg, at_user_ids=requester_at_ids)
         else:
@@ -9700,7 +9750,7 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
                          at_user_ids=requester_at_ids)
         if n:
             jenkins_start_follow(job_name, n, requester_at_ids, notify_names,
-                                 notify_group)
+                                 notify_group, notify_message)
         log("INFO", f"jenkins trigger by {sender}: {msg}")
     elif action == "log":
         text = jenkins_log(number, job=job_name)
@@ -10803,7 +10853,7 @@ def jenkins_group_finish(group_name, msg, at_names=None):
 
 
 def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
-                         notify_group=""):
+                         notify_group="", notify_message=""):
     """One-shot follow: notify once on a terminal build, then STOP polling.
 
     A terminal state (not building + any non-empty result) always ends the
@@ -10831,18 +10881,29 @@ def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
                         log("INFO", f"jenkins follow skip duplicate {job}#{number}")
                         return
                     emoji = "✅" if result == "SUCCESS" else "❌"
-                    msg = (f"{emoji} Jenkins 构建完成\n"
-                           f"任务：{job} #{number}\n"
-                           f"结果：{result}\n"
-                           f"耗时：{int(detail.get('duration') or 0) // 1000} 秒\n"
-                           f"链接：{detail.get('url') or ''}")
+                    msg = (f"{emoji} Jenkins 构建完成\n\n"
+                           f"**任务**：{job} #{number}\n"
+                           f"**结果**：{result}\n"
+                           f"**耗时**：{int(detail.get('duration') or 0) // 1000} 秒\n"
+                           f"**链接**：{detail.get('url') or ''}")
+                    custom = str(notify_message or "").strip()
                     try:
-                        send_webhook(msg, at_user_ids=requester_at_ids)
-                        if result == "SUCCESS":
+                        if (result == "SUCCESS" and custom
+                                and (notify_names or notify_group)):
+                            # A custom message after the person replaces the
+                            # default notice entirely (no group webhook).
                             if notify_group:
-                                jenkins_group_finish(notify_group, msg, notify_names)
+                                jenkins_group_finish(notify_group, custom, notify_names)
                             else:
-                                jenkins_dm_finish(notify_names, msg)
+                                jenkins_dm_finish(notify_names, custom)
+                            log("INFO", f"jenkins custom notify sent {job}#{number}")
+                        else:
+                            send_webhook(msg, at_user_ids=requester_at_ids)
+                            if result == "SUCCESS":
+                                if notify_group:
+                                    jenkins_group_finish(notify_group, msg, notify_names)
+                                else:
+                                    jenkins_dm_finish(notify_names, msg)
                         _jenkins_mark_notified(key)
                         log("INFO", f"jenkins follow done {job}#{number} {result}")
                     except Exception as exc:
@@ -10863,24 +10924,27 @@ def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
 
 
 def jenkins_start_follow(job, number, requester_at_ids=None, notify_names=None,
-                         notify_group=""):
+                         notify_group="", notify_message=""):
     """Register a triggered build for one-shot following (persisted)."""
     names = [str(n).strip() for n in (notify_names or []) if str(n).strip()]
     group = str(notify_group or "").strip()
+    message = str(notify_message or "").strip()
     pending = _jenkins_pending()
     if any(str(p.get("job")) == job and int(p.get("number") or 0) == int(number)
            for p in pending):
         return
     pending.append({"job": job, "number": int(number), "ts": time.time(),
-                    "notify_names": names, "notify_group": group})
+                    "notify_names": names, "notify_group": group,
+                    "notify_message": message})
     _jenkins_save_pending(pending)
     threading.Thread(
         target=jenkins_follow_build,
-        args=(job, number, requester_at_ids, names, group),
+        args=(job, number, requester_at_ids, names, group, message),
         daemon=True,
         name=f"jenkins-follow-{job}-{number}",
     ).start()
-    log("INFO", f"jenkins follow started {job}#{number}")
+    log("INFO", f"jenkins follow started {job}#{number}"
+                + (f" custom_message={message[:20]}" if message else ""))
 
 
 def jenkins_restore_pending():
@@ -10921,7 +10985,7 @@ def jenkins_restore_pending():
         threading.Thread(
             target=jenkins_follow_build,
             args=(job, int(number), None, p.get("notify_names") or [],
-                  p.get("notify_group") or ""),
+                  p.get("notify_group") or "", p.get("notify_message") or ""),
             daemon=True,
         ).start()
     if len(kept) != len(pending):
@@ -11766,7 +11830,7 @@ def _wait_mr_mergeable(project, iid, timeout=30, interval=2, note=None):
 
 def gitlab_merge_branches(source, target, want_build=False, progress=None,
                           requester_at_ids=None, notify_names=None,
-                          notify_group="", build_job_override=""):
+                          notify_group="", notify_message="", build_job_override=""):
     """Create (or reuse) an MR source->target, wait until mergeable, then merge.
 
     Returns a dict:
@@ -11987,7 +12051,7 @@ def gitlab_merge_branches(source, target, want_build=False, progress=None,
                     # the group gets a SUCCESS/FAILURE message when it finishes.
                     try:
                         jenkins_start_follow(job, number, requester_at_ids, notify_names,
-                                             notify_group)
+                                             notify_group, notify_message)
                     except Exception as exc:
                         log("WARN", f"jenkins follow start failed {job}#{number}: {exc}")
                 if number is None:
