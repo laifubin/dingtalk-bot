@@ -362,6 +362,19 @@ textarea{width:100%;min-height:90px;border:1px solid var(--line);border-radius:8
 .foot{display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:10px}.saved{color:var(--green);font-size:12px}
 </style></head><body><div class="wrap">"""
 
+# List-only layout: page never scrolls as a whole; only the card area does.
+# Injected after HEAD so the detail page (which shares HEAD) is unaffected.
+LIST_LAYOUT = """<style>
+html,body{height:100%;overflow:hidden}
+body>.wrap{height:100vh;display:flex;flex-direction:column;padding-bottom:0}
+.hdr{flex:0 0 auto}
+.scroll-list{flex:1 1 auto;min-height:0;overflow-y:auto;margin-top:8px;padding-right:6px}
+.foot-pager{flex:0 0 auto;padding-top:8px}
+.scroll-list::-webkit-scrollbar{width:8px}
+.scroll-list::-webkit-scrollbar-thumb{background:var(--line);border-radius:4px}
+.scroll-list::-webkit-scrollbar-track{background:transparent}
+</style>"""
+
 
 def esc(v: Any) -> str:
     return html.escape(str(v or ""), quote=True)
@@ -414,11 +427,14 @@ def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = 
 
     parts = [
         HEAD,
+        LIST_LAYOUT,
+        "<div class='hdr'>",
         "<h1>答复列表</h1>",
         f"<div class='sub'>共 {len(items)} 条 · 未处理 {counts['pending']} / "
         f"已处理 {counts['done']} / 无需处理 {counts['skip']}</div>",
         f"<div class='row' style='margin:10px 0 14px'>{tabs}</div>",
         pager,
+        "</div><div class='scroll-list'>",
     ]
     for it in shown:
         sid = urllib.parse.quote(str(it.get("id") or ""), safe="")
@@ -445,8 +461,9 @@ def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = 
             f"<span class='tag'>意图 {esc(it.get('intent') or '未分类')}</span>"
             f"{conf_tag}{score_badge}"
             f"<span class='tag {st_cls}'>{STATUS_LABELS[st]}</span></div></div></a>")
+    parts.append("</div>")  # end .scroll-list
     if pager:
-        parts.append(pager)
+        parts.append(f"<div class='foot-pager'>{pager}</div>")
     parts.append("</div></body></html>")
     return "".join(parts)
 

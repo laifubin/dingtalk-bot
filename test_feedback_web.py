@@ -65,6 +65,14 @@ check("page2 indicator", "第 2/2 页" in page2, True)
 check("page2 keeps sharecode", "sharecode=SHARE123" in page2, True)
 check("page2 prev link", "上一页" in page2, True)
 
+# Sticky header: title/filters/pager in .hdr, only cards scroll, footer pager fixed.
+check("fixed header wrapper", "class='hdr'" in page2, True)
+check("scroll area", "class='scroll-list'" in page2, True)
+check("footer pager", "class='foot-pager'" in page2, True)
+check("header before cards", page2.index("class='hdr'") < page2.index("class='q'"), True)
+check("cards before footer", page2.index("class='q'") < page2.index("class='foot-pager'"), True)
+check("viewport locked", "html,body{height:100%;overflow:hidden}" in page2, True)
+
 # 已处理 is code-only: helper writes it, the browser does not offer the button.
 with tempfile.TemporaryDirectory() as td:
     original_status_file = w.STATUS_FILE
