@@ -306,9 +306,6 @@ def render_list(items: List[Dict[str, Any]]) -> str:
     parts = [HEAD, f"<h1>答复列表</h1><div class='sub'>共 {len(items)} 条</div>"]
     for it in items:
         sid = urllib.parse.quote(str(it.get("id") or ""), safe="")
-        score = it.get("score")
-        badge = (f"<span class='tag green'>人工 {esc(score)} 分</span>" if score
-                 else "<span class='tag'>未评分</span>")
         q = esc(it.get("question") or "")
         if len(q) > 90:
             q = q[:90] + "…"
@@ -320,7 +317,7 @@ def render_list(items: List[Dict[str, Any]]) -> str:
             conf_tag = f"<span class='tag {cls}'>置信 {conf}{flag}</span>"
         parts.append(
             f"<a href='/item?sid={sid}'><div class='card'><div class='row'>"
-            f"<span class='sub'>{esc(it.get('time') or '')}</span>{badge}</div>"
+            f"<span class='sub'>{esc(it.get('time') or '')}</span></div>"
             f"<div class='q'>{q}</div><div class='row'>"
             f"<span class='tag'>意图 {esc(it.get('intent') or '未分类')}</span>"
             f"{conf_tag}</div></div></a>")
