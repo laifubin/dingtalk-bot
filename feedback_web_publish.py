@@ -121,6 +121,12 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
     # (feedback_web_scores.jsonl / feedback_web_status.jsonl) and avoids
     # destructive directory removal.
     out_dir.mkdir(parents=True, exist_ok=True)
+    # Carry the latest locally synced votes/statuses into the upload package,
+    # so a redeploy does not overwrite public-side data with empty files.
+    for name in ("feedback_web_scores.jsonl", "feedback_web_status.jsonl"):
+        src = source_dir / name
+        if src.exists():
+            shutil.copy2(src, out_dir / name)
     (out_dir / "feedback_web_snapshot.json").write_text(
         json.dumps({"items": replies}, ensure_ascii=False, indent=2), encoding="utf-8")
     # A minimal standalone config: no secrets except the two intentionally
