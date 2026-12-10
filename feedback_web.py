@@ -113,6 +113,13 @@ def load_replies() -> List[Dict[str, Any]]:
     """Reply list, newest first. Public mode serves the snapshot instead."""
     if PUBLIC_MODE:
         items = list(_load_snapshot())
+        scores = _score_index()
+        for it in items:
+            sc = scores.get(str(it.get("id") or ""), {})
+            it["score"] = sc.get("score")
+            it["score_tags"] = sc.get("tags") or []
+            it["score_note"] = sc.get("note") or ""
+        items.sort(key=lambda x: float(x.get("ts") or 0), reverse=True)
     else:
         scores = _score_index()
         answers = _load_answer_meta()
@@ -295,6 +302,7 @@ def render_detail(it: Dict[str, Any]) -> str:
     )
     return "".join([
         HEAD,
+        "<div class='row' style='margin-bottom:6px'><a href='/'>← 返回答复列表</a></div>",
         "<h2>当前答复</h2>",
         f"<div class='card'><div class='q'>{esc(it.get('question') or '')}</div><div class='row'>",
         f"<span class='tag'>{esc(it.get('time') or '')}</span>",
@@ -392,7 +400,8 @@ class Handler(BaseHTTPRequestHandler):
                     data.append(item)
                     existing.add(rid)
                     added += 1
-                SNAPSHOT.write_text(json.dumps({"items": data[-2000:]}, ensure_ascii=False, indent=2),
+                data.sort(key=lambda x: float(x.get("ts") or 0), reverse=True)
+                SNAPSHOT.write_text(json.dumps({"items": data[:2000]}, ensure_ascii=False, indent=2),
                                     encoding="utf-8")
             log(f"ingest added={added} total={len(existing)}")
             self._json({"ok": True, "added": added, "total": len(existing)})

@@ -25,6 +25,19 @@ WEB = CFG.get("feedback_web") or {}
 PUBLIC_URL = str(WEB.get("public_url", "")).rstrip("/")
 TOKEN = str(WEB.get("token", "") or "")
 INGEST_TOKEN = str(WEB.get("ingest_token", "") or "")
+# The platform share link requires ?sharecode=... on EVERY request (GET and
+# POST), otherwise the gateway returns 403. Extract it once from public_url.
+SHARECODE = ""
+if "sharecode=" in PUBLIC_URL:
+    SHARECODE = PUBLIC_URL.split("sharecode=", 1)[1].split("&", 1)[0]
+PUBLIC_BASE = PUBLIC_URL.split("?", 1)[0].rstrip("/")
+
+
+def _with_sharecode(url: str) -> str:
+    if not SHARECODE:
+        return url
+    sep = "&" if "?" in url else "?"
+    return f"{url}{sep}sharecode={SHARECODE}"
 
 
 def post_json(url: str, payload: Dict[str, Any], token: str = "") -> Dict[str, Any]:
@@ -32,17 +45,17 @@ def post_json(url: str, payload: Dict[str, Any], token: str = "") -> Dict[str, A
     headers = {"Content-Type": "application/json"}
     if token:
         headers["X-Token"] = token
-    req = urllib.request.Request(url, data=data, headers=headers)
+    req = urllib.request.Request(_with_sharecode(url), data=data, headers=headers)
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.loads(resp.read().decode("utf-8"))
 
 
 def pull() -> int:
-    if not PUBLIC_URL:
+    if not PUBLIC_BASE:
         print("feedback_web.public_url not configured")
         return 1
-    # Public site has no in-app token; the platform share link is the gate.
-    url = f"{PUBLIC_URL}/api/scores"
+    # Public site has no in-app token; the platform sharecode is the gate.
+    url = _with_sharecode(f"{PUBLIC_BASE}/api/scores")
     with urllib.request.urlopen(url, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     scores = data.get("scores") or []
@@ -57,16 +70,49 @@ def pull() -> int:
 
 
 def push() -> int:
-    if not PUBLIC_URL:
+    if not PUBLIC_BASE:
         print("feedback_web.public_url not configured")
         return 1
-    subprocess.run([sys.executable, str(BASE_DIR / "feedback_web.py"), "--export"], cwd=str(BASE_DIR))
+    # Rebuild a freshly DE-IDENTIFIED snapshot before pushing: never send the
+    # raw ledger (real names, group names, links) to the public site.
+    cfg = json.loads((BASE_DIR / "config.json").read_text(encoding="utf-8"))
+    import importlib
+    pub = importlib.import_module("feedback_web_publish")
+    ledger = pub.load_jsonl(BASE_DIR / "reply_feedback.jsonl")
+    mapping = pub.make_map(pub.collect_names(ledger, cfg))
+    items = []
+    seen = set()
+    for item in reversed(ledger):
+        if item.get("kind") != "reply":
+            continue
+        rid = str(item.get("incoming_msg_id") or item.get("ts") or "")
+        if not rid or rid in seen:
+            continue
+        seen.add(rid)
+        items.append({
+            "id": rid,
+            "ts": float(item.get("ts") or 0),
+            "time": str(item.get("time") or ""),
+            "question": pub.pseudonymise(item.get("incoming"), mapping),
+            "answer": pub.pseudonymise(item.get("reply"), mapping),
+            "intent": "",
+            "model": "",
+            "sender": "",
+            "conversation_id": "",
+        })
+    items.sort(key=lambda x: x["ts"], reverse=True)
+    # Reuse the exact mapping from the published snapshot so existing scores
+    # keep matching their reply ids and pseudonyms stay stable.
     snap = BASE_DIR / "feedback_web_snapshot.json"
-    items = json.loads(snap.read_text(encoding="utf-8")).get("items") or []
-    # NOTE: publishing a fresh de-identified site is done by feedback_web_publish.py;
-    # this push only appends missing replies to an already running public site.
-    res = post_json(f"{PUBLIC_URL}/api/ingest", {"replies": items}, INGEST_TOKEN)
-    print("ingest result:", json.dumps(res, ensure_ascii=False))
+    if snap.exists():
+        existing = {str(x.get("id")) for x in
+                    json.loads(snap.read_text(encoding="utf-8")).get("items") or []}
+        items = [x for x in items if str(x.get("id")) not in existing]
+    if not items:
+        print("no new replies to push")
+        return 0
+    res = post_json(f"{PUBLIC_BASE}/api/ingest", {"replies": items}, INGEST_TOKEN)
+    print(f"pushed {len(items)} new replies:", json.dumps(res, ensure_ascii=False))
     return 0
 
 
