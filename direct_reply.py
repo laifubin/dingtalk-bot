@@ -303,12 +303,19 @@ def send_dm(text, target_open_id):
         "--text", "-", "--body-stdin", "--yes", "-f", "json",
     ]
     cmd, kwargs = _dws_cmd(args)
-    proc = subprocess.run(
-        cmd, input=text, text=True, encoding="utf-8",
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        timeout=45, **kwargs,
-    )
-    if proc.returncode != 0:
+    for attempt in (0, 1):
+        proc = subprocess.run(
+            cmd, input=text, text=True, encoding="utf-8",
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=45, **kwargs,
+        )
+        if proc.returncode == 0:
+            break
+        # Retry transient dws worker churn once so a single rc=5 does not
+        # swallow both the command result and the error notification.
+        if proc.returncode == 5 and attempt == 0:
+            time.sleep(1)
+            continue
         raise RuntimeError(
             f"dws send failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
         )

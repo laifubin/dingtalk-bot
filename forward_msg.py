@@ -367,11 +367,18 @@ def _dws_cmd(args: List[str]) -> Tuple[Any, Dict[str, Any]]:
 def _dws_json(args: List[str], timeout: int = 60) -> Dict[str, Any]:
     """Run a dws command that prints a JSON document."""
     cmd, kwargs = _dws_cmd(args)
-    proc = subprocess.run(
-        cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", timeout=timeout, **kwargs,
-    )
-    if proc.returncode != 0:
+    for attempt in (0, 1):
+        proc = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", timeout=timeout, **kwargs,
+        )
+        if proc.returncode == 0:
+            break
+        # rc=5 is usually a transient dws worker/session hiccup. Retry once
+        # before failing the whole forward command.
+        if proc.returncode == 5 and attempt == 0:
+            time.sleep(1)
+            continue
         raise RuntimeError(
             f"dws failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
         )
