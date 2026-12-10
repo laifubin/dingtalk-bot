@@ -9120,7 +9120,7 @@ def parse_build_notify_targets(text):
 
     '群聊名称@张三@李四 请关注' -> group + persons + custom message.
     '@张三@李四' / '张三、李四' -> private DM recipients.
-    '张三 请关注采购订单' -> DM 张三 the custom text instead of the default notice.
+    '张三 请关注采购订单' -> DM 张三 the custom text in addition to the default group notice.
     A token matching a configured group name is also treated as a group.
     """
     raw = str(text or "").strip(" 　,，～~。.!！")
@@ -9528,9 +9528,10 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
                 f"✅ {src} → {dst} 合并成功（MR !{res.get('mr_iid')}）"
                 + (f"\n🔨 {res.get('build_job')} 构建已触发"
                    f"（{res.get('build_message')}），"
-                   + (f"完成后把指定信息发给：{'、'.join(notify_names)}"
-                      if notify_message and notify_names and not notify_group else
-                      (f"完成后把指定信息发到群聊：{notify_group}"
+                   + (f"完成后群里发默认通知，并把指定信息私发给："
+                      f"{'、'.join(notify_names)}"
+                      if notify_message and notify_names else
+                      (f"完成后群里发默认通知，并把指定信息发到群聊：{notify_group}"
                        if notify_message and notify_group else
                        "完成后会通知群里"))
                    + (f"，成功后通知群聊：{notify_group}"
@@ -9733,9 +9734,10 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
                 + f"任务：{job_name} #{n}\n"
                 + f"触发人：{sender}\n"
                 + (f"链接：{link}\n" if link else "")
-                + (f"成功后把指定信息发给：{'、'.join(notify_names)}"
-                   if notify_message and notify_names and not notify_group else
-                   (f"成功后把指定信息发到群聊：{notify_group}"
+                + (f"构建完成后群里发默认通知，并把指定信息私发给："
+                   f"{'、'.join(notify_names)}"
+                   if notify_message and notify_names else
+                   (f"构建完成后群里发默认通知，并把指定信息发到群聊：{notify_group}"
                     if notify_message and notify_group else
                     "构建完成后会再通知群里～"))
                 + (f"\n成功后通知群聊：{notify_group}"
@@ -10888,22 +10890,23 @@ def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
                            f"**链接**：{detail.get('url') or ''}")
                     custom = str(notify_message or "").strip()
                     try:
-                        if (result == "SUCCESS" and custom
-                                and (notify_names or notify_group)):
-                            # A custom message after the person replaces the
-                            # default notice entirely (no group webhook).
-                            if notify_group:
-                                jenkins_group_finish(notify_group, custom, notify_names)
-                            else:
-                                jenkins_dm_finish(notify_names, custom)
-                            log("INFO", f"jenkins custom notify sent {job}#{number}")
-                        else:
-                            send_webhook(msg, at_user_ids=requester_at_ids)
-                            if result == "SUCCESS":
+                        # The default webhook notice always goes to the group,
+                        # even when a custom DM is requested.
+                        send_webhook(msg, at_user_ids=requester_at_ids)
+                        if result == "SUCCESS":
+                            if custom:
+                                # Group still gets the default result; named
+                                # recipients get ONLY the custom text as a DM
+                                # (including when a group target was given).
                                 if notify_group:
                                     jenkins_group_finish(notify_group, msg, notify_names)
-                                else:
-                                    jenkins_dm_finish(notify_names, msg)
+                                if notify_names:
+                                    jenkins_dm_finish(notify_names, custom)
+                                log("INFO", f"jenkins custom notify sent {job}#{number}")
+                            elif notify_group:
+                                jenkins_group_finish(notify_group, msg, notify_names)
+                            elif notify_names:
+                                jenkins_dm_finish(notify_names, msg)
                         _jenkins_mark_notified(key)
                         log("INFO", f"jenkins follow done {job}#{number} {result}")
                     except Exception as exc:
