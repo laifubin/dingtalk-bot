@@ -315,12 +315,15 @@ def render_list(items: List[Dict[str, Any]]) -> str:
             cls = "red" if it.get("low_conf") else "blue"
             flag = " · 门控拦截" if it.get("low_conf") else ""
             conf_tag = f"<span class='tag {cls}'>置信 {conf}{flag}</span>"
+        score = it.get("score")
+        score_badge = (f"<span class='tag green'>人工 {esc(score)} 分</span>" if score
+                       else "<span class='tag'>未评分</span>")
         parts.append(
             f"<a href='/item?sid={sid}'><div class='card'><div class='row'>"
             f"<span class='sub'>{esc(it.get('time') or '')}</span></div>"
             f"<div class='q'>{q}</div><div class='row'>"
             f"<span class='tag'>意图 {esc(it.get('intent') or '未分类')}</span>"
-            f"{conf_tag}</div></div></a>")
+            f"{conf_tag}{score_badge}</div></div></a>")
     parts.append("</div></body></html>")
     return "".join(parts)
 
