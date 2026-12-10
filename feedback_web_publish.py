@@ -117,8 +117,9 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
     replies.sort(key=lambda x: x["ts"], reverse=True)
 
     # Overwrite in place instead of deleting the directory: this keeps any
-    # scores already submitted on the public site (feedback_web_scores.jsonl)
-    # and avoids destructive directory removal.
+    # scores and processing statuses already submitted on the public site
+    # (feedback_web_scores.jsonl / feedback_web_status.jsonl) and avoids
+    # destructive directory removal.
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "feedback_web_snapshot.json").write_text(
         json.dumps({"items": replies}, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -137,6 +138,7 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
             "feedback_sender": feedback_sender,
             "max_items": 200,
             "score_file": "feedback_web_scores.jsonl",
+            "status_file": "feedback_web_status.jsonl",
             "snapshot_file": "feedback_web_snapshot.json",
         }
     }
@@ -145,7 +147,8 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
     shutil.copy2(source_dir / "feedback_web.py", out_dir / "feedback_web.py")
     (out_dir / "README.txt").write_text(
         "答复反馈中心公网站点。数据已脱敏，不含真实姓名、群名与密钥。\n"
-        "评分保存在 feedback_web_scores.jsonl；本地用 --import-scores 拉回。\n",
+        "评分保存在 feedback_web_scores.jsonl，处理状态保存在 feedback_web_status.jsonl；\n"
+        "本地用 feedback_web_sync.py --pull 一起拉回。\n",
         encoding="utf-8")
     print(f"built public site: {out_dir} replies={len(replies)} pseudonyms={len(mapping)}")
     return len(replies)

@@ -10,7 +10,11 @@ Local mode (default):
 Public mode (--public):
     Serves a JSON snapshot and stores submitted scores in its own file.
     Use --export locally and POST /api/ingest to refresh the public site;
-    GET /api/scores on the public site to pull scores back for local import.
+    GET /api/scores and /api/statuses on the public site pull scores and
+    processing statuses back for local import.
+
+Processing statuses are 未处理 / 已处理 / 无需处理, stored in
+feedback_web_status.jsonl and filterable from the list page.
 
 Standard library only.
 """
@@ -36,6 +40,7 @@ WEB_CFG = CFG.get("feedback_web") or {}
 
 LEDGER = BASE_DIR / str((CFG.get("reply_feedback") or {}).get("ledger_file", "reply_feedback.jsonl"))
 SCORE_FILE = BASE_DIR / str(WEB_CFG.get("score_file", "feedback_web_scores.jsonl"))
+STATUS_FILE = BASE_DIR / str(WEB_CFG.get("status_file", "feedback_web_status.jsonl"))
 SNAPSHOT = BASE_DIR / str(WEB_CFG.get("snapshot_file", "feedback_web_snapshot.json"))
 LOG_FILE = BASE_DIR / "feedback_web.log"
 PORT = int(WEB_CFG.get("port", 47834))
@@ -60,7 +65,13 @@ TAG_CATEGORY = {
     "语气差": "tone", "态度敷衍": "tone",
     "其他": "general",
 }
+STATUS_LABELS = {"pending": "未处理", "done": "已处理", "skip": "无需处理"}
 PUBLIC_MODE = False
+
+
+def normalise_status(value: Any) -> str:
+    st = str(value or "pending")
+    return st if st in STATUS_LABELS else "pending"
 
 
 def log(msg: str) -> None:
@@ -117,16 +128,30 @@ def _score_index() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def _status_index() -> Dict[str, Dict[str, Any]]:
+    out: Dict[str, Dict[str, Any]] = {}
+    for item in _load_jsonl(STATUS_FILE):
+        if item.get("kind") != "web_status":
+            continue
+        rid = str(item.get("reply_msg_id") or "")
+        if rid:
+            out[rid] = item  # last write wins
+    return out
+
+
 def load_replies() -> List[Dict[str, Any]]:
     """Reply list, newest first. Public mode serves the snapshot instead."""
+    statuses = _status_index()
     if PUBLIC_MODE:
         items = list(_load_snapshot())
         scores = _score_index()
         for it in items:
-            sc = scores.get(str(it.get("id") or ""), {})
+            rid = str(it.get("id") or "")
+            sc = scores.get(rid, {})
             it["score"] = sc.get("score")
             it["score_tags"] = sc.get("tags") or []
             it["score_note"] = sc.get("note") or ""
+            it["status"] = normalise_status(statuses.get(rid, {}).get("status"))
         items.sort(key=lambda x: float(x.get("ts") or 0), reverse=True)
     else:
         scores = _score_index()
@@ -156,6 +181,7 @@ def load_replies() -> List[Dict[str, Any]]:
                 "score": sc.get("score"),
                 "score_tags": sc.get("tags") or [],
                 "score_note": sc.get("note") or "",
+                "status": normalise_status(statuses.get(mid, {}).get("status")),
             })
         items.sort(key=lambda x: x["ts"], reverse=True)
     return items[:MAX_ITEMS]
@@ -302,9 +328,35 @@ def trace_id(seed: Any) -> str:
     return hashlib.sha1(str(seed or "").encode("utf-8")).hexdigest()[:8]
 
 
-def render_list(items: List[Dict[str, Any]]) -> str:
-    parts = [HEAD, f"<h1>答复列表</h1><div class='sub'>共 {len(items)} 条</div>"]
+def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = "") -> str:
+    counts = {"all": len(items), "pending": 0, "done": 0, "skip": 0}
     for it in items:
+        counts[normalise_status(it.get("status"))] += 1
+    current = current if current in ("all", "pending", "done", "skip") else "all"
+
+    def href(key: str) -> str:
+        params = []
+        if key != "all":
+            params.append("filter=" + key)
+        if share:
+            params.append("sharecode=" + urllib.parse.quote(share, safe=""))
+        return "/" + ("?" + "&".join(params) if params else "")
+
+    tabs = "".join(
+        f"<a class='chip{' on' if current == key else ''}' href='{href(key)}'>"
+        f"{label} {counts[key]}</a> "
+        for key, label in (("all", "全部"), ("pending", "未处理"),
+                           ("done", "已处理"), ("skip", "无需处理")))
+    parts = [
+        HEAD,
+        "<h1>答复列表</h1>",
+        f"<div class='sub'>共 {len(items)} 条 · 未处理 {counts['pending']} / "
+        f"已处理 {counts['done']} / 无需处理 {counts['skip']}</div>",
+        f"<div class='row' style='margin:10px 0 14px'>{tabs}</div>",
+    ]
+    shown = items if current == "all" else [
+        x for x in items if normalise_status(x.get("status")) == current]
+    for it in shown:
         sid = urllib.parse.quote(str(it.get("id") or ""), safe="")
         q = esc(it.get("question") or "")
         if len(q) > 90:
@@ -318,12 +370,17 @@ def render_list(items: List[Dict[str, Any]]) -> str:
         score = it.get("score")
         score_badge = (f"<span class='tag green'>人工 {esc(score)} 分</span>" if score
                        else "<span class='tag'>未评分</span>")
+        st = normalise_status(it.get("status"))
+        st_cls = {"done": "green", "skip": "blue"}.get(st, "")
+        item_href = f"/item?sid={sid}" + (
+            "&sharecode=" + urllib.parse.quote(share, safe="") if share else "")
         parts.append(
-            f"<a href='/item?sid={sid}'><div class='card'><div class='row'>"
+            f"<a href='{item_href}'><div class='card'><div class='row'>"
             f"<span class='sub'>{esc(it.get('time') or '')}</span></div>"
             f"<div class='q'>{q}</div><div class='row'>"
             f"<span class='tag'>意图 {esc(it.get('intent') or '未分类')}</span>"
-            f"{conf_tag}{score_badge}</div></div></a>")
+            f"{conf_tag}{score_badge}"
+            f"<span class='tag {st_cls}'>{STATUS_LABELS[st]}</span></div></div></a>")
     parts.append("</div></body></html>")
     return "".join(parts)
 
@@ -353,6 +410,8 @@ def render_detail(it: Dict[str, Any]) -> str:
     score = int(it.get("score") or 0)
     tags = list(it.get("score_tags") or [])
     note = esc(it.get("score_note") or "")
+    st = normalise_status(it.get("status"))
+    st_cls = {"done": "green", "skip": "blue"}.get(st, "")
     labels = {1: "很差", 2: "偏差", 3: "一般", 4: "不错", 5: "很好"}
     stars = "".join(
         f"<div class='star{' on' if n == score else ''}' data-score='{n}'>"
@@ -369,6 +428,13 @@ def render_detail(it: Dict[str, Any]) -> str:
         "const t=el.dataset.tag;if(tags.has(t)){tags.delete(t)}else{tags.add(t)}"
         "el.classList.toggle('on',tags.has(t));});"
         "const SHARE=(new URLSearchParams(location.search)).get('sharecode')||'';"
+        "async function setStatus(v){"
+        "const url='/api/status'+(SHARE?('?sharecode='+encodeURIComponent(SHARE)):'');"
+        "const r=await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},"
+        "body:JSON.stringify({sid:SID,status:v})});"
+        "const d=await r.json();if(!r.ok||!d.ok){alert(d.error||'状态保存失败');return;}"
+        "location.reload();};"
+        "document.querySelectorAll('#statusbar [data-status]').forEach(el=>el.onclick=()=>setStatus(el.dataset.status));"
         "async function post(next){const body={sid:SID,score,tags:[...tags],"
         "note:document.getElementById('note').value,next:!!next};"
         "const url='/api/score'+(SHARE?('?sharecode='+encodeURIComponent(SHARE)):'');"
@@ -391,6 +457,15 @@ def render_detail(it: Dict[str, Any]) -> str:
         f"<span class='tag'>意图 {esc(it.get('intent') or '未知')}</span>",
         f"<span class='tag'>trace {esc(trace_id(it.get('id')))}</span></div></div>",
         _render_gate_card(it),
+        "<h2>处理状态 <span class='sub'>标记后可在列表按分类筛选</span></h2>",
+        "<div class='card'><div class='row'>"
+        f"<span class='tag {st_cls}'>{STATUS_LABELS[st]}</span></div>"
+        "<div class='foot'><span class='hint'>无需处理的答复可标记跳过，避免反复检查。</span>"
+        "<div class='row' id='statusbar'>"
+        "<button class='btn ghost' data-status='pending'>标记未处理</button>"
+        "<button class='btn ghost' data-status='done'>标记已处理</button>"
+        "<button class='btn primary' data-status='skip'>无需处理</button>"
+        "</div></div></div>",
         "<h2>机器人答复 <span class='sub'>原文</span></h2>",
         f"<div class='card'><div class='answer'>{esc(it.get('answer') or '')}</div></div>",
         "<h2>人工评分 <span class='sub'>给机器人一个明确的改进方向</span></h2>",
@@ -443,9 +518,11 @@ class Handler(BaseHTTPRequestHandler):
         if not self._authorized():
             self._html("<h3>需要访问口令</h3><p>链接后加 ?token=口令</p>", 403)
             return
+        qs = urllib.parse.parse_qs(parsed.query)
+        share = (qs.get("sharecode") or [""])[0]
         items = load_replies()
         if parsed.path in ("/", ""):
-            self._html(render_list(items))
+            self._html(render_list(items, (qs.get("filter") or ["all"])[0], share))
         elif parsed.path == "/item":
             sid = urllib.parse.parse_qs(parsed.query).get("sid", [""])[0]
             found = next((x for x in items if str(x.get("id")) == sid), None)
@@ -458,6 +535,9 @@ class Handler(BaseHTTPRequestHandler):
         elif parsed.path == "/api/scores":
             self._json({"ok": True, "scores": [x for x in _load_jsonl(SCORE_FILE)
                                                if x.get("kind") == "web_score"]})
+        elif parsed.path == "/api/statuses":
+            self._json({"ok": True, "statuses": [x for x in _load_jsonl(STATUS_FILE)
+                                                 if x.get("kind") == "web_status"]})
         else:
             self._html("<h3>404</h3>", 404)
 
@@ -488,6 +568,35 @@ class Handler(BaseHTTPRequestHandler):
                                     encoding="utf-8")
             log(f"ingest added={added} total={len(existing)}")
             self._json({"ok": True, "added": added, "total": len(existing)})
+            return
+        if parsed.path == "/api/status":
+            if not self._authorized():
+                self._json({"ok": False, "error": "invalid token"}, 403)
+                return
+            body = self._body()
+            sid = str(body.get("sid") or "")
+            status = str(body.get("status") or "")
+            if not sid or status not in STATUS_LABELS:
+                self._json({"ok": False, "error": "sid 或状态不合法"})
+                return
+            if not any(str(x.get("id")) == sid for x in load_replies()):
+                self._json({"ok": False, "error": "未找到该答复"})
+                return
+            record = {
+                "kind": "web_status",
+                "ts": time.time(),
+                "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "reply_msg_id": sid,
+                "status": status,
+            }
+            try:
+                _append_jsonl(STATUS_FILE, record)
+            except Exception as exc:
+                log(f"status save failed: {type(exc).__name__}: {exc}")
+                self._json({"ok": False, "error": "状态保存失败"})
+                return
+            log(f"status saved sid={sid} status={status}")
+            self._json({"ok": True, "status": status, "time": record["time"]})
             return
         if parsed.path == "/api/score":
             if not self._authorized():
@@ -550,6 +659,8 @@ def main() -> int:
     parser.add_argument("--export", action="store_true", help="export local replies snapshot")
     parser.add_argument("--import-scores", action="store_true",
                         help="import public scores file into local ledger")
+    parser.add_argument("--import-statuses", action="store_true",
+                        help="import public processing statuses into local ledger")
     args = parser.parse_args()
 
     PUBLIC_MODE = args.public or bool(WEB_CFG.get("public_mode", False))
@@ -570,6 +681,23 @@ def main() -> int:
                 _append_jsonl(SCORE_FILE, rec)
                 added += 1
         print(f"imported {added} scores")
+        return 0
+    if args.import_statuses:
+        path = BASE_DIR / "public_statuses.json"
+        data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
+        existing = _load_jsonl(STATUS_FILE)
+        added = 0
+        for rec in data.get("statuses") or []:
+            sid = str(rec.get("reply_msg_id") or "")
+            if not sid or rec.get("status") not in STATUS_LABELS:
+                continue
+            if any(x.get("kind") == "web_status" and x.get("reply_msg_id") == sid
+                   and x.get("ts") == rec.get("ts") for x in existing):
+                continue
+            _append_jsonl(STATUS_FILE, rec)
+            existing.append(rec)
+            added += 1
+        print(f"imported {added} statuses")
         return 0
 
     port = args.port or int(os.environ.get("PORT") or PORT)

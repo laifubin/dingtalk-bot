@@ -34,5 +34,25 @@ for tag in w.TAGS:
 # Low-score reason assembly + category from the web side.
 check("web classify low", w.classify("事实错；缺证据；少查了一个人")[0], "factual")
 
+# Processing status: labels, bad values, list badges and filtering.
+check("status label done", w.STATUS_LABELS["done"], "已处理")
+check("status label skip", w.STATUS_LABELS["skip"], "无需处理")
+check("status normalise bad", w.normalise_status("unknown"), "pending")
+sample = [
+    {"id": "1", "time": "t1", "question": "q1", "intent": "chat",
+     "score": 4, "status": "done"},
+    {"id": "2", "time": "t2", "question": "q2", "intent": "chat",
+     "score": None, "status": "skip"},
+    {"id": "3", "time": "t3", "question": "q3", "intent": "chat",
+     "score": None, "status": "pending"},
+]
+html_all = w.render_list(sample, "all", "SHARE123")
+check("list status badges", all(x in html_all for x in ("未处理", "已处理", "无需处理")), True)
+check("list human score badge", "人工 4 分" in html_all and "未评分" in html_all, True)
+check("filter link keeps sharecode", "sharecode=SHARE123" in html_all, True)
+check("all tab shows 3", html_all.count("class='q'"), 3)
+check("done tab shows 1", w.render_list(sample, "done").count("class='q'"), 1)
+check("pending tab shows 1", w.render_list(sample, "pending").count("class='q'"), 1)
+
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAIL")
 sys.exit(1 if fails else 0)

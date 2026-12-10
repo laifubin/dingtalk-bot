@@ -18,8 +18,10 @@ hot_reload.log
 service_pids.json
 *_live.pid
 feedback_web_scores.jsonl
+feedback_web_status.jsonl
 feedback_web_snapshot.json
 public_scores.json
+public_statuses.json
 req_requests.jsonl
 req_results.jsonl
 req_scanner.log

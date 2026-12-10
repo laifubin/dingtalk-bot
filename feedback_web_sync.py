@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Sync web feedback scores from the public site back to the local ledger.
+"""Sync web feedback scores and processing statuses back to the local ledger.
 
 Usage:
-    python feedback_web_sync.py --pull   # fetch public scores -> public_scores.json -> local ledger
+    python feedback_web_sync.py --pull   # fetch public scores + statuses, then import both
     python feedback_web_sync.py --push   # push local replies snapshot -> public site
 
 The public URL and tokens are read from config.json (feedback_web section).
@@ -55,18 +55,36 @@ def pull() -> int:
         print("feedback_web.public_url not configured")
         return 1
     # Public site has no in-app token; the platform sharecode is the gate.
-    url = _with_sharecode(f"{PUBLIC_BASE}/api/scores")
-    with urllib.request.urlopen(url, timeout=60) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    scores = data.get("scores") or []
+    scores_url = _with_sharecode(f"{PUBLIC_BASE}/api/scores")
+    with urllib.request.urlopen(scores_url, timeout=60) as resp:
+        scores_data = json.loads(resp.read().decode("utf-8"))
+    scores = scores_data.get("scores") or []
     out = BASE_DIR / "public_scores.json"
     out.write_text(json.dumps({"scores": scores}, ensure_ascii=False, indent=2), encoding="utf-8")
     print(f"pulled {len(scores)} scores -> {out}")
+
+    status_url = _with_sharecode(f"{PUBLIC_BASE}/api/statuses")
+    try:
+        with urllib.request.urlopen(status_url, timeout=60) as resp:
+            status_data = json.loads(resp.read().decode("utf-8"))
+        statuses = status_data.get("statuses") or []
+    except Exception as exc:
+        # Older public builds do not have /api/statuses yet.
+        print(f"statuses unavailable ({type(exc).__name__}), skipped")
+        statuses = []
+    status_out = BASE_DIR / "public_statuses.json"
+    status_out.write_text(
+        json.dumps({"statuses": statuses}, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"pulled {len(statuses)} statuses -> {status_out}")
+
+    rc = 0
     if scores:
-        r = subprocess.run([sys.executable, str(BASE_DIR / "feedback_web.py"), "--import-scores"],
-                           cwd=str(BASE_DIR))
-        return r.returncode
-    return 0
+        rc = subprocess.run([sys.executable, str(BASE_DIR / "feedback_web.py"), "--import-scores"],
+                            cwd=str(BASE_DIR)).returncode or rc
+    if statuses:
+        rc = subprocess.run([sys.executable, str(BASE_DIR / "feedback_web.py"), "--import-statuses"],
+                            cwd=str(BASE_DIR)).returncode or rc
+    return rc
 
 
 def push() -> int:
@@ -123,7 +141,8 @@ def push() -> int:
 
 def main() -> int:
     p = argparse.ArgumentParser()
-    p.add_argument("--pull", action="store_true", help="pull public scores into local ledger")
+    p.add_argument("--pull", action="store_true",
+                   help="pull public scores and processing statuses into local ledger")
     p.add_argument("--push", action="store_true", help="push local replies to public site")
     args = p.parse_args()
     if args.pull:
