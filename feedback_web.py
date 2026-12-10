@@ -214,22 +214,22 @@ def save_score(record: Dict[str, Any]) -> None:
 HEAD = """<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1"><title>答复反馈</title>
 <style>
-:root{--bg:#f7f8fa;--card:#fff;--line:#e5e7eb;--text:#1f2329;--muted:#8f959e;--blue:#3370ff;--bluebg:#e8f0ff;--green:#34b37e;--red:#f54a45}
+:root{--bg:#1f2023;--card:#2b2d31;--line:#3c3f45;--text:#e8eaed;--muted:#9aa0a8;--blue:#5b8cff;--bluebg:#26365c;--green:#4ecb8f;--red:#ff6b6b;--input:#24262a;--chipbg:#33363b}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text);font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}
 .wrap{max-width:960px;margin:0 auto;padding:20px}h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:22px 0 10px}
 .sub{color:var(--muted);font-size:12px}a{color:var(--blue);text-decoration:none}
 .card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 16px;margin-bottom:10px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}.q{font-weight:600;font-size:15px;margin:6px 0}
-.tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:#f0f1f3;color:#646a73}
-.tag.blue{background:var(--bluebg);color:var(--blue)}.tag.green{background:#e7f7f0;color:var(--green)}.tag.red{background:#fdecec;color:var(--red)}
-.answer{white-space:pre-wrap;background:#fafbfc;border:1px solid var(--line);border-radius:8px;padding:12px;color:#373c43;max-height:320px;overflow:auto}
+.tag{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:var(--chipbg);color:var(--muted)}
+.tag.blue{background:var(--bluebg);color:var(--blue)}.tag.green{background:#1e3b30;color:var(--green)}.tag.red{background:#4a2626;color:var(--red)}
+.answer{white-space:pre-wrap;background:var(--input);border:1px solid var(--line);border-radius:8px;padding:12px;color:var(--text);max-height:320px;overflow:auto}
 .hint{color:var(--muted);font-size:12px;margin:10px 0 6px}.stars{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 12px}
-.star{flex:1;min-width:90px;border:1px solid var(--line);border-radius:8px;background:#fff;padding:10px 4px;text-align:center;cursor:pointer}
+.star{flex:1;min-width:90px;border:1px solid var(--line);border-radius:8px;background:var(--chipbg);padding:10px 4px;text-align:center;cursor:pointer}
 .star b{display:block;font-size:18px}.star span{font-size:12px;color:var(--muted)}.star.on{border-color:var(--blue);background:var(--bluebg)}
-.tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.chip{border:1px solid var(--line);border-radius:14px;padding:3px 10px;cursor:pointer;background:#fff}
+.tags{display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px}.chip{border:1px solid var(--line);border-radius:14px;padding:3px 10px;cursor:pointer;background:var(--chipbg);color:var(--text)}
 .chip.on{border-color:var(--blue);color:var(--blue);background:var(--bluebg)}
-textarea{width:100%;min-height:90px;border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;resize:vertical}
-.btn{border:0;border-radius:8px;padding:9px 18px;cursor:pointer;font:inherit}.btn.primary{background:var(--blue);color:#fff}.btn.ghost{background:#fff;border:1px solid var(--line)}
+textarea{width:100%;min-height:90px;border:1px solid var(--line);border-radius:8px;padding:10px;font:inherit;resize:vertical;background:var(--input);color:var(--text)}
+.btn{border:0;border-radius:8px;padding:9px 18px;cursor:pointer;font:inherit}.btn.primary{background:var(--blue);color:#fff}.btn.ghost{background:var(--chipbg);border:1px solid var(--line);color:var(--text)}
 .foot{display:flex;justify-content:space-between;align-items:center;margin-top:12px;gap:10px}.saved{color:var(--green);font-size:12px}
 </style></head><body><div class="wrap">"""
 
