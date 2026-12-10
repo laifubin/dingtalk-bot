@@ -172,12 +172,24 @@ def pick_due(items: List[Dict[str, Any]], cfg: Dict[str, Any],
     allowed = {str(x).strip() for x in (cfg.get("allowed_senders") or []) if str(x).strip()}
     processed = set(state.get("processed") or [])
     now = time.time()
+    # 无需处理 is a manual veto: replies marked skip on the web never enter
+    # the auto-fix queue, even if they have a low score or detailed tags.
+    skipped = set()
+    try:
+        import feedback_web as fw
+        skipped = {rid for rid, rec in fw._status_index().items()
+                   if rec.get("status") == "skip"}
+    except Exception as exc:
+        log("WARN", f"load skip statuses failed: {type(exc).__name__}: {exc}")
     due: List[Tuple[str, Dict[str, Any]]] = []
     for item in items:
         if str(item.get("kind") or "") != "feedback":
             continue
         key = feedback_key(item)
         if key in processed:
+            continue
+        reply_sid = str(item.get("reply_msg_id") or "")
+        if reply_sid and reply_sid in skipped:
             continue
         sender = str(item.get("sender") or "")
         if allowed and sender not in allowed:

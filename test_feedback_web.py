@@ -3,10 +3,12 @@
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot as g  # noqa: E402
+import feedback_auto_fix as faf  # noqa: E402
 import feedback_web as w  # noqa: E402
 
 fails = []
@@ -97,6 +99,27 @@ with tempfile.TemporaryDirectory() as td:
             for x in w._load_jsonl(w.LEDGER)), True)
     finally:
         w.SCORE_FILE, w.LEDGER, w.PUBLIC_MODE = old_score, old_ledger, old_public
+
+# 无需处理 is a veto: pick_due must not schedule those replies for auto-fix.
+with tempfile.TemporaryDirectory() as td:
+    old_status = w.STATUS_FILE
+    try:
+        w.STATUS_FILE = Path(td) / "status.jsonl"
+        w.mark_status("m-skip", "skip", "web")
+        w.mark_status("m-keep", "pending", "web")
+        cfg = {"delay_seconds": 0, "max_feedbacks_per_run": 5,
+               "allowed_senders": []}
+        now = time.time()
+        items = [
+            {"kind": "feedback", "ts": now - 10, "sender": "管理员",
+             "message_id": "a", "reply_msg_id": "m-skip", "reason": "x"},
+            {"kind": "feedback", "ts": now - 10, "sender": "管理员",
+             "message_id": "b", "reply_msg_id": "m-keep", "reason": "y"},
+        ]
+        due = faf.pick_due(items, cfg, {})
+        check("skip blocks auto fix", [k for k, _ in due], ["msg:b"])
+    finally:
+        w.STATUS_FILE = old_status
 
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAIL")
 sys.exit(1 if fails else 0)
