@@ -49,7 +49,8 @@ BIND = str(WEB_CFG.get("bind", "127.0.0.1"))
 TOKEN = str(WEB_CFG.get("token", "") or "")
 INGEST_TOKEN = str(WEB_CFG.get("ingest_token", "") or "")
 FEEDBACK_SENDER = str(WEB_CFG.get("feedback_sender", "管理员") or "管理员")
-MAX_ITEMS = max(1, min(500, int(WEB_CFG.get("max_items", 200))))
+MAX_ITEMS = max(1, min(5000, int(WEB_CFG.get("max_items", 2000))))
+PAGE_SIZE = max(10, min(200, int(WEB_CFG.get("page_size", 50))))
 LOCK = threading.Lock()
 
 TAGS = [
@@ -371,16 +372,21 @@ def trace_id(seed: Any) -> str:
     return hashlib.sha1(str(seed or "").encode("utf-8")).hexdigest()[:8]
 
 
-def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = "") -> str:
+def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = "",
+                page: int = 1, page_size: int = PAGE_SIZE) -> str:
+    """Render one page of the reply list; counts always use the full dataset."""
     counts = {"all": len(items), "pending": 0, "done": 0, "skip": 0}
     for it in items:
         counts[normalise_status(it.get("status"))] += 1
     current = current if current in ("all", "pending", "done", "skip") else "all"
+    page_size = max(1, min(200, int(page_size or PAGE_SIZE)))
 
-    def href(key: str) -> str:
+    def href(key: str, p: int = 1) -> str:
         params = []
         if key != "all":
             params.append("filter=" + key)
+        if p > 1:
+            params.append("page=" + str(p))
         if share:
             params.append("sharecode=" + urllib.parse.quote(share, safe=""))
         return "/" + ("?" + "&".join(params) if params else "")
@@ -390,15 +396,30 @@ def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = 
         f"{label} {counts[key]}</a> "
         for key, label in (("all", "全部"), ("pending", "未处理"),
                            ("done", "已处理"), ("skip", "无需处理")))
+    filtered = items if current == "all" else [
+        x for x in items if normalise_status(x.get("status")) == current]
+    total_pages = max(1, (len(filtered) + page_size - 1) // page_size)
+    page = max(1, min(int(page or 1), total_pages))
+    shown = filtered[(page - 1) * page_size: page * page_size]
+
+    pager = ""
+    if total_pages > 1:
+        prev = (f"<a href='{href(current, page - 1)}'>← 上一页</a>"
+                if page > 1 else "<span class='sub'>← 上一页</span>")
+        nxt = (f"<a href='{href(current, page + 1)}'>下一页 →</a>"
+               if page < total_pages else "<span class='sub'>下一页 →</span>")
+        pager = (f"<div class='row' style='margin:12px 0 4px'>{prev}"
+                 f"<span class='sub'>第 {page}/{total_pages} 页 · 本页 {len(shown)} 条</span>"
+                 f"{nxt}</div>")
+
     parts = [
         HEAD,
         "<h1>答复列表</h1>",
         f"<div class='sub'>共 {len(items)} 条 · 未处理 {counts['pending']} / "
         f"已处理 {counts['done']} / 无需处理 {counts['skip']}</div>",
         f"<div class='row' style='margin:10px 0 14px'>{tabs}</div>",
+        pager,
     ]
-    shown = items if current == "all" else [
-        x for x in items if normalise_status(x.get("status")) == current]
     for it in shown:
         sid = urllib.parse.quote(str(it.get("id") or ""), safe="")
         q = esc(it.get("question") or "")
@@ -424,6 +445,8 @@ def render_list(items: List[Dict[str, Any]], current: str = "all", share: str = 
             f"<span class='tag'>意图 {esc(it.get('intent') or '未分类')}</span>"
             f"{conf_tag}{score_badge}"
             f"<span class='tag {st_cls}'>{STATUS_LABELS[st]}</span></div></div></a>")
+    if pager:
+        parts.append(pager)
     parts.append("</div></body></html>")
     return "".join(parts)
 
@@ -564,7 +587,12 @@ class Handler(BaseHTTPRequestHandler):
         share = (qs.get("sharecode") or [""])[0]
         items = load_replies()
         if parsed.path in ("/", ""):
-            self._html(render_list(items, (qs.get("filter") or ["all"])[0], share))
+            try:
+                page = int((qs.get("page") or ["1"])[0] or 1)
+            except (TypeError, ValueError):
+                page = 1
+            self._html(render_list(items, (qs.get("filter") or ["all"])[0],
+                                   share, page, PAGE_SIZE))
         elif parsed.path == "/item":
             sid = urllib.parse.parse_qs(parsed.query).get("sid", [""])[0]
             found = next((x for x in items if str(x.get("id")) == sid), None)

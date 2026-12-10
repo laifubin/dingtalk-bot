@@ -57,6 +57,14 @@ check("all tab shows 3", html_all.count("class='q'"), 3)
 check("done tab shows 1", w.render_list(sample, "done").count("class='q'"), 1)
 check("pending tab shows 1", w.render_list(sample, "pending").count("class='q'"), 1)
 
+# Server-side pagination: only one page is rendered, counts stay full-dataset.
+page2 = w.render_list(sample, "all", "SHARE123", 2, 2)
+check("page2 renders 1 item", page2.count("class='q'"), 1)
+check("page2 has third item", "q3" in page2, True)
+check("page2 indicator", "第 2/2 页" in page2, True)
+check("page2 keeps sharecode", "sharecode=SHARE123" in page2, True)
+check("page2 prev link", "上一页" in page2, True)
+
 # 已处理 is code-only: helper writes it, the browser does not offer the button.
 with tempfile.TemporaryDirectory() as td:
     original_status_file = w.STATUS_FILE

@@ -29,7 +29,7 @@
 | `req_scanner.py` | 需求扫描线程：收到聊天通知后立即扫描 `/需求` 队列，委托 WorkBuddy 会话改代码 |
 | `unified_workers.py` | 独立 worker 进程：负反馈巡检器、需求扫描、网页反馈双向同步、代码热重载 |
 | `forward_msg.py` | 管理员转发聊天消息到个人或群聊（群聊/私聊通用） |
-| `feedback_web.py` | 网页反馈：本地/公网两种模式，答复列表 + 1-5 分评分 |
+| `feedback_web.py` | 网页反馈：本地/公网两种模式，答复列表服务端分页（默认每页 50 条）+ 1-5 分评分 |
 | `feedback_web_publish.py` | 生成脱敏公网站点（人名/公司名/链接替换） |
 | `feedback_web_sync.py` | 双向同步：`--push` 推脱敏新回复、`--pull` 拉回评分与处理状态；worker 每 120s 自动执行 |
 
