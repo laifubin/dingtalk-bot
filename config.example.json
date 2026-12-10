@@ -755,6 +755,11 @@
     "enabled": true,
     "feedback_auto_fix": true,
     "req_scanner": true,
+    "feedback_web_sync": {
+      "enabled": true,
+      "interval_seconds": 120,
+      "note": "双向自动同步：公网评分/处理状态拉回本地，本地新答复推到公网。"
+    },
     "code_reload": {
       "enabled": true,
       "poll_seconds": 10,

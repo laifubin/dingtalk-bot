@@ -10,6 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bot as g  # noqa: E402
 import feedback_auto_fix as faf  # noqa: E402
 import feedback_web as w  # noqa: E402
+import feedback_web_sync as fsync  # noqa: E402
 
 fails = []
 
@@ -106,6 +107,7 @@ with tempfile.TemporaryDirectory() as td:
     try:
         w.STATUS_FILE = Path(td) / "status.jsonl"
         w.mark_status("m-skip", "skip", "web")
+        w.mark_status("m-done", "done", "auto_fix:test")
         w.mark_status("m-keep", "pending", "web")
         cfg = {"delay_seconds": 0, "max_feedbacks_per_run": 5,
                "allowed_senders": []}
@@ -114,12 +116,25 @@ with tempfile.TemporaryDirectory() as td:
             {"kind": "feedback", "ts": now - 10, "sender": "管理员",
              "message_id": "a", "reply_msg_id": "m-skip", "reason": "x"},
             {"kind": "feedback", "ts": now - 10, "sender": "管理员",
+             "message_id": "c", "reply_msg_id": "m-done", "reason": "z"},
+            {"kind": "feedback", "ts": now - 10, "sender": "管理员",
              "message_id": "b", "reply_msg_id": "m-keep", "reason": "y"},
         ]
         due = faf.pick_due(items, cfg, {})
-        check("skip blocks auto fix", [k for k, _ in due], ["msg:b"])
+        check("skip and done block auto fix", [k for k, _ in due], ["msg:b"])
     finally:
         w.STATUS_FILE = old_status
+
+# Auto sync runs pull first, then push, and never raises.
+calls = []
+old_pull, old_push = fsync.pull, fsync.push
+try:
+    fsync.pull = lambda: calls.append("pull") or 0
+    fsync.push = lambda: calls.append("push") or 0
+    check("sync_once rc", fsync.sync_once(), 0)
+    check("sync order", calls, ["pull", "push"])
+finally:
+    fsync.pull, fsync.push = old_pull, old_push
 
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAIL")
 sys.exit(1 if fails else 0)

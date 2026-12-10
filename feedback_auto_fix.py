@@ -177,8 +177,10 @@ def pick_due(items: List[Dict[str, Any]], cfg: Dict[str, Any],
     skipped = set()
     try:
         import feedback_web as fw
+        # 无需处理 = manual veto; 已处理 = code already fixed it.  Neither
+        # should be re-queued for another auto-fix run.
         skipped = {rid for rid, rec in fw._status_index().items()
-                   if rec.get("status") == "skip"}
+                   if rec.get("status") in ("skip", "done")}
     except Exception as exc:
         log("WARN", f"load skip statuses failed: {type(exc).__name__}: {exc}")
     due: List[Tuple[str, Dict[str, Any]]] = []

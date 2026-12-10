@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""Combined worker process: feedback auto-fix + dev-request scanner.
+"""Combined worker process: feedback auto-fix + dev-request scanner + web sync.
 
-Both workers are pure polling loops (no dws event subscription), so they run
-as two daemon threads in ONE independent process.  Restarting the group or
-direct chat services does NOT interrupt them -- unlike the short-lived
-experiment where they were threads inside group_services.py.
+All workers are pure polling loops (no dws event subscription), so they run as
+daemon threads in ONE independent process.  Restarting the group or direct
+chat services does NOT interrupt them.
 
-Each worker keeps its own log / state / lock files, so behaviour is unchanged:
+Each worker keeps its own log / state / lock files:
   * feedback_auto_fix.py -> feedback_auto_fix.log, reply_feedback.jsonl
   * req_scanner.py       -> req_scanner.log, req_requests.jsonl,
                             port lock 47831 (blocks duplicate instances)
+  * feedback_web_sync.py -> feedback_web_sync.log, two-way scores/statuses
 
 Config section ``unified_workers`` controls which workers run:
   enabled            overall switch
   feedback_auto_fix  start the negative-feedback fixer
   req_scanner        start the dev-request scanner
+  feedback_web_sync  two-way local/public feedback sync
+  code_reload        restart group/direct on new main commits
 """
 
 from __future__ import annotations
@@ -45,6 +47,7 @@ else:
 # scanner files do not need a chat-service restart.
 _RELOAD_SKIP = {
     "unified_workers.py", "req_scanner.py", "feedback_auto_fix.py",
+    "feedback_web_sync.py",
     "wb_task_trigger.py", "hot_reload.py", "README.md",
     "config.example.json", ".gitignore",
 }
@@ -212,6 +215,22 @@ def main() -> int:
             target=_run_worker, args=("req_scanner", rscan.daemon),
             daemon=True, name="req-scanner"))
         log("INFO", "worker registered: req_scanner")
+
+    fws_cfg = uw.get("feedback_web_sync")
+    if isinstance(fws_cfg, dict):
+        fws_enabled = bool(fws_cfg.get("enabled", True))
+        interval = int(fws_cfg.get("interval_seconds", 120))
+    else:
+        fws_enabled = fws_cfg is not False
+        interval = 120
+    if fws_enabled:
+        import feedback_web_sync as fws
+        threads.append(threading.Thread(
+            target=_run_worker,
+            args=("feedback_web_sync", fws.daemon,
+                  lambda: {"interval_seconds": interval}),
+            daemon=True, name="feedback-web-sync"))
+        log("INFO", f"worker registered: feedback_web_sync interval={interval}s")
 
     cr = uw.get("code_reload") or {}
     cr_enabled = bool(cr.get("enabled", True)) if isinstance(cr, dict) else True
