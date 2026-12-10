@@ -46,11 +46,19 @@ FEEDBACK_SENDER = str(WEB_CFG.get("feedback_sender", "管理员") or "管理员"
 MAX_ITEMS = max(1, min(500, int(WEB_CFG.get("max_items", 200))))
 LOCK = threading.Lock()
 
-TAGS = ["跑题", "编造", "事实错", "缺证据", "太长", "太短", "语气差", "其他"]
+TAGS = [
+    "跑题", "理解错", "编造", "事实错", "缺证据", "数据错",
+    "太长", "太短", "排版乱", "表达不清",
+    "执行失败", "没做完", "语气差", "态度敷衍", "其他",
+]
 TAG_CATEGORY = {
-    "编造": "factual", "事实错": "factual", "缺证据": "factual",
-    "跑题": "understanding", "太长": "expression", "太短": "expression",
-    "语气差": "tone", "其他": "general",
+    "编造": "factual", "事实错": "factual", "缺证据": "factual", "数据错": "factual",
+    "跑题": "understanding", "理解错": "understanding",
+    "太长": "expression", "太短": "expression", "排版乱": "expression",
+    "表达不清": "expression",
+    "执行失败": "execution", "没做完": "execution",
+    "语气差": "tone", "态度敷衍": "tone",
+    "其他": "general",
 }
 PUBLIC_MODE = False
 
@@ -123,6 +131,7 @@ def load_replies() -> List[Dict[str, Any]]:
     else:
         scores = _score_index()
         answers = _load_answer_meta()
+        intents = load_intent_meta()
         items = []
         for row in _load_jsonl(LEDGER):
             if row.get("kind") != "reply":
@@ -130,13 +139,17 @@ def load_replies() -> List[Dict[str, Any]]:
             mid = str(row.get("incoming_msg_id") or "")
             meta = answers.get(mid, {})
             sc = scores.get(mid, {})
+            im = intents.get(mid, {})
             items.append({
                 "id": mid or str(row.get("ts") or ""),
                 "ts": float(row.get("ts") or 0),
                 "time": str(row.get("time") or ""),
                 "question": str(row.get("incoming") or ""),
                 "answer": str(row.get("reply") or ""),
-                "intent": str(meta.get("intent") or ""),
+                "intent": str(im.get("type") or meta.get("intent") or ""),
+                "confidence": im.get("confidence"),
+                "low_conf": im.get("low_conf", False),
+                "intent_words": str(im.get("words") or ""),
                 "model": str(meta.get("model") or ""),
                 "sender": str(row.get("sender") or ""),
                 "conversation_id": str(row.get("conversation_id") or ""),
@@ -146,6 +159,45 @@ def load_replies() -> List[Dict[str, Any]]:
             })
         items.sort(key=lambda x: x["ts"], reverse=True)
     return items[:MAX_ITEMS]
+
+
+def load_intent_meta() -> Dict[str, Dict[str, Any]]:
+    """Parse INTENT_LOG.txt -> {msg_id: {type, confidence, low_conf, words}}.
+
+    Log format (one line per classification):
+      [12-10 09:40] @助手 | sender | raw | chat | conf=0.7 | words | id=msgXXX |
+    """
+    path = BASE_DIR / "INTENT_LOG.txt"
+    out: Dict[str, Dict[str, Any]] = {}
+    if not path.exists():
+        return out
+    for line in path.read_text(encoding="utf-8").splitlines():
+        try:
+            parts = [p.strip() for p in line.split("|")]
+            if len(parts) < 6:
+                continue
+            conf = 0.0
+            for part in parts:
+                if part.startswith("conf="):
+                    conf = float(part[5:].strip())
+                    break
+            msg_id = ""
+            for part in parts:
+                if part.startswith("id="):
+                    msg_id = part[3:].strip()
+                    break
+            if not msg_id:
+                continue
+            out[msg_id] = {
+                "type": parts[3] if len(parts) > 3 else "",
+                "confidence": conf,
+                "low_conf": conf < float(CFG.get("intent_context", {}).get("confidence_threshold", 0.5)),
+                "words": parts[5] if len(parts) > 5 else "",
+                "sender": parts[1] if len(parts) > 1 else "",
+            }
+        except (ValueError, IndexError):
+            continue
+    return out
 
 
 def _load_answer_meta() -> Dict[str, Dict[str, Any]]:
@@ -260,14 +312,40 @@ def render_list(items: List[Dict[str, Any]]) -> str:
         q = esc(it.get("question") or "")
         if len(q) > 90:
             q = q[:90] + "…"
+        conf = it.get("confidence")
+        conf_tag = ""
+        if conf is not None:
+            cls = "red" if it.get("low_conf") else "blue"
+            flag = " · 门控拦截" if it.get("low_conf") else ""
+            conf_tag = f"<span class='tag {cls}'>置信 {conf}{flag}</span>"
         parts.append(
             f"<a href='/item?sid={sid}'><div class='card'><div class='row'>"
             f"<span class='sub'>{esc(it.get('time') or '')}</span>{badge}</div>"
             f"<div class='q'>{q}</div><div class='row'>"
             f"<span class='tag'>意图 {esc(it.get('intent') or '未分类')}</span>"
-            f"</div></div></a>")
+            f"{conf_tag}</div></div></a>")
     parts.append("</div></body></html>")
     return "".join(parts)
+
+
+def _render_gate_card(it: Dict[str, Any]) -> str:
+    """Show intent confidence and whether it passed the confidence gate."""
+    conf = it.get("confidence")
+    if conf is None:
+        return ""
+    threshold = float(CFG.get("intent_context", {}).get("confidence_threshold", 0.5))
+    low = bool(it.get("low_conf"))
+    status = ("<span class='tag red'>未过门控 · 已触发反问/补全</span>" if low
+              else "<span class='tag green'>通过门控</span>")
+    words = esc(it.get("intent_words") or "")
+    return (
+        "<h2>意图识别 <span class='sub'>置信度门控</span></h2>"
+        "<div class='card'><div class='row'>"
+        f"<span class='tag blue'>意图 {esc(it.get('intent') or '未知')}</span>"
+        f"<span class='tag'>置信度 {conf} / 阈值 {threshold}</span>{status}</div>"
+        + (f"<div class='hint'>识别关键词：{words}</div>" if words else "")
+        + "<div class='hint'>低置信度时会先做强推理补全，仍不足则反问用户，不直接执行任务。</div></div>"
+    )
 
 
 def render_detail(it: Dict[str, Any]) -> str:
@@ -312,6 +390,7 @@ def render_detail(it: Dict[str, Any]) -> str:
         f"<span class='tag'>{esc(it.get('time') or '')}</span>",
         f"<span class='tag'>意图 {esc(it.get('intent') or '未知')}</span>",
         f"<span class='tag'>trace {esc(trace_id(it.get('id')))}</span></div></div>",
+        _render_gate_card(it),
         "<h2>机器人答复 <span class='sub'>原文</span></h2>",
         f"<div class='card'><div class='answer'>{esc(it.get('answer') or '')}</div></div>",
         "<h2>人工评分 <span class='sub'>给机器人一个明确的改进方向</span></h2>",

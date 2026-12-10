@@ -89,6 +89,8 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
     mapping = make_map(names)
 
     replies = []
+    import feedback_web as fw
+    intents = fw.load_intent_meta()
     seen = set()
     for item in reversed(ledger):
         if item.get("kind") != "reply":
@@ -103,7 +105,11 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
             "time": str(item.get("time") or ""),
             "question": pseudonymise(item.get("incoming"), mapping),
             "answer": pseudonymise(item.get("reply"), mapping),
-            "intent": "",
+            "intent": str(intents.get(str(item.get("incoming_msg_id") or ""), {}).get("type") or ""),
+            "confidence": intents.get(str(item.get("incoming_msg_id") or ""), {}).get("confidence"),
+            "low_conf": intents.get(str(item.get("incoming_msg_id") or ""), {}).get("low_conf", False),
+            "intent_words": pseudonymise(
+                intents.get(str(item.get("incoming_msg_id") or ""), {}).get("words") or "", mapping),
             "model": "",
             "sender": mapping.get(str(item.get("sender") or ""), "成员"),
             "conversation_id": "",

@@ -80,6 +80,8 @@ def push() -> int:
     pub = importlib.import_module("feedback_web_publish")
     ledger = pub.load_jsonl(BASE_DIR / "reply_feedback.jsonl")
     mapping = pub.make_map(pub.collect_names(ledger, cfg))
+    import feedback_web as fw
+    intents = fw.load_intent_meta()
     items = []
     seen = set()
     for item in reversed(ledger):
@@ -95,7 +97,10 @@ def push() -> int:
             "time": str(item.get("time") or ""),
             "question": pub.pseudonymise(item.get("incoming"), mapping),
             "answer": pub.pseudonymise(item.get("reply"), mapping),
-            "intent": "",
+            "intent": str(intents.get(rid, {}).get("type") or ""),
+            "confidence": intents.get(rid, {}).get("confidence"),
+            "low_conf": intents.get(rid, {}).get("low_conf", False),
+            "intent_words": pub.pseudonymise(intents.get(rid, {}).get("words") or "", mapping),
             "model": "",
             "sender": "",
             "conversation_id": "",
