@@ -28,6 +28,7 @@ import feedback_patch_ctl as fpc  # owner self-chat: review/merge feedback patch
 import dev_request as dreq  # owner self-chat: /需求 dev-request queue
 import forward_msg as fwd  # owner self-chat: /转发给 /发送 chat forwarding
 import org_calendar as cal  # owner self-chat: read-only calendar (/日程)
+import command_help as cmd_help  # unified "/指令 帮助" answers
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1489,6 +1490,16 @@ def process_event(event):
 
     if is_self:
         cmd = normalize_command(content)
+        # Command help first: "/指令 帮助" / "/帮助" -- read-only, must run
+        # before handlers that would treat 帮助 as an argument.
+        try:
+            help_text = cmd_help.match_help(cmd)
+            if help_text:
+                send_dm(with_tag(help_text), SELF_ID)
+                log("INFO", f"command help sent: {cmd[:40]}")
+                return
+        except Exception as exc:
+            log("ERROR", f"command help failed: {type(exc).__name__}: {exc}")
         # "/获取张三私聊未读消息" / "/获取示例小分队群聊未读消息":
         # owner asks for unread messages, delivered privately, READ-ONLY.
         # Handle before the reply-switch commands so the literal text is

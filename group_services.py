@@ -46,6 +46,7 @@ import feedback_patch_ctl as fpc  # owner-only feedback patch review/merge + hot
 import dev_request as dreq  # owner-only dev-request queue (/需求)
 import forward_msg as fwd  # owner-only chat forwarding (/转发给 /发送)
 import org_calendar as cal  # read-only organization calendar lookup (/日程)
+import command_help as cmd_help  # unified "/指令 帮助" answers
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -697,6 +698,15 @@ def _dispatch_inner(event, seen):
             log("ERROR", f"red packet alert failed: {type(exc).__name__}: {exc}")
         if RP_SILENT_IN_GROUP:
             return
+
+    # 0.2) command help: "/指令 帮助" / "/帮助" -- answer before any handler
+    #      consumes the literal word 帮助 as an argument (e.g. dev request).
+    #      Help is read-only, so it is available to every group member.
+    help_text = cmd_help.match_help(g._strip_mentions(content).strip())
+    if help_text:
+        g.send_webhook(help_text)
+        log("INFO", f"command help sent in group: {content[:40]}")
+        return
 
     # 0.5) owner-only OA approval commands (list / approve / reject).
     if oa_appr.ENABLED and oa_appr.is_admin(sender, sender_id):
