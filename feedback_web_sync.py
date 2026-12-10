@@ -41,7 +41,8 @@ def pull() -> int:
     if not PUBLIC_URL:
         print("feedback_web.public_url not configured")
         return 1
-    url = f"{PUBLIC_URL}/api/scores?token={TOKEN}"
+    # Public site has no in-app token; the platform share link is the gate.
+    url = f"{PUBLIC_URL}/api/scores"
     with urllib.request.urlopen(url, timeout=60) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     scores = data.get("scores") or []

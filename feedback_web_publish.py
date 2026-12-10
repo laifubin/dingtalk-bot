@@ -110,9 +110,10 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
         })
     replies.sort(key=lambda x: x["ts"], reverse=True)
 
-    if out_dir.exists():
-        shutil.rmtree(out_dir)
-    out_dir.mkdir(parents=True)
+    # Overwrite in place instead of deleting the directory: this keeps any
+    # scores already submitted on the public site (feedback_web_scores.jsonl)
+    # and avoids destructive directory removal.
+    out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "feedback_web_snapshot.json").write_text(
         json.dumps({"items": replies}, ensure_ascii=False, indent=2), encoding="utf-8")
     # A minimal standalone config: no secrets except the two intentionally
@@ -122,7 +123,10 @@ def build(source_dir: Path, out_dir: Path, port: int, token: str, ingest_token: 
             "public_mode": True,
             "port": port,
             "bind": "0.0.0.0",
-            "token": token,
+            # No in-app token on the public site: the platform share link
+            # (with its sharecode) is the access gate. This removes the
+            # need to append ?token=... on every visit.
+            "token": "",
             "ingest_token": ingest_token,
             "feedback_sender": feedback_sender,
             "max_items": 200,
