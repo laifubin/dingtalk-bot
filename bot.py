@@ -2453,8 +2453,16 @@ def _rf_record_reply(text):
 
 
 def parse_feedback(content):
-    """Return feedback reason string, or None if the message isn't feedback."""
+    """Return feedback reason string, or None if the message isn't feedback.
+
+    owner 2026-12-10: chat ``0 + reason`` is disabled in favour of the web
+    scoring UI. ``reply_feedback.chat_feedback_enabled`` can re-enable it.
+    Web scores still write feedback records directly, so the improvement
+    chain stays intact.
+    """
     if not RF_ENABLED:
+        return None
+    if not bool(REPLY_FEEDBACK_CFG.get("chat_feedback_enabled", False)):
         return None
     text = str(content or "").strip()
     while True:

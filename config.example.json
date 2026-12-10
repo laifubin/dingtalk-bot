@@ -326,7 +326,9 @@
     "include_self_recalls": false,
     "skip_self_recalls": true,
     "skip_bot_recalls": true,
-    "bot_sender_names": ["<机器人显示名>"]
+    "bot_sender_names": [
+      "<机器人显示名>"
+    ]
   },
   "unread_fetch": {
     "enabled": true,
@@ -476,7 +478,8 @@
     "ack_on_feedback": true,
     "feedback_admins_only": true,
     "ack_template": "收到，已记下这次问题：{category}。下次我会{advice}",
-    "note": "反馈改进：用户在机器人回复后发『0』或『0+理由』即判定上一条回复有误，自动分类（准确性/理解偏差/表达不清/执行错误/语气态度）并落盘改进点；后续回复按群注入最近纠正，避免重复同类错误。/反馈统计 查看效果。"
+    "note": "反馈改进：网页评分（feedback_web）为主入口；群聊 0+理由 默认停用，可用 chat_feedback_enabled 重新开启。1-2 分写入 feedback 记录并触发自动修复。",
+    "chat_feedback_enabled": false
   },
   "feedback_auto_fix": {
     "enabled": true,
