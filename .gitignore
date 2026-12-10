@@ -17,6 +17,8 @@ feedback_patch_ctl_state.json
 hot_reload.log
 service_pids.json
 *_live.pid
+feedback_web_scores.jsonl
+feedback_web_snapshot.json
 req_requests.jsonl
 req_results.jsonl
 req_scanner.log
