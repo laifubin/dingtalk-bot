@@ -462,6 +462,19 @@ def process_one(key: str, item: Dict[str, Any], cfg: Dict[str, Any]) -> Dict[str
                                 reason=reason)
     candidate["git"] = workflow
     candidate["status"] = workflow.get("status") or "candidate"
+    # 已处理 is reserved for code that actually landed a fix: merged into
+    # main, committed, pushed, or a PR was created. Candidate-only / failed
+    # runs must leave the reply as 未处理 so it stays in the review queue.
+    applied_statuses = {"auto_merged", "committed", "pushed", "pr_created"}
+    reply_sid = str(item.get("reply_msg_id") or "")
+    if candidate["status"] in applied_statuses and reply_sid:
+        try:
+            import feedback_web as fw
+            if fw.mark_status(reply_sid, "done",
+                              source=f"auto_fix:{candidate['status']}"):
+                candidate["web_status"] = "done"
+        except Exception as exc:
+            log("WARN", f"web status mark failed: {type(exc).__name__}: {exc}")
     append_jsonl(candidates_path, candidate)
     log("INFO", f"feedback candidate created: {key} status={candidate['status']}")
     return candidate

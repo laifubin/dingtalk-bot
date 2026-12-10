@@ -54,5 +54,21 @@ check("all tab shows 3", html_all.count("class='q'"), 3)
 check("done tab shows 1", w.render_list(sample, "done").count("class='q'"), 1)
 check("pending tab shows 1", w.render_list(sample, "pending").count("class='q'"), 1)
 
+# 已处理 is code-only: helper writes it, the browser does not offer the button.
+with tempfile.TemporaryDirectory() as td:
+    original_status_file = w.STATUS_FILE
+    try:
+        w.STATUS_FILE = Path(td) / "status.jsonl"
+        check("code marks done", w.mark_status("m-code", "done", "auto_fix:test"), True)
+        check("done persisted", w._status_index()["m-code"]["status"], "done")
+        check("code mark dedup", w.mark_status("m-code", "done", "auto_fix:test"), False)
+    finally:
+        w.STATUS_FILE = original_status_file
+detail = w.render_detail({"id": "m1", "question": "q", "answer": "a",
+                          "status": "pending", "score": None})
+check("no manual done button", "data-status='done'" not in detail, True)
+check("manual skip button", "data-status='skip'" in detail, True)
+check("manual pending button", "data-status='pending'" in detail, True)
+
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAIL")
 sys.exit(1 if fails else 0)

@@ -139,6 +139,31 @@ def _status_index() -> Dict[str, Dict[str, Any]]:
     return out
 
 
+def mark_status(reply_id: str, status: str, source: str = "code") -> bool:
+    """Mark a reply's processing status from code (not from the browser).
+
+    ``已处理`` is reserved for successful automated processing; the web UI
+    can only set ``未处理`` / ``无需处理``.
+    """
+    sid = str(reply_id or "")
+    st = normalise_status(status)
+    if not sid:
+        return False
+    if _status_index().get(sid, {}).get("status") == st:
+        return False
+    record = {
+        "kind": "web_status",
+        "ts": time.time(),
+        "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "reply_msg_id": sid,
+        "status": st,
+        "source": str(source or "code"),
+    }
+    _append_jsonl(STATUS_FILE, record)
+    log(f"status marked sid={sid} status={st} source={record['source']}")
+    return True
+
+
 def load_replies() -> List[Dict[str, Any]]:
     """Reply list, newest first. Public mode serves the snapshot instead."""
     statuses = _status_index()
@@ -460,10 +485,9 @@ def render_detail(it: Dict[str, Any]) -> str:
         "<h2>处理状态 <span class='sub'>标记后可在列表按分类筛选</span></h2>",
         "<div class='card'><div class='row'>"
         f"<span class='tag {st_cls}'>{STATUS_LABELS[st]}</span></div>"
-        "<div class='foot'><span class='hint'>无需处理的答复可标记跳过，避免反复检查。</span>"
+        "<div class='foot'><span class='hint'>默认未处理；无需处理可手动跳过。已处理由代码修复成功后自动标记。</span>"
         "<div class='row' id='statusbar'>"
         "<button class='btn ghost' data-status='pending'>标记未处理</button>"
-        "<button class='btn ghost' data-status='done'>标记已处理</button>"
         "<button class='btn primary' data-status='skip'>无需处理</button>"
         "</div></div></div>",
         "<h2>机器人答复 <span class='sub'>原文</span></h2>",
@@ -569,8 +593,10 @@ class Handler(BaseHTTPRequestHandler):
             log(f"ingest added={added} total={len(existing)}")
             self._json({"ok": True, "added": added, "total": len(existing)})
             return
-        if parsed.path == "/api/status":
-            if not self._authorized():
+        if parsed.path == "/api/status/auto":
+            # Server-to-server entry: only automated processing may write
+            # 已处理 (and any other status) via a configured ingest token.
+            if not INGEST_TOKEN or self.headers.get("X-Token") != INGEST_TOKEN:
                 self._json({"ok": False, "error": "invalid token"}, 403)
                 return
             body = self._body()
@@ -582,12 +608,37 @@ class Handler(BaseHTTPRequestHandler):
             if not any(str(x.get("id")) == sid for x in load_replies()):
                 self._json({"ok": False, "error": "未找到该答复"})
                 return
+            try:
+                mark_status(sid, status, source=str(body.get("source") or "code"))
+            except Exception as exc:
+                log(f"auto status save failed: {type(exc).__name__}: {exc}")
+                self._json({"ok": False, "error": "状态保存失败"})
+                return
+            self._json({"ok": True, "status": status})
+            return
+        if parsed.path == "/api/status":
+            if not self._authorized():
+                self._json({"ok": False, "error": "invalid token"}, 403)
+                return
+            body = self._body()
+            sid = str(body.get("sid") or "")
+            status = str(body.get("status") or "")
+            if not sid or status not in STATUS_LABELS:
+                self._json({"ok": False, "error": "sid 或状态不合法"})
+                return
+            if status == "done":
+                self._json({"ok": False, "error": "已处理只能由代码处理后自动标记"}, 403)
+                return
+            if not any(str(x.get("id")) == sid for x in load_replies()):
+                self._json({"ok": False, "error": "未找到该答复"})
+                return
             record = {
                 "kind": "web_status",
                 "ts": time.time(),
                 "time": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "reply_msg_id": sid,
                 "status": status,
+                "source": "web",
             }
             try:
                 _append_jsonl(STATUS_FILE, record)
