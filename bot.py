@@ -11079,8 +11079,19 @@ _ERP_DOC_USAGE_STRIP_RE = re.compile(
 # 只认「看/查日程」类请求；建/改/取消日程属于写操作，不在本功能范围内。
 # --------------------------------------------------------------------------
 _CALENDAR_KW_RE = re.compile(
-    r"日程|日历|会议安排|有什么会|有哪些会", re.I)
-_CALENDAR_WRITE_RE = re.compile(r"建日程|创建日程|新建日程|取消日程|删除日程|修改日程|改日程|约会议|订会议")
+    r"日程|日历|会议安排|有什么会|有哪些会"
+    # Colloquial "今天几个会议 / 明晚几场会 / 有多少个会议" etc.
+    r"|(?:今天|今晚|明天|明晚|后天|本周|这周|下周|最近|近期|上午|下午|晚上)?\s*"
+    r"(?:几|多少)\s*[个场节]?\s*(?:会议|会)"
+    r"|(?:哪些|什么)\s*(?:会议|会)"
+    r"|(?:会议|会)\s*(?:几点|什么时间|几号)"
+    r"|开(?:几个|多少|什么)会", re.I)
+# "会议纪要/会议记录" are documents, not calendar lookups. Exclude them so
+# document questions never get hijacked into the calendar branch.
+_CALENDAR_DOC_RE = re.compile(r"会议纪要|会议记录|会议纪要文档|纪要文档")
+_CALENDAR_WRITE_RE = re.compile(
+    r"建(?:一个|个|一)?日程|创建日程|新建日程|取消日程|删除日程|"
+    r"修改日程|改日程|约会议|订会议|安排(?:一个|个)?会议|新建会议")
 
 
 def local_calendar_intent(content):
@@ -11093,6 +11104,8 @@ def local_calendar_intent(content):
         return None
     text = re.sub(r"^\s*@\S+\s*", "", str(content or "").strip(), count=1)
     if not _CALENDAR_KW_RE.search(text) or _CALENDAR_WRITE_RE.search(text):
+        return None
+    if _CALENDAR_DOC_RE.search(text) and not re.search(r"日程|日历", text):
         return None
     return {"type": "calendar", "query": text, "confidence": 0.95,
             "intent_words": text[:40]}
