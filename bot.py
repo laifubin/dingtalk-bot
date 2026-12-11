@@ -4101,17 +4101,31 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     simply use intent_words for a more grounded reply, never executing tasks.
     """
     sender = str(event.get("sender") or "")
-    # 1) context + reference resolution
-    classify_text = build_intent_context(event, content)
-    resolved_text, ref_mappings = resolve_references(classify_text)
-    if ref_mappings:
-        log("INFO", f"references resolved msg={msg_id}: {ref_mappings}")
-        classify_text += ("\n\n【指代消解结果】\n" + "；".join(ref_mappings)
-                          + "\n【消解后的完整请求】\n" + resolved_text)
+
+    # 1) context + reference resolution —— 惰性执行（owner 2026-12-11）
+    # 上下文只服务 LLM 分类（classify_intent）与低置信度补全（low_conf_rewrite），
+    # 本地意图（引擎/OR 链）只吃 content 原文，从不读 classify_text。旧代码无
+    # 条件拉上下文，导致本地命中时也白跑一次 dws（实测 8~20s）。这里改为用到
+    # 才拉，本地命中路径直接省掉；需要 LLM 时行为与原来逐字一致，精确度不变。
+    _ctx_cache = {"text": None}
+
+    def get_classify_text():
+        if _ctx_cache["text"] is None:
+            text = build_intent_context(event, content)
+            resolved_text, ref_mappings = resolve_references(text)
+            if ref_mappings:
+                log("INFO", f"references resolved msg={msg_id}: {ref_mappings}")
+                text += ("\n\n【指代消解结果】\n" + "；".join(ref_mappings)
+                         + "\n【消解后的完整请求】\n" + resolved_text)
+            _ctx_cache["text"] = text
+        return _ctx_cache["text"]
 
     # 2) classification
     # 优化点 1/3：双通道声明式引擎优先。整句解读 + 逐句分析，用 veto/requires/
     # priority 仲裁，不再依赖 OR 链排列顺序；引擎无候选则回退旧 OR 链与 LLM。
+    # 关闭惰性拉取时预热上下文，恢复旧行为（用于 A/B 对照排障）
+    if not INTENT_CTX.get("lazy_context", True):
+        get_classify_text()
     local_intent = None
     engine_trace = ""
     analysis = None
@@ -4144,8 +4158,9 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     if local_intent:
         intent = local_intent
     else:
+        # 只有走到 LLM 分类才拉上下文（含指代消解），本地命中时不白拉 dws
         try:
-            intent = classify_intent(classify_text)
+            intent = classify_intent(get_classify_text())
         except Exception as exc:
             if looks_like_text2image(content):
                 log("WARN", f"intent classify failed, fallback text2image: {exc}")
@@ -4167,7 +4182,7 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             # 只有 @ 助手做（它会执行任务，值得多花一次推理）；代聊/陪聊
             # 只取 intent_words，不必额外调用。失败/无提升则照旧走反问。
             if low_conf_ask and INTENT_CTX.get("low_conf_reasoning", False):
-                rewritten, _guess = low_conf_rewrite(classify_text, intent)
+                rewritten, _guess = low_conf_rewrite(get_classify_text(), intent)
                 if rewritten:
                     new_intent, recovered_words = reclassify_with_rewrite(
                         rewritten, intent, conf)
