@@ -3640,11 +3640,20 @@ def build_intent_registry(force=False):
         priority=35, handler=h(local_dify_intent), actions=True,
         desc="Dify 应用相关")
 
+    # owner 2026-12-11：旧触发词 @.{0,12}(?:机器人|助手) 把「同时 @ 几个机器人
+    # 提问」误判成 bot_calls（16:25 劳动合同问题因此答成「近期指令汇总」）。
+    # bot_calls 的真实语义是「谁叫你做了什么」这类查询，必须命中查询句式；
+    # 单纯 @ 多机器人只是提问对象，不构成该意图。
     _ie.register_custom(
         reg, "bot_calls",
-        triggers=[(r"另一个(?:机器人|AI|助手)|俩机器人|两个机器人|@.{0,12}(?:机器人|助手)", 4)],
+        triggers=[(r"(?:有人|谁|哪个人|大家|各位)\s*(?:叫|让|喊|要求|安排|指使|吩咐)", 6),
+                  (r"(?:你|助手|机器人|小助手)\s*(?:被叫|被让|被安排|被要求|被喊)", 6),
+                  (r"(?:叫|让|喊|安排)\s*(?:你|助手|机器人|小助手)\s*(?:做|干|搞)?\s*(?:什么|啥|哪些|干嘛)", 6),
+                  (r"(?:谁|有人)\s*@\s*(?:你|助手|机器人)", 5),
+                  (r"(?:昨天|前天|今天|最近|这段时间)\s*(?:叫|让|安排)?\s*(?:你|助手)?\s*(?:做|干)?\s*(?:什么|啥|哪些|干嘛)", 5)],
+        requires=[r"(?:叫|让|喊|要求|安排|指使|吩咐|被叫|被安排|被要求|@\s*(?:你|助手|机器人))"],
         priority=30, handler=h(local_bot_calls_intent), actions=True,
-        desc="调用另一个机器人协作")
+        desc="查询别人叫机器人做了什么（须有指派句式，非单纯 @ 多机器人提问）")
 
     _INTENT_REGISTRY = reg
     log("INFO", f"intent registry built: {len(reg.all_types())} specs "
