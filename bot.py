@@ -3581,26 +3581,31 @@ def build_intent_registry(force=False):
 
     _ie.register_custom(
         reg, "style_summary",
-        triggers=[(r"画风|风格|说话风格|聊天画风|性格画像", 5),
-                  (r"评价|点评|总结一下|分析一下|说说|说下|讲讲", 3),
+        triggers=[(r"画风|风格|说话风格|聊天画风|性格画像|性格", 5),
+                  (r"评价|点评|总结一下|分析一下|分析|说说|说下|讲讲", 3),
                   (r"依据|有据|聊天记录|群聊记录", 2)],
-        vetoes=[_NAMING_VERB_SRC],
+        # owner 2026-12-11：吐槽动词优先于画风词——「吐槽一下今天的画风」
+        # 主动作是吐槽（roast），不能因为含「画风」就误判成画像。
+        vetoes=[_NAMING_VERB_SRC, r"吐槽|吐个槽|槽点|笑点|雷点|坑点"],
         slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
                "days": lambda t: _ie.extract_days(t)},
         priority=60, handler=h(local_style_summary_intent), actions=True,
-        desc="归纳真人聊天画风/画像（取名请求被否决）")
+        desc="归纳真人聊天画风/画像（取名、吐槽请求被否决）")
 
     _ie.register_custom(
         reg, "roast",
         triggers=[(r"吐槽|吐个槽|可笑之处|笑点|槽点|雷点|坑点|离谱", 6)],
-        vetoes=[r"画风|风格|画像|取(?:个)?名字|起名"],
+        # 「吐槽今天的画风」仍是吐槽：画风只是被吐槽的对象，不是要画像。
+        # 只有明确要求「画像/总结画像」且无吐槽动词时才让位给 style_summary。
+        vetoes=[r"取(?:个)?名字|起名|性格画像|总结一下.{0,8}画像"],
         slots={"topic": lambda t: _ie.extract_keyword(t, reg.bot_names)},
         priority=55, handler=h(local_roast_intent), actions=True,
         desc="跟着一起吐槽（纯生成，不查群聊）")
 
     _ie.register_custom(
         reg, "jenkins",
-        triggers=[(r"\b(dev|test|开发|测试)\b.{0,12}(?:构建|状态|build|status)", 8),
+        # 用 (?<![a-z]) 而非 \b：中文紧邻时 \b 不成立（dev状态 会漏判）
+        triggers=[(r"(?<![A-Za-z])(dev|test|开发|测试)\s*(?:的)?\s*.{0,6}(?:构建|状态|build|status)", 8),
                   (r"jenkins|构建|构建状态", 5)],
         slots={},
         priority=80, handler=h(local_jenkins_intent), actions=True,
@@ -3615,8 +3620,13 @@ def build_intent_registry(force=False):
 
     _ie.register_custom(
         reg, "calendar",
-        triggers=[(r"(?:建|创建|新建|取消|删除|修改|改)\s*(?:一个|个|一)?\s*(?:日程|会议|会议安排)|约会议|订会议|安排会议", 7),
-                  (r"日程|会议安排", 3)],
+        # owner 2026-12-11：日历只读——去掉「建/创建/取消/约会议」等写操作
+        # 触发词，与 local_calendar_intent 的 _CALENDAR_WRITE_RE 排除保持一致，
+        # 避免引擎命中后 handler 拒绝、白跑一轮。
+        triggers=[(r"(?:查|看|问|有哪些|有什么|多少|几)\s*(?:一下)?\s*(?:今天|明天|后天|本周|这周|下周|最近|\d+月)?\s*(?:的)?\s*(?:日程|会议|会议安排|会)", 6),
+                  (r"(?:今天|明天|后天|本周|这周|下周|最近)\s*(?:有|有啥|有哪些|有什么|几|多少)\s*[个场节]?\s*(?:日程|会议|会)", 5),
+                  (r"日程|会议安排", 2)],
+        vetoes=[r"(?:建|创建|新建|取消|删除|修改|改|约|订|安排)\s*(?:一个|个|一)?\s*(?:日程|会议)"],
         priority=45, handler=h(local_calendar_intent), actions=True,
         desc="日程/会议的增删查")
 
@@ -9652,9 +9662,9 @@ def local_inference_intent(content):
 # 不再属于画风评价，务必从下面的强绑定规则里排除。
 # --------------------------------------------------------------------------
 _STYLE_EVAL_RE = re.compile(
-    r"点评|评价|评评|说说|说下|讲讲|"
+    r"点评|评价|评评|说说|说下|讲讲|分析一下|分析|"
     r"聊天画风|说话风格|语言风格|发言风格|说话习惯|语言习惯|发言特点|"
-    r"什么风格|什么画风|"
+    r"什么风格|什么画风|性格|"
     r"是个什么样的人|什么人|怎么看待|怎么看.*这个人",
     re.I,
 )
@@ -9786,7 +9796,7 @@ def local_style_summary_intent(content):
         m = re.search(
             r"(?:评价一下|点评一下|总结一下|分析一下|评价|点评|评评|总结|分析|"
             r"归纳|说说|说下|讲讲)\s*([^\s的，,]{2,8})"
-            r"(?:的)?(?:聊天画风|画风|风格|为人|这个人)",
+            r"(?:的)?(?:聊天画风|画风|风格|性格|为人|这个人)",
             text,
         )
         if m:
