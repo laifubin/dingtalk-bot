@@ -137,7 +137,54 @@ def _group_name_for_cid(conversation_id=""):
             return str(b.get("group_name") or b.get("name") or "未知群").strip()
     if cid == str(CFG.get("conversation_id") or "").strip():
         return str(CFG.get("group_name") or "未知群").strip()
+    # Any cid not in config may still be a real group (e.g. a project group
+    # the bot was never configured for).  Resolve its real title read-only.
+    info = _conversation_info(cid)
+    if info and not info.get("singleChat") and info.get("title"):
+        return str(info["title"]).strip()
     return f"未知群({cid[:8]})"
+
+
+_CONV_INFO_CACHE = {}
+_CONV_INFO_TTL = 3600
+
+
+def _conversation_info(conversation_id=""):
+    """Read-only title/type of a conversation, cached; None on any failure."""
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return None
+    cached = _CONV_INFO_CACHE.get(cid)
+    if cached and time.time() - cached[0] < _CONV_INFO_TTL:
+        return cached[1]
+    try:
+        data = _dws_json([
+            "chat", "+conversation-info",
+            "--open-conversation-id", cid, "-f", "json",
+        ], timeout=30)
+        info = (data.get("result") or {}).get("conversationInfo") or {}
+        info = dict(info) if isinstance(info, dict) else None
+    except Exception as exc:
+        _log("DEBUG", f"conversation info failed cid={cid[:16]}: {exc}")
+        info = None
+    if info is not None:
+        _CONV_INFO_CACHE[cid] = (time.time(), info)
+    return info
+
+
+def _conversation_label(conversation_id="", fallback=""):
+    """Human label for a recall source: real group title or sender name."""
+    cid = str(conversation_id or "").strip()
+    info = _conversation_info(cid) if cid else None
+    if not info:
+        return str(fallback or "").strip()
+    title = str(info.get("title") or "").strip()
+    if not title:
+        return str(fallback or "").strip()
+    if not info.get("singleChat"):
+        return title
+    # Single chat: show the peer title, not the sender of the recalled message.
+    return title
 
 
 def _recaller_name(event, row):
@@ -389,18 +436,44 @@ def send_dm_rich(text, content, downloads, target_open_id):
     """
     ok = [(tok, p) for tok, p, _err in downloads if p]
     if not ok:
-        return send_dm(text, target_open_id)
+        # No image downloaded: still strip the raw mediaId placeholder and
+        # the dws CLI hint so the owner sees a clean, readable notice.
+        return send_dm(_clean_media_text(text, downloads), target_open_id)
     md = text
     for i, (token, path) in enumerate(ok, 1):
         rel = os.path.relpath(path, os.getcwd()).replace("\\", "/")
         pattern = (r"\[([^\]]*)\]\(\s*mediaId\s*=\s*"
                    + re.escape(token) + r"\s*\)")
         md = re.sub(pattern, rf"![图片{i}]({rel})", md)
+    # Failed images: replace their placeholders with a short friendly note.
+    md = _clean_media_text(md, downloads)
     try:
         return _send_dm_markdown(md, target_open_id)
     except Exception as exc:
         log("WARN", f"rich DM failed, falling back to plain text: {exc}")
-        return send_dm(text, target_open_id)
+        return send_dm(_clean_media_text(text, downloads), target_open_id)
+
+
+def _clean_media_text(text, downloads):
+    """Replace unreachable mediaId placeholders with a readable note.
+
+    DingTalk embeds images as ``[图片消息](mediaId=$xxx) 注意：如需下载…``
+    which is meaningless to a human.  When the image could not be downloaded
+    (typically NO_PERMISSION on a recalled resource), show a short note
+    instead of the raw token plus the CLI hint.
+    """
+    out = str(text or "")
+    failed = [(tok, err) for tok, _p, err in (downloads or []) if err]
+    for token, _err in failed:
+        pattern = (r"\[([^\]]*)\]\(\s*mediaId\s*=\s*"
+                   + re.escape(token) + r"\s*\)")
+        out = re.sub(pattern, "[图片（无下载权限，请在钉钉查看）]", out)
+    # Drop dws CLI hints that follow a media placeholder in the raw content.
+    out = re.sub(r"\s*注意：如需下载使用\s*dws\s+chat\s+message\s+download-media命令下载", "", out)
+    # Any leftover unreplaced media token (e.g. download disabled).
+    out = re.sub(r"\[([^\]]*)\]\(\s*mediaId\s*=\s*[@$]?[\w\-]+\s*\)",
+                 "[图片（无下载权限，请在钉钉查看）]", out)
+    return out
 
 
 def _attach_unread_images(rows, max_images=None):
@@ -1019,16 +1092,23 @@ def _scan_chat_ids(cid):
 
 
 def format_diff_notice(row, api_text):
-    """Minimal DM per owner preference (2026-12-01): title with the sender's
-    name (the diff detector cannot know the true recaller, so the sender's
-    name stands in -- no invented details), send time and content ONLY."""
+    """DM with the source conversation + sender, send time and content.
+
+    The diff detector cannot know who pressed recall, so the original sender
+    stands in -- no invented details.  The source is resolved from the
+    conversation id: a real group title for group chats (even groups not in
+    config), otherwise the single-chat peer title.
+    """
     sender = str(row.get("sender") or "未知").strip()
+    cid = str(row.get("conversation_id") or "").strip()
+    source = _conversation_label(cid, "")
+    title = f"{source}/{sender}" if source and source != sender else sender
     sent_time = str(row.get("time") or "").strip()
     content = str(row.get("content") or "").strip() or str(api_text or "").strip()
     if len(content) > RECALL_MAX_CHARS:
         content = content[:RECALL_MAX_CHARS] + "…"
     return "\n".join([
-        f"【撤回记录】 {sender}",
+        f"【撤回记录】 {title}",
         f"发送时间：{sent_time or '未知'}",
         "撤回内容：",
         content or "（原文未取回）",
