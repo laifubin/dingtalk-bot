@@ -68,6 +68,7 @@ python -u unified_workers.py
 - `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
 - 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
 - `intent_context.engine_enabled`（默认 true）开启声明式意图引擎：`intent_engine.py` 做分句+整句双通道分析，按 `triggers/vetoes/requires/priority` 仲裁，不再依赖 OR 链顺序；`engine_trace_log=true` 时每次意图日志带 `engine_trace`（命中词、否决、排序）与 `multi_actions`，可用 `grep INTENT_LOG bot.log` 回溯。设为 false 立即回退旧链路。
+- 响应速度相关：`query.style_parallel_cross`（默认 true）让跨群/私聊取样并行执行（原串行会叠加多次 dws 重试）；`query.dws_query_cache_seconds`（默认 45）缓存只读查询成功结果、`query.dws_fail_cache_seconds`（默认 20）在失败后短窗熔断跳过重试。缓存只作用于 `chat +search-msg` 等只读子命令，发消息/转发/事件流不缓存。
 
 ### 新增一个意图（不再改 6 处硬编码）
 

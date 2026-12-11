@@ -3540,6 +3540,13 @@ INTENT_CTX = CFG.get("intent_context") or {}
 # ---------------------------------------------------------------------------
 _INTENT_REGISTRY = None
 
+# 取名/画像的消歧词根，声明式规格与 local handler 共用同一份，避免两处漂移。
+# owner 2026-12-11：补齐「花名/外号/绰号/昵称」——群里「给小bug取个花名」
+# 曾因只认「名字」而漏命中，退化成 20s LLM 兜底。
+_NAMING_WORD_SRC = r"(?:名字|名|称号|花名|外号|绰号|昵称|别名)"
+_NAMING_VERB_SRC = r"(?:取|起|想|命|叫)\s*(?:个|一个|一)?\s*" + _NAMING_WORD_SRC
+_NAMING_REQ_SRC = r"(?:取|起|想|命|叫)\s*(?:个|一个|一)?\s*" + _NAMING_WORD_SRC
+
 
 def build_intent_registry(force=False):
     """Build (once) the declarative intent registry.
@@ -3563,21 +3570,21 @@ def build_intent_registry(force=False):
     # 不再依赖 OR 链里谁写在前面。
     _ie.register_custom(
         reg, "bot_naming",
-        triggers=[(r"给.{0,8}(?:机器人|bot|助手).{0,4}(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)", 8),
-                  (r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)", 4),
-                  (r"画风|风格|说话|口吻|语气", 1.5)],
-        requires=[r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)"],
+        triggers=[(r"给.{0,10}(?:机器人|bot|助手|它|他|她).{0,6}" + _NAMING_VERB_SRC, 8),
+                  (_NAMING_VERB_SRC, 5),
+                  (r"画风|风格|说话|口吻|语气|存在感|话多|刷屏|花名|外号|绰号|昵称", 1.5)],
+        requires=[_NAMING_VERB_SRC],
         slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
                "days": lambda t: _ie.extract_days(t)},
         priority=90, handler=h(local_bot_naming_intent), actions=True,
-        desc="按真人画风给机器人取名（须有取名动词，优先于画像）")
+        desc="按真人画风给机器人取名/花名/外号（须有取名动词，优先于画像）")
 
     _ie.register_custom(
         reg, "style_summary",
         triggers=[(r"画风|风格|说话风格|聊天画风|性格画像", 5),
                   (r"评价|点评|总结一下|分析一下|说说|说下|讲讲", 3),
                   (r"依据|有据|聊天记录|群聊记录", 2)],
-        vetoes=[r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)"],
+        vetoes=[_NAMING_VERB_SRC],
         slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
                "days": lambda t: _ie.extract_days(t)},
         priority=60, handler=h(local_style_summary_intent), actions=True,
@@ -4630,12 +4637,64 @@ def extract_video_prompt(content, intent=None):
         text = re.sub(re.escape(MENTION_TOKEN), "", content or "", flags=re.I).strip()
     return re.sub(r"\s+", " ", text)[:int(VIDEO.get("max_prompt_chars", 512))]
 
+# owner 2026-12-11：dws 查询缓存 + 失败熔断。
+# 背景：取名/画像会对多个 scope 查消息，dws 间歇 rc=3/rc=1，旧逻辑每次失败
+# 重试 3 次（0.8s+1.6s 退避 + 进程启动），3 个 scope 串行能堆到 70s+。
+# 只对只读查询（chat +search-msg / +conversation-info 等）做缓存；写操作
+# （发消息/转发）绝不缓存，避免误伤。成功短 TTL 去重复查，失败短窗直接
+# 熔断跳过重试，防止 dws 抖动时每条消息都空耗。
+_DWS_CACHE_LOCK = threading.Lock()
+_DWS_CACHE = {}          # key -> (expire_ts, "ok"|"fail", payload)
+# 只缓存明确的只读子命令；写操作（+send / +post / +create 等）绝不缓存。
+_DWS_CACHE_READ_RE = re.compile(
+    r"^chat\s+\+(?:search-msg|conversation-info|list|get|info|message\s+list)\b"
+    r"|^contact\s+(?:user|dept)\s+(?:search|get|list)\b"
+    r"|^user\s+(?:get|list|search)\b"
+    r"|^dept\s+(?:get|list|search)\b"
+    r"|^calendar\s+(?:list|get|search)\b",
+    re.I)
+
+
+def _dws_cache_key(args, stdin_text):
+    try:
+        return json.dumps([list(args), stdin_text or ""], ensure_ascii=False,
+                          sort_keys=True)
+    except Exception:
+        return repr(args) + "|" + repr(stdin_text)
+
+
+def _dws_cache_get(key):
+    now = time.time()
+    with _DWS_CACHE_LOCK:
+        hit = _DWS_CACHE.get(key)
+        if not hit:
+            return None
+        expire, status, payload = hit
+        if expire <= now:
+            _DWS_CACHE.pop(key, None)
+            return None
+        return status, payload
+
+
+def _dws_cache_put(key, status, payload, ttl):
+    if ttl <= 0:
+        return
+    with _DWS_CACHE_LOCK:
+        _DWS_CACHE[key] = (time.time() + ttl, status, payload)
+        # 顺手清理过期项，避免长期运行内存膨胀
+        if len(_DWS_CACHE) > 500:
+            now = time.time()
+            for k in [k for k, v in _DWS_CACHE.items() if v[0] <= now]:
+                _DWS_CACHE.pop(k, None)
+
+
 def run_dws_json(args, stdin_text=None, timeout=None, retries=2):
     """Run a dws command and return parsed JSON stdout.
 
     Windows occasionally throws `spawn UNKNOWN` when several dws .cmd shims
     are launched at once (e.g. image generation + search). Retry transient
-    spawn failures before giving up.
+    spawn failures before giving up. Read-only queries are served from a short
+    TTL cache and circuit-broken on failure to avoid retry storms.
     """
     dws = shutil.which("dws") or "dws"
     cmd = [dws] + args + ["--format", "json"]
@@ -4643,6 +4702,24 @@ def run_dws_json(args, stdin_text=None, timeout=None, retries=2):
     if os.name == "nt" and dws.lower().endswith(".cmd"):
         kwargs["shell"] = True
         cmd = " ".join(f'"{c}"' for c in cmd)
+
+    # 缓存/熔断只对只读查询生效
+    qcfg = CFG.get("query") or {}
+    args_head = " ".join(str(a) for a in list(args)[:2]) if args else ""
+    cacheable = bool(_DWS_CACHE_READ_RE.match(args_head))
+    cache_key = _dws_cache_key(args, stdin_text) if cacheable else None
+    ok_ttl = float(qcfg.get("dws_query_cache_seconds", 45) or 0)
+    fail_ttl = float(qcfg.get("dws_fail_cache_seconds", 20) or 0)
+    if cache_key:
+        cached = _dws_cache_get(cache_key)
+        if cached:
+            status, payload = cached
+            if status == "ok":
+                return json.loads(payload) if isinstance(payload, str) else payload
+            # 失败熔断：短窗内同一查询直接抛出缓存错误，不再重试
+            log("WARN", f"dws circuit-open cached failure: {str(payload)[:80]}")
+            raise RuntimeError(str(payload))
+
     last_err = None
     for attempt in range(retries + 1):
         try:
@@ -4671,7 +4748,10 @@ def run_dws_json(args, stdin_text=None, timeout=None, retries=2):
                 raise last_err
             if not (proc.stdout or "").strip():
                 raise RuntimeError("dws returned empty stdout")
-            return json.loads(proc.stdout)
+            parsed = json.loads(proc.stdout)
+            if cache_key and ok_ttl > 0:
+                _dws_cache_put(cache_key, "ok", proc.stdout, ok_ttl)
+            return parsed
         except (OSError, subprocess.SubprocessError, RuntimeError) as exc:
             last_err = exc
             transient = (
@@ -4683,7 +4763,11 @@ def run_dws_json(args, stdin_text=None, timeout=None, retries=2):
                 log("WARN", f"dws transient error (attempt {attempt+1}/{retries+1}): {str(exc)[:80]}")
                 time.sleep(0.8 * (attempt + 1))
                 continue
+            if cache_key and fail_ttl > 0:
+                _dws_cache_put(cache_key, "fail", str(exc)[:200], fail_ttl)
             raise
+    if cache_key and fail_ttl > 0:
+        _dws_cache_put(cache_key, "fail", str(last_err)[:200], fail_ttl)
     raise last_err
 
 
@@ -5024,28 +5108,52 @@ def collect_style_samples(person, days):
     timeout = int(qcfg.get("style_search_timeout_seconds", 90))
     results, seen_ids, total = [], set(), 0
     scope_totals = {}
-    # owner 2026-12-07：分层取样本——先本群，不足再按配置从其它群/私聊补。
-    # 每层独立 try，任何一层失败都不影响已取到的样本与其它人的评价。
-    for scope in ["current_group"] + cross_scopes:
+    parallel_cross = bool(qcfg.get("style_parallel_cross", True))
+
+    def fetch(scope):
+        """Query one scope; never raises so one bad scope can't kill others."""
         intent = dict(style_intent)
         intent["scope"] = scope
-        rows = []
         try:
             rows, cnt = query_messages(intent, max_items=scan_max, timeout=timeout)
-            scope_totals[scope] = cnt
+            return scope, rows, cnt, None
         except Exception as exc:
+            return scope, [], 0, exc
+
+    def absorb(scope, rows, cnt, exc):
+        if exc is not None:
             log("WARN", f"style eval scope={scope} failed for '{person}': "
                         f"{type(exc).__name__}: {str(exc)[:120]}")
-            continue
+            return
+        scope_totals[scope] = cnt
         fresh = [r for r in rows
                  if (r.get("messageId") or id(r)) not in seen_ids]
         for r in fresh:
             seen_ids.add(r.get("messageId") or id(r))
         results.extend(fresh)
-        total += cnt
-        if len(results) >= min_samples and scope == "current_group" and not qcfg.get("style_cross_always", False):
-            # 本群样本已够，默认不再跨源（除非配置强制总取）。
-            break
+
+    # owner 2026-12-11：两阶段查询。先查本群；只有本群样本不足时才跨源。
+    # 跨源的 other_groups/p2p 并行执行（原来串行，实测 21s+48s 叠加到 70s），
+    # 总耗时从「各 scope 相加」降到「取最慢的一个」。
+    scope, rows, cnt, exc = fetch("current_group")
+    total += cnt
+    absorb(scope, rows, cnt, exc)
+    need_cross = (len(results) < min_samples or qcfg.get("style_cross_always", False))
+    pending = cross_scopes if need_cross else []
+    if pending:
+        if parallel_cross and len(pending) > 1:
+            from concurrent.futures import ThreadPoolExecutor, as_completed
+            with ThreadPoolExecutor(max_workers=min(len(pending), 4)) as pool:
+                futures = [pool.submit(fetch, s) for s in pending]
+                for fut in as_completed(futures):
+                    s, r, c, e = fut.result()
+                    total += c
+                    absorb(s, r, c, e)
+        else:
+            for s in pending:
+                r, c, e = fetch(s)[1:]
+                total += c
+                absorb(s, r, c, e)
     if scope_totals:
         log("INFO", f"style eval sources for '{person}': {scope_totals}, "
                     f"unique_samples={len(results)}")
@@ -9535,13 +9643,23 @@ _STYLE_EVAL_DENY_RE = re.compile(
 _AT_NAME_RE = re.compile(r"@([\u4e00-\u9fa5A-Za-z0-9·（）()_\-+]{2,20})")
 
 
+# owner 2026-12-11：取名触发词放宽——覆盖「花名/外号/绰号/昵称」以及
+# 「给它/给他取个…」这种不出现「机器人」字样的说法（群里 15:47 的
+# 「给小bug取个花名」就因此漏命中，退化成 20s 的 LLM 兜底）。
+_BOT_NAMING_NAME_WORD = r"(?:名字|名|称号|花名|外号|绰号|昵称|别名)"
+_BOT_NAMING_VERB_RE = r"(?:取|起|想|命|叫|起个|取个)\s*(?:个|一个|一)?\s*" + _BOT_NAMING_NAME_WORD
+_BOT_NAMING_TARGET = r"(?:机器人|bot|助手|它|他|她|这位|这个)"
 _BOT_NAMING_RE = re.compile(
-    r"(?:给|帮(?:我)?|为)\s*(?:他|她|这位|这个)?\s*(?:的)?\s*(?:机器人|bot|助手)"
-    r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)",
+    r"(?:给|帮(?:我)?|为)?\s*(?:他|她|这位|这个|它)?\s*(?:的)?\s*"
+    r"(?:" + _BOT_NAMING_TARGET + r"\s*)?"
+    + _BOT_NAMING_VERB_RE,
     re.I,
 )
+# 宽松化：只要出现「刷存在感/爱说话/话多」等行为描述也算画风依据；
+# 没有明确风格词但有取名动词时，仍允许（由调用方决定是否要求人）。
 _BOT_NAMING_STYLE_RE = re.compile(
-    r"画风|风格|说话|语言习惯|发言特点|性格|聊天记录|群聊记录|有据|像他|按他|根据他",
+    r"画风|风格|说话|语言习惯|发言特点|性格|聊天记录|群聊记录|有据|像他|按他|根据他|"
+    r"存在感|话多|话痨|爱说|刷屏|互动|群里|群聊|发言",
     re.I,
 )
 
@@ -9579,11 +9697,25 @@ def local_bot_naming_intent(content):
         m = re.search(
             r"(?:根据|按|仿|照|像|参考|依据)\s*"
             r"([\u4e00-\u9fa5A-Za-z·（）()]{2,12}?)(?:的)?"
-            r"(?:画风|风格|说话|语言|发言|性格|聊天)",
+            r"(?:画风|风格|说话|语言|发言|性格|聊天|花名|外号|绰号)",
             clean_text,
         )
         if m:
             persons = [m.group(1).strip(" 的")]
+    if not persons:
+        # 「给小bug取个花名」：被取名对象紧跟「取个花名」整体动词短语。
+        # 动词必须成组匹配（含「取/起/想/命/叫」），否则单字「名」会让
+        # 懒匹配把「小bug取个」误当成人名。
+        m = re.search(
+            r"(?:给|帮(?:我)?|为)\s*"
+            r"([\u4e00-\u9fa5A-Za-z0-9·（）()]{2,20}?)\s*"
+            r"(?:取|起|想|命|叫)\s*(?:个|一个|一)?\s*" + _BOT_NAMING_NAME_WORD,
+            clean_text,
+        )
+        if m:
+            cand = m.group(1).strip(" 的")
+            if cand and cand not in ("他", "她", "它", "我", "机器人", "助手"):
+                persons = [cand]
     if not persons:
         return None
     days = 30

@@ -116,7 +116,10 @@
       "other_groups",
       "p2p"
     ],
-    "style_cross_always": false
+    "style_cross_always": false,
+    "style_parallel_cross": true,
+    "dws_query_cache_seconds": 45,
+    "dws_fail_cache_seconds": 20
   },
   "image": {
     "sources": [
