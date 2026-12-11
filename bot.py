@@ -9528,12 +9528,14 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
                 f"✅ {src} → {dst} 合并成功（MR !{res.get('mr_iid')}）"
                 + (f"\n🔨 {res.get('build_job')} 构建已触发"
                    f"（{res.get('build_message')}），"
-                   + (f"完成后群里发默认通知，并把指定信息私发给："
-                      f"{'、'.join(notify_names)}"
-                      if notify_message and notify_names else
-                      (f"完成后群里发默认通知，并把指定信息发到群聊：{notify_group}"
-                       if notify_message and notify_group else
-                       "完成后会通知群里"))
+                   + (f"完成后本群发默认通知，并把指定信息发到群聊："
+                      f"{notify_group}"
+                      + (f"，@{'、'.join(notify_names)}" if notify_names else "")
+                      if notify_message and notify_group else
+                      (f"完成后本群发默认通知，并把指定信息私发给："
+                       f"{'、'.join(notify_names)}"
+                       if notify_message and notify_names else
+                       "完成后会通知本群"))
                    + (f"，成功后通知群聊：{notify_group}"
                       + (f" 并@{'、'.join(notify_names)}" if notify_names else "")
                       if notify_group and not notify_message else "")
@@ -9734,12 +9736,14 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
                 + f"任务：{job_name} #{n}\n"
                 + f"触发人：{sender}\n"
                 + (f"链接：{link}\n" if link else "")
-                + (f"构建完成后群里发默认通知，并把指定信息私发给："
-                   f"{'、'.join(notify_names)}"
-                   if notify_message and notify_names else
-                   (f"构建完成后群里发默认通知，并把指定信息发到群聊：{notify_group}"
-                    if notify_message and notify_group else
-                    "构建完成后会再通知群里～"))
+                + (f"构建完成后本群发默认通知，并把指定信息发到群聊："
+                   f"{notify_group}"
+                   + (f"，@{'、'.join(notify_names)}" if notify_names else "")
+                   if notify_message and notify_group else
+                   (f"构建完成后本群发默认通知，并把指定信息私发给："
+                    f"{'、'.join(notify_names)}"
+                    if notify_message and notify_names else
+                    "构建完成后会再通知本群～"))
                 + (f"\n成功后通知群聊：{notify_group}"
                    + (f" 并@{'、'.join(notify_names)}" if notify_names else "")
                    if notify_group and not notify_message else "")
@@ -10855,7 +10859,7 @@ def jenkins_group_finish(group_name, msg, at_names=None):
 
 
 def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
-                         notify_group="", notify_message=""):
+                         notify_group="", notify_message="", source_bot=""):
     """One-shot follow: notify once on a terminal build, then STOP polling.
 
     A terminal state (not building + any non-empty result) always ends the
@@ -10890,19 +10894,26 @@ def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
                            f"**链接**：{detail.get('url') or ''}")
                     custom = str(notify_message or "").strip()
                     try:
-                        # The default webhook notice always goes to the group,
-                        # even when a custom DM is requested.
-                        send_webhook(msg, at_user_ids=requester_at_ids)
+                        # Default build result ONLY to the originating group.
+                        # A follow thread does not inherit the dispatcher's
+                        # thread-local bot, so restore it from source_bot.
+                        prev_bot = set_active_bot(source_bot) if source_bot else None
+                        try:
+                            send_webhook(msg, at_user_ids=requester_at_ids)
+                        finally:
+                            if prev_bot is not None:
+                                reset_active_bot(prev_bot)
                         if result == "SUCCESS":
-                            if custom:
-                                # Group still gets the default result; named
-                                # recipients get ONLY the custom text as a DM
-                                # (including when a group target was given).
-                                if notify_group:
-                                    jenkins_group_finish(notify_group, msg, notify_names)
-                                if notify_names:
-                                    jenkins_dm_finish(notify_names, custom)
-                                log("INFO", f"jenkins custom notify sent {job}#{number}")
+                            if custom and notify_group:
+                                # Cross-group: target group gets ONLY the
+                                # custom text, @-ing the named people there.
+                                jenkins_group_finish(notify_group, custom, notify_names)
+                                log("INFO", f"jenkins cross-group notify sent "
+                                            f"{job}#{number} group={notify_group}")
+                            elif custom and notify_names:
+                                # Person-only target: DM the custom text.
+                                jenkins_dm_finish(notify_names, custom)
+                                log("INFO", f"jenkins custom DM sent {job}#{number}")
                             elif notify_group:
                                 jenkins_group_finish(notify_group, msg, notify_names)
                             elif notify_names:
@@ -10928,25 +10939,33 @@ def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
 
 def jenkins_start_follow(job, number, requester_at_ids=None, notify_names=None,
                          notify_group="", notify_message=""):
-    """Register a triggered build for one-shot following (persisted)."""
+    """Register a triggered build for one-shot following (persisted).
+
+    The default result notice must go back to the group where the command was
+    issued.  That group lives in a thread-local set by the group dispatcher,
+    which a follow thread does NOT inherit -- so capture the active bot name
+    here (still on the dispatch thread) and pass it through the thread and the
+    persisted pending entry.
+    """
     names = [str(n).strip() for n in (notify_names or []) if str(n).strip()]
     group = str(notify_group or "").strip()
     message = str(notify_message or "").strip()
+    source_bot = _active_bot_name()
     pending = _jenkins_pending()
     if any(str(p.get("job")) == job and int(p.get("number") or 0) == int(number)
            for p in pending):
         return
     pending.append({"job": job, "number": int(number), "ts": time.time(),
                     "notify_names": names, "notify_group": group,
-                    "notify_message": message})
+                    "notify_message": message, "source_bot": source_bot})
     _jenkins_save_pending(pending)
     threading.Thread(
         target=jenkins_follow_build,
-        args=(job, number, requester_at_ids, names, group, message),
+        args=(job, number, requester_at_ids, names, group, message, source_bot),
         daemon=True,
         name=f"jenkins-follow-{job}-{number}",
     ).start()
-    log("INFO", f"jenkins follow started {job}#{number}"
+    log("INFO", f"jenkins follow started {job}#{number} source={source_bot}"
                 + (f" custom_message={message[:20]}" if message else ""))
 
 
@@ -10988,7 +11007,8 @@ def jenkins_restore_pending():
         threading.Thread(
             target=jenkins_follow_build,
             args=(job, int(number), None, p.get("notify_names") or [],
-                  p.get("notify_group") or "", p.get("notify_message") or ""),
+                  p.get("notify_group") or "", p.get("notify_message") or "",
+                  p.get("source_bot") or ""),
             daemon=True,
         ).start()
     if len(kept) != len(pending):
