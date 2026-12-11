@@ -28,6 +28,11 @@ import urllib.request
 import http.cookiejar
 from datetime import datetime
 
+try:
+    import intent_engine as _ie
+except Exception:  # 引擎缺失时降级到旧 OR 链，机器人不停摆
+    _ie = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 SEEN_PATH = os.path.join(BASE_DIR, "seen.json")
@@ -3522,6 +3527,124 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
 
 INTENT_CTX = CFG.get("intent_context") or {}
 
+
+# ---------------------------------------------------------------------------
+# 声明式意图注册表（优化点 2/3/4：新增场景只加一条 spec）
+#
+# 旧代码把「识别规则 + 参数 + 优先级」硬编码在 analyse_intent_for_mode 的
+# OR 链里，顺序敏感、白名单散落 6 处。这里把每个意图声明为一条 IntentSpec：
+#   triggers 命中加分、vetoes 否决、requires 必需要素、slots 通用抽取、priority 仲裁。
+# handler 复用既有 local_*_intent 逻辑（不重写业务），签名用 lambda 适配。
+# 新增一个意图 = build_intent_registry() 里加一条 _ie.register_custom(...)，
+# 不必再改 analyse_intent_for_mode / 白名单 / 提示词。
+# ---------------------------------------------------------------------------
+_INTENT_REGISTRY = None
+
+
+def build_intent_registry(force=False):
+    """Build (once) the declarative intent registry.
+
+    Returns an intent_engine.IntentRegistry, or None when the engine module is
+    unavailable.  All existing local_*_intent handlers are wrapped as specs so
+    business logic stays identical; the engine only owns *which* intent wins.
+    """
+    global _INTENT_REGISTRY
+    if _INTENT_REGISTRY is not None and not force:
+        return _INTENT_REGISTRY
+    if _ie is None:
+        return None
+    reg = _ie.IntentRegistry()
+    reg.bot_names = list(_all_bot_names())
+
+    def h(fn):
+        return lambda text, slots: fn(text)
+
+    # 画像/取名这组是本次顺序冲突的根源：用 veto + priority 显式消歧，
+    # 不再依赖 OR 链里谁写在前面。
+    _ie.register_custom(
+        reg, "bot_naming",
+        triggers=[(r"给.{0,8}(?:机器人|bot|助手).{0,4}(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)", 8),
+                  (r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)", 4),
+                  (r"画风|风格|说话|口吻|语气", 1.5)],
+        requires=[r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)"],
+        slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
+               "days": lambda t: _ie.extract_days(t)},
+        priority=90, handler=h(local_bot_naming_intent), actions=True,
+        desc="按真人画风给机器人取名（须有取名动词，优先于画像）")
+
+    _ie.register_custom(
+        reg, "style_summary",
+        triggers=[(r"画风|风格|说话风格|聊天画风|性格画像", 5),
+                  (r"评价|点评|总结一下|分析一下|说说|说下|讲讲", 3),
+                  (r"依据|有据|聊天记录|群聊记录", 2)],
+        vetoes=[r"(?:取|起|想|命)(?:个|一个|一)?\s*(?:名字|名|称号)"],
+        slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
+               "days": lambda t: _ie.extract_days(t)},
+        priority=60, handler=h(local_style_summary_intent), actions=True,
+        desc="归纳真人聊天画风/画像（取名请求被否决）")
+
+    _ie.register_custom(
+        reg, "roast",
+        triggers=[(r"吐槽|吐个槽|可笑之处|笑点|槽点|雷点|坑点|离谱", 6)],
+        vetoes=[r"画风|风格|画像|取(?:个)?名字|起名"],
+        slots={"topic": lambda t: _ie.extract_keyword(t, reg.bot_names)},
+        priority=55, handler=h(local_roast_intent), actions=True,
+        desc="跟着一起吐槽（纯生成，不查群聊）")
+
+    _ie.register_custom(
+        reg, "jenkins",
+        triggers=[(r"\b(dev|test|开发|测试)\b.{0,12}(?:构建|状态|build|status)", 8),
+                  (r"jenkins|构建|构建状态", 5)],
+        slots={},
+        priority=80, handler=h(local_jenkins_intent), actions=True,
+        desc="Jenkins 构建/状态快捷指令")
+
+    _ie.register_custom(
+        reg, "monthly_report",
+        triggers=[(r"月报|月度总结|月度报告|monthly\s*report|工作总结", 8)],
+        slots={"year_month": lambda t: _ie.extract_days(t)},
+        priority=50, handler=h(local_monthly_report_intent), actions=True,
+        desc="生成月度工作总结")
+
+    _ie.register_custom(
+        reg, "calendar",
+        triggers=[(r"(?:建|创建|新建|取消|删除|修改|改)\s*(?:一个|个|一)?\s*(?:日程|会议|会议安排)|约会议|订会议|安排会议", 7),
+                  (r"日程|会议安排", 3)],
+        priority=45, handler=h(local_calendar_intent), actions=True,
+        desc="日程/会议的增删查")
+
+    _ie.register_custom(
+        reg, "erp_doc",
+        triggers=[(r"erp|采购|订单|报关|外协|单据|报表", 4),
+                  (r"技术(?:文档|搜索)|文件路径", 2)],
+        priority=40, handler=h(local_erp_doc_intent), actions=True,
+        desc="ERP 技术文档/路径检索")
+
+    _ie.register_custom(
+        reg, "inference",
+        triggers=[(r"推测|猜一猜|猜猜|你觉得.{0,8}(?:吃|喜欢|喝|做)", 5),
+                  (r"昨天.{0,6}(?:吃|喝)|最近喜欢吃什么|喝什么", 4)],
+        priority=40, handler=h(local_inference_intent), actions=True,
+        desc="私生活/偏好细节题（基于真实群聊线索推断）")
+
+    _ie.register_custom(
+        reg, "dify",
+        triggers=[(r"dify|工作流|workflow", 5)],
+        priority=35, handler=h(local_dify_intent), actions=True,
+        desc="Dify 应用相关")
+
+    _ie.register_custom(
+        reg, "bot_calls",
+        triggers=[(r"另一个(?:机器人|AI|助手)|俩机器人|两个机器人|@.{0,12}(?:机器人|助手)", 4)],
+        priority=30, handler=h(local_bot_calls_intent), actions=True,
+        desc="调用另一个机器人协作")
+
+    _INTENT_REGISTRY = reg
+    log("INFO", f"intent registry built: {len(reg.all_types())} specs "
+                f"types={','.join(reg.all_types())}")
+    return reg
+
+
 # Dedicated intent-analysis model chain (multi-message association / pronoun
 # resolution needs a stronger long-context reasoner than the free chit-chat
 # models).  Falls back to the normal chain via llm_request(prefer_chain=...).
@@ -3979,17 +4102,38 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
         classify_text += ("\n\n【指代消解结果】\n" + "；".join(ref_mappings)
                           + "\n【消解后的完整请求】\n" + resolved_text)
 
-    # 2) classification (deterministic local shortcuts first)
-    local_intent = (local_jenkins_intent(content)
-                    or local_monthly_report_intent(content)
-                    or local_calendar_intent(content)
-                    or local_dify_intent(content)
-                    or local_inference_intent(content)
-                    or local_roast_intent(content)
-                    or local_bot_naming_intent(content)
-                    or local_style_summary_intent(content)
-                    or local_erp_doc_intent(content)
-                    or local_bot_calls_intent(content))
+    # 2) classification
+    # 优化点 1/3：双通道声明式引擎优先。整句解读 + 逐句分析，用 veto/requires/
+    # priority 仲裁，不再依赖 OR 链排列顺序；引擎无候选则回退旧 OR 链与 LLM。
+    local_intent = None
+    engine_trace = ""
+    analysis = None
+    if _ie is not None and INTENT_CTX.get("engine_enabled", True):
+        try:
+            reg = build_intent_registry()
+            if reg is not None:
+                analysis = reg.analyse(content)
+                local_intent = analysis.intent
+                if INTENT_CTX.get("engine_trace_log", True) and analysis.trace:
+                    engine_trace = analysis.trace_text()
+                    log("INFO", f"INTENT_ENGINE msg={msg_id} {analysis.trace_text()}")
+        except Exception as exc:
+            log("WARN", f"intent engine failed msg={msg_id}: "
+                        f"{type(exc).__name__}: {str(exc)[:120]}")
+            local_intent = None
+    if local_intent is None:
+        # 旧链路兜底：引擎未覆盖的意图（含 LLM 分类）保持原行为。
+        local_intent = (
+            local_jenkins_intent(content)
+            or local_monthly_report_intent(content)
+            or local_calendar_intent(content)
+            or local_dify_intent(content)
+            or local_inference_intent(content)
+            or local_roast_intent(content)
+            or local_bot_naming_intent(content)
+            or local_style_summary_intent(content)
+            or local_erp_doc_intent(content)
+            or local_bot_calls_intent(content))
     if local_intent:
         intent = local_intent
     else:
@@ -4070,6 +4214,8 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             "confidence": intent.get("confidence"),
             "words": intent_words[:80],
             "low_conf": low_conf,
+            "engine_trace": engine_trace[:400],
+            "multi_actions": analysis.multi if analysis else False,
         }, ensure_ascii=False))
         _append_intent_log_file(
             sender=str(event.get("sender") or ""),
@@ -4231,7 +4377,17 @@ def classify_intent(content):
     if raw.startswith("json"):
         raw = raw[4:].strip()
     obj = json.loads(raw)
-    if not isinstance(obj, dict) or obj.get("type") not in ("query", "chat", "image", "at", "text2image", "video", "jenkins", "websearch", "send_doc", "read_doc", "personal_info", "style_summary", "bot_naming", "roast", "monthly_report", "inference", "erp_doc", "calendar"):
+    # 单一数据源：动作类意图白名单由注册表导出，新增意图不再手改这里。
+    _engine_types = set()
+    _reg = build_intent_registry()
+    if _reg is not None:
+        _engine_types = set(_reg.all_types())
+    allowed = _engine_types | {
+        "query", "chat", "image", "at", "text2image", "video", "jenkins",
+        "websearch", "send_doc", "read_doc", "personal_info", "monthly_report",
+        "calendar",
+    }
+    if not isinstance(obj, dict) or obj.get("type") not in allowed:
         raise ValueError("bad intent json")
     # Legacy models may omit confidence — assume high rather than blocking.
     try:

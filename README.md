@@ -21,6 +21,7 @@
 | 文件 | 说明 |
 |---|---|
 | `bot.py` | 主逻辑：Dify 客户端、意图分类、Jenkins/GitLab、网页、反馈、自进化 |
+| `intent_engine.py` | 声明式意图引擎：分句+整句双通道、规格注册、候选仲裁、通用槽位抽取、决策 trace |
 | `group_services.py` | 群聊监听与事件分发（dws event +listen-im） |
 | `direct_reply.py` | 私聊监听与 OA 请假入口 |
 | `command_help.py` | 所有斜杠指令的帮助文本与匹配（`/指令 帮助`、`/帮助`） |
@@ -66,6 +67,27 @@ python -u unified_workers.py
 - `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。需求写入 `done/failed` 后，worker 的完成通知线程（默认 10 秒检查一次）会自动私聊通知管理员，首次启动只建基线、不补发历史需求。可用 `python req_scanner.py --status` 查看队列状态。
 - `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
 - 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
+- `intent_context.engine_enabled`（默认 true）开启声明式意图引擎：`intent_engine.py` 做分句+整句双通道分析，按 `triggers/vetoes/requires/priority` 仲裁，不再依赖 OR 链顺序；`engine_trace_log=true` 时每次意图日志带 `engine_trace`（命中词、否决、排序）与 `multi_actions`，可用 `grep INTENT_LOG bot.log` 回溯。设为 false 立即回退旧链路。
+
+### 新增一个意图（不再改 6 处硬编码）
+
+只需在 `bot.py` 的 `build_intent_registry()` 里追加一条声明，无需改 `analyse_intent_for_mode`、`classify_intent` 白名单或提示词：
+
+```python
+_ie.register_custom(
+    reg, "my_intent",
+    triggers=[(r"关键词一|关键词二", 8)],   # 命中加分
+    vetoes=[r"互斥说法"],                  # 命中即否决（消歧）
+    requires=[r"必需要素"],                # 必须命中才成立
+    slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
+           "days": lambda t: _ie.extract_days(t)},  # 复用通用槽位
+    priority=70,                           # 同分时的仲裁优先级
+    handler=lambda text, slots: my_local_intent(text),  # 复用既有业务逻辑
+    actions=True,
+)
+```
+
+白名单由注册表自动导出；`test_intent_engine.py` 演示了「只加一条 spec 就能识别新场景」。
 
 ## 安全
 

@@ -67,6 +67,8 @@
     "exclude_bot_messages": true,
     "two_stage": true,
     "intent_words_max_chars": 160,
+    "engine_enabled": true,
+    "engine_trace_log": true,
     "low_conf_reasoning": false,
     "low_conf_reasoning_min_gain": 0.15,
     "low_conf_rewrite_max_tokens": 200
