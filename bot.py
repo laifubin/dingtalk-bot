@@ -505,7 +505,7 @@ def _strip_control_chars(text):
     return "".join(out)
 
 
-def _bot_send(text, title, at_user_ids=None, kind="text"):
+def _bot_send(text, title, at_user_ids=None, kind="text", at_all=False):
     """Send as the group bot via dws and persist processQueryKey for recall."""
     ids = [str(x).strip() for x in (at_user_ids or []) if str(x).strip()]
     args = [
@@ -520,6 +520,8 @@ def _bot_send(text, title, at_user_ids=None, kind="text"):
         args += ["--markdown", "-"]
     else:
         args += ["--text", "-"]
+    if at_all:
+        args += ["--at-all"]
     # dws rejects invisible control chars in the body ("markdown contains
     # invalid control characters").  LLM-generated markdown often carries
     # zero-width spaces / C0-C1 controls — strip them for every send.
@@ -618,6 +620,31 @@ def send_webhook(content, at_user_ids=None):
 def send_webhook_markdown(text, title="", at_user_ids=None):
     """Public markdown sender: same feedback ledger hook as send_webhook."""
     result = _send_webhook_markdown_impl(text, title=title, at_user_ids=at_user_ids)
+    _rf_record_reply(text)
+    return result
+
+
+def send_webhook_at_all(content):
+    """Broadcast to the whole group with a real @all mention.
+
+    DingTalk only honours ``at.isAtAll`` on text messages (markdown cannot
+    highlight @), so this deliberately sends msgtype=text.  Caller is
+    responsible for the admin permission check.
+    """
+    text = str(content or "")
+    if SEND_MODE != "webhook":
+        try:
+            return _bot_send(text, "", at_all=True, kind="text")
+        except Exception as exc:
+            if not FALLBACK_TO_WEBHOOK:
+                raise
+            log("WARN", f"bot @all send failed, fallback to webhook: {exc}")
+    payload = {
+        "msgtype": "text",
+        "text": {"content": text},
+        "at": {"isAtAll": True},
+    }
+    result = _webhook_post(payload)
     _rf_record_reply(text)
     return result
 
@@ -4436,6 +4463,39 @@ def classify_intent(content):
     except (TypeError, ValueError):
         obj["confidence"] = 0.9
     return obj
+
+
+def wants_at_all(content, intent=None):
+    """Whether the request asks the bot to @everyone in the group.
+
+    Covers explicit all-member wording (每个人/所有人/全体/全员/大家/群里每个)
+    and an LLM-signal ``at_all`` flag.  Used only after ``at`` intent so it
+    cannot hijack normal chat or general queries.
+    """
+    if intent and intent.get("at_all") is True:
+        return True
+    return bool(re.search(
+        r"(?:群里|本群|全群|群里每个人|所有人|全体(?:成员|同学)?|全员|大家)"
+        r"|@\s*(?:all|所有人|全体)"
+        r"|(?:每个人|所有人|全体).{0,8}(?:艾特|@一遍|@一下|@到)",
+        str(content or ""), re.I,
+    ))
+
+
+def at_all_notice(content):
+    """Strip the bot mention and the trailing @all directive from a request.
+
+    E.g. ``@bot 下班了收工 群里每个人艾特一遍`` -> ``下班了收工``; this text
+    becomes the body of the group-wide broadcast.
+    """
+    text = re.sub(r"^\s*@[^\s]+", "", str(content or "")).strip()
+    text = re.sub(r"@\s*(?:all|所有人|全体)\b", "", text, flags=re.I).strip()
+    text = re.sub(
+        r"(?:群里|本群|全群)?(?:每个人|所有人|全体(?:成员|同学)?|全员|大家)"
+        r".{0,8}?(?:艾特|@)(?:一遍|一下|一回)?\s*$",
+        "", text,
+    ).strip()
+    return text
 
 
 def extract_at_names(content, intent=None):
@@ -10616,7 +10676,7 @@ def _process_event_impl(event, seen):
             )
             log("INFO", f"read_doc replied msg={msg_id}: {answer[:120]}")
         elif intent.get("type") == "at":
-            # Let the admin ask the bot to really @ specific people.
+            # Let the admin ask the bot to really @ specific people or @all.
             self_mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
             if not (at_cfg.get("specified_person_admins_only", True) and is_query_allowed(event)):
                 send_webhook(
@@ -10624,6 +10684,12 @@ def _process_event_impl(event, seen):
                     at_user_ids=requester_at_ids,
                 )
                 log("INFO", f"at request denied for sender={sender}")
+                return
+            if wants_at_all(content, intent):
+                # @全体：用 text 消息才能真的提醒到群里每个人。
+                notice = at_all_notice(content) or intent_words or "各位注意啦"
+                send_webhook_at_all(f"📢 群通知：{notice}")
+                log("INFO", f"@all broadcast for {sender} msg={msg_id}")
                 return
             names = extract_at_names(content, intent)
             at_ids = []
@@ -10634,7 +10700,19 @@ def _process_event_impl(event, seen):
                     at_ids.append(uid)
                     shown.append((uid, nm))  # @userId renders as highlighted @
                 else:
-                    log("INFO", f"at names: {shown}")
+                    log("WARN", f"at target '{nm}' not resolved, skipped")
+            if not at_ids:
+                send_webhook(
+                    f"{self_mention} 没找到要@的人，请确认姓名是否准确。",
+                    at_user_ids=requester_at_ids,
+                )
+                return
+            targets = " ".join(at_mention(uid, nm) for uid, nm in shown)
+            send_webhook(
+                f"{self_mention} 已帮你@：{targets}",
+                at_user_ids=at_ids + requester_at_ids,
+            )
+            log("INFO", f"@'ed {len(at_ids)} people for {sender}: {at_ids}")
         elif intent.get("type") == "image":
             handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
                                 intent_words=intent_words, content=content)
