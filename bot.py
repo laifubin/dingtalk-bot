@@ -650,6 +650,28 @@ def resolve_user_id_by_name(name):
         return None
 
 
+def resolve_open_dingtalk_id(name):
+    """Person name -> openDingTalkId via contact search; None if not unique.
+
+    ``chat +messages-send --as user`` @-s with ``--at-open-dingtalk-ids``,
+    which needs this id (NOT the ``userId`` returned by resolve_user_id_by_name).
+    """
+    if not name:
+        return None
+    try:
+        data = run_dws_json(["contact", "user", "search", "--query", name])
+        rows = (data or {}).get("result") or []
+        if len(rows) == 1:
+            oid = rows[0].get("openDingTalkId")
+            return str(oid) if oid else None
+        if len(rows) > 1:
+            log("WARN", f"name '{name}' matched {len(rows)} users, skip @ to avoid wrong person")
+        return None
+    except Exception as exc:
+        log("WARN", f"resolve openDingTalkId by name failed: {exc}")
+        return None
+
+
 def send_images(image_urls, caption="", at_user_ids=None):
     """Send ALL images in ONE markdown message (no split, no extra messages)."""
     urls = [u for u in (image_urls or []) if u]
@@ -10832,12 +10854,18 @@ def jenkins_group_finish(group_name, msg, at_names=None):
         name = str(name or "").strip()
         if not name:
             continue
-        uid = resolve_user_id_by_name(name)
-        if uid:
-            at_ids.append(uid)
+        # --as user requires openDingTalkId + --at-open-dingtalk-ids;
+        # --at-user-ids is only valid for bot/webhook identities.
+        oid = resolve_open_dingtalk_id(name)
+        if oid:
+            at_ids.append(oid)
         else:
             plain.append(name)
+    # ``--as user`` requires each --at-open-dingtalk-ids member to appear in
+    # the body as ``<@openDingTalkId>``; without it dws returns rc=3.
     body = msg
+    if at_ids:
+        body += "\n" + " ".join(f"<@{oid}>" for oid in at_ids)
     if plain:
         body += "\n" + " ".join("@" + n for n in plain)
     args = [
@@ -10846,7 +10874,7 @@ def jenkins_group_finish(group_name, msg, at_names=None):
         "--ai-tag=false", "--yes", "-f", "json",
     ]
     if at_ids:
-        args += ["--at-user-ids", ",".join(at_ids)]
+        args += ["--at-open-dingtalk-ids", ",".join(at_ids)]
     try:
         data = run_dws_json(args, stdin_text=body, timeout=60)
         if isinstance(data, dict) and (data.get("ok") is False

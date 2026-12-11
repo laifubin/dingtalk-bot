@@ -87,5 +87,32 @@ finally:
     bot.reset_active_bot(prev)
 check("pending has source_bot", saved["pending"][0].get("source_bot"), "biubiubiu")
 
+# 7) Cross-group @ uses openDingTalkId + <@id> in body (dws --as user rule).
+# run() replaced bot.jenkins_group_finish with a stub; reload the real one.
+import importlib
+importlib.reload(bot)
+bot.jenkins_build_detail = lambda job, n: {
+    "result": "SUCCESS", "building": False,
+    "duration": 12000, "url": "http://jenkins/build/1"}
+bot._jenkins_notified = lambda: []
+bot._jenkins_mark_notified = lambda key: None
+bot._jenkins_pending = lambda: []
+bot._jenkins_save_pending = lambda pending: None
+import forward_msg as fwd
+fwd.resolve_dest_conversation = lambda kind, target: "cid-test"
+bot.resolve_open_dingtalk_id = lambda name: "oid-" + name
+sent = {}
+def fake_run(args, stdin_text=None, timeout=None):
+    sent["args"] = list(args)
+    sent["body"] = stdin_text
+    return {"ok": True}
+bot.run_dws_json = fake_run
+bot.jenkins_group_finish("创通前端小分队", "发到开发", ["邹京龙"])
+check("group uses at-open-ids", "--at-open-dingtalk-ids" in sent["args"], True)
+check("group not at-user-ids", "--at-user-ids" in sent["args"], False)
+check("group oid in args", "oid-邹京龙" in sent["args"], True)
+check("group oid in body", "<@oid-邹京龙>" in sent["body"], True)
+check("group keeps custom text", "发到开发" in sent["body"], True)
+
 print("RESULT:", "ALL PASS" if not fails else f"{len(fails)} FAIL")
 sys.exit(1 if fails else 0)
