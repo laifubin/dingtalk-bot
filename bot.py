@@ -636,8 +636,7 @@ def send_webhook_at_all(content):
         try:
             return _bot_send(text, "", at_all=True, kind="text")
         except Exception as exc:
-            if not FALLBACK_TO_WEBHOOK:
-                raise
+            # @all 的场景里"不回复"比"没@成功"更严重：无条件降级到 webhook。
             log("WARN", f"bot @all send failed, fallback to webhook: {exc}")
     payload = {
         "msgtype": "text",
@@ -4496,6 +4495,47 @@ def at_all_notice(content):
         "", text,
     ).strip()
     return text
+
+
+def compose_at_all_broadcast(sender, content, intent_words=""):
+    """Rewrite an @all request into a polished group notice via LLM.
+
+    The raw user wording is only *input* — it is never broadcast verbatim.
+    Returns ``(text, ok)`` where ``ok`` is False on any LLM failure, so the
+    caller can still send a safe fallback (never stay silent).
+    """
+    raw = at_all_notice(content) or intent_words or "请查收群通知"
+    system = (
+        "你是群聊助手，负责把管理员的口头指令改写成一条得体、群发的中文通知。"
+        "要求：语气自然友好、简明有力，30~80字；只输出通知正文，不要解释、不要前后缀、"
+        "不要 markdown、不要代码块、不要出现@符号或机器人名字。"
+        "不要编造具体人名、群名、时间、数据；只围绕用户原话的意思润色。"
+    )
+    user = (
+        f"发起人：{sender}\n"
+        f"原始请求：{content}\n"
+        f"已理解的意图：{intent_words or raw}\n"
+        "请输出改写后的群通知正文："
+    )
+    try:
+        answer = llm_request(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": user}],
+            max_tokens=220, temperature=0.3,
+        )
+    except Exception as exc:
+        log("WARN", f"@all broadcast LLM failed: {type(exc).__name__}: {exc}")
+        return "", False
+    text = _strip_control_chars(str(answer or "")).strip()
+    text = re.sub(r"^```(?:markdown|text)?\s*|\s*```$", "", text).strip()
+    text = re.sub(r"^(?:群通知|通知)[:：]\s*", "", text).strip()
+    text = text.replace("@", "").strip()
+    # Single line, bounded length; empty/useless output is a failure.
+    text = re.sub(r"\s+", " ", text)[:160].strip()
+    if not text:
+        log("WARN", "@all broadcast LLM returned empty text")
+        return "", False
+    return text, True
 
 
 def extract_at_names(content, intent=None):
@@ -10686,10 +10726,22 @@ def _process_event_impl(event, seen):
                 log("INFO", f"at request denied for sender={sender}")
                 return
             if wants_at_all(content, intent):
-                # @全体：用 text 消息才能真的提醒到群里每个人。
-                notice = at_all_notice(content) or intent_words or "各位注意啦"
-                send_webhook_at_all(f"📢 群通知：{notice}")
-                log("INFO", f"@all broadcast for {sender} msg={msg_id}")
+                # @全体：正文必须经 LLM 润色，不原话转发；text 消息才能真的
+                # 提醒到群里每个人。任何环节失败都要兜底发出，绝不静默。
+                notice, ok = compose_at_all_broadcast(sender, content, intent_words)
+                if not ok:
+                    notice = at_all_notice(content) or intent_words or "各位注意啦，请查收这条群通知～"
+                broadcast = f"📢 群通知：{notice}"
+                try:
+                    send_webhook_at_all(broadcast)
+                except Exception as exc:
+                    # @all 不能因为发送异常而变成"不回复"：降级为普通发送。
+                    log("WARN", f"@all send failed, fallback to plain webhook: {exc}")
+                    try:
+                        send_webhook(broadcast, at_user_ids=requester_at_ids)
+                    except Exception as exc2:
+                        log("ERROR", f"@all fallback send failed: {exc2}")
+                log("INFO", f"@all broadcast for {sender} msg={msg_id} llm={ok}")
                 return
             names = extract_at_names(content, intent)
             at_ids = []
