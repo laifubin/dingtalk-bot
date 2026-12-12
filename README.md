@@ -74,6 +74,8 @@ python -u unified_workers.py
 - 回答生成链：`llm.strong_chain` 按实测可用性/延迟排序（xiaomi → gemma → liquid → deepseek-chat），已移除持续报错的 `deepseek/deepseek-v4.1-flash`。`llm.intent_model.model_chain` 是意图分析专用链，失败后回退 `llm.model_chain`。`llm.fail_cooldown_threshold`（默认 1）表示模型失败 1 次即进入冷却：鉴权/空输出按 `model_cooldown_seconds`，限流按 `rate_limit_cooldown_seconds`，网络抖动按 `transient_cooldown_seconds`。
 - `intent_context.lazy_context`（默认 true）：本地意图命中（取名/Jenkins/吐槽/月报等）时不再拉取群聊上下文做指代消解——这些意图只吃当前消息，上下文原本就是白拉；只有走 LLM 分类时才拉，精确度不变。设 false 可恢复旧的「先拉上下文」行为做 A/B 对照。
 - `intent_context.confidence_threshold_chat`（默认 0.35）：普通聊天单独用更低的置信度门控，Dify 对短句闲聊常给 0.4，直接回答比反问体验更好；执行类意图继续使用 `confidence_threshold`（默认 0.5）。
+- 意图分析提速 P0：`intent_context.context_on_demand=true` 时，只有出现代词、省略或引用才拉群消息并跑指代消解；`dify.classify_timeout_seconds=8`、`classify_slow_seconds=5` 让慢调用也计入熔断；`classify_prompt_mode=compact` 只发请求正文（提示词留在 Dify 应用）；`intent_context.classify_cache_seconds=300` 缓存归一化后的分类结果。`INTENT_LOG.intent_stage_ms` 记录每阶段耗时。
+- 意图分析提速 P1：`llm.reference_model.model_chain` 让指代消解优先走快模型；`intent_engine` 新增 `websearch`、`chat`、`query` 三条高精度预分类规则，清晰天气/观点/文档问题不再走 Dify，仍保留 veto 防止误抢 ERP、带代词和消息检索类问题。
 
 ### 新增一个意图（不再改 6 处硬编码）
 

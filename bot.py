@@ -1693,7 +1693,7 @@ def dify_knowledge_query(query, top_k=4, dataset_id=None):
     return out[:top_k]
 
 
-def dify_chat(query, conversation_id="", user=None):
+def dify_chat(query, conversation_id="", user=None, timeout=None):
     """Call a Dify chat application; return answer text or ''."""
     user = user or _default_bot_name()
     if not _dify_enabled():
@@ -1702,7 +1702,7 @@ def dify_chat(query, conversation_id="", user=None):
         "inputs": {}, "query": str(query or ""),
         "response_mode": "blocking", "user": user,
         "conversation_id": str(conversation_id or ""),
-    })
+    }, timeout)
     answer = str(data.get("answer") or "").strip()
     # 推理模型会输出 <think>...</think>；未闭合或泄露分析时直接判空。
     # 意图分类会 json.loads() 这个结果，宁可回退本地链也不能把分析发出去。
@@ -3608,6 +3608,22 @@ def build_intent_registry(force=False):
     def h(fn):
         return lambda text, slots: fn(text)
 
+    # P1：高精度、低风险的本地预分类 handler。只输出意图参数，不执行动作。
+    def h_websearch(text, slots):
+        kw = _ie.extract_keyword(text, reg.bot_names) or str(text or "")[:40]
+        return {"type": "websearch", "keyword": kw,
+                "intent_words": f"搜索{kw}", "confidence": 0.9}
+
+    def h_chat(text, slots):
+        q = re.sub(r"@\S+\s*", "", str(text or "")).strip()[:80]
+        return {"type": "chat", "intent_words": q or str(text or "")[:80],
+                "confidence": 0.9}
+
+    def h_query(text, slots):
+        kw = _ie.extract_keyword(text, reg.bot_names) or str(text or "")[:40]
+        return {"type": "query", "kind": "file", "keyword": kw,
+                "intent_words": kw, "confidence": 0.9}
+
     # 画像/取名这组是本次顺序冲突的根源：用 veto + priority 显式消歧，
     # 不再依赖 OR 链里谁写在前面。
     _ie.register_custom(
@@ -3707,6 +3723,39 @@ def build_intent_registry(force=False):
         priority=30, handler=h(local_bot_calls_intent), actions=True,
         desc="查询别人叫机器人做了什么（须有指派句式，非单纯 @ 多机器人提问）")
 
+    # P1：清晰公开信息搜索，直接本地命中，省掉 Dify 分类往返。
+    _ie.register_custom(
+        reg, "websearch",
+        triggers=[(r"天气|气温|下雨|温度|台风", 7),
+                  (r"菜单|价目|菜品|哪家|地址|路线|攻略|新闻|最新消息", 6),
+                  (r"(?:搜|搜索|查一下|查|帮我查).{0,8}(?:是什么|怎么回事|多少钱|价格)", 5)],
+        vetoes=[r"文档|文件|报表|构建|分支|画风|性格|取名|花名|"
+                r"谁|个人|通讯录|员工|同事|采购|订单|报关|外协|单据"],
+        slots={"keyword": lambda t: _ie.extract_keyword(t, reg.bot_names)},
+        priority=25, handler=h_websearch, actions=False,
+        desc="清晰公开信息搜索（天气/菜单/新闻/路线等）")
+
+    # P1：观点咨询/闲聊，直接本地命中。执行时仍走 ask_llm，不绕过回答链。
+    _ie.register_custom(
+        reg, "chat",
+        triggers=[(r"(?:怎么|如何)看|什么看法|有何看法|你怎么看|你觉得呢|说说你的看法", 6),
+                  (r"聊聊|随便聊聊|陪我聊|闲聊|你好|在吗", 4)],
+        vetoes=[r"吐槽|画风|性格|取名|花名|构建|月报|日程|文档|文件|"
+                r"天气|菜单|新闻|查|搜|谁|个人|采购|订单"],
+        priority=20, handler=h_chat, actions=False,
+        desc="清晰观点咨询/闲聊（仍走回答生成）")
+
+    # P1：明确找文档/文件，且无代词/内部 ERP 词时本地命中。
+    _ie.register_custom(
+        reg, "query",
+        triggers=[(r"(?:查|找|发|看).{0,10}(?:文档|文件|报表|模板|资料|制度|手册)", 6),
+                  (r"(?:文档|文件|报表|模板).{0,6}(?:在哪里|发我|查一下|有吗)", 5)],
+        vetoes=[r"这个|那个|它|上面|刚才|之前|erp|采购|订单|报关|外协|单据|"
+                r"构建|分支|群里|聊天记录|谁|发言"],
+        slots={"keyword": lambda t: _ie.extract_keyword(t, reg.bot_names)},
+        priority=20, handler=h_query, actions=False,
+        desc="清晰的文档/文件查找（无代词、非 ERP 专用语）")
+
     _INTENT_REGISTRY = reg
     log("INFO", f"intent registry built: {len(reg.all_types())} specs "
                 f"types={','.join(reg.all_types())}")
@@ -3726,6 +3775,19 @@ INTENT_MODEL_CHAIN = (
 def intent_llm(messages, **kwargs):
     """LLM call for intent analysis, using the dedicated model chain."""
     return llm_request(messages, prefer_chain=INTENT_MODEL_CHAIN or None, **kwargs)
+
+
+# P1：指代消解只在短上下文里补代词，优先用快模型，复杂场景再回强模型。
+_REFERENCE_MODEL_CFG = (CFG.get("llm") or {}).get("reference_model") or {}
+REFERENCE_MODEL_CHAIN = (
+    list(_REFERENCE_MODEL_CFG.get("model_chain") or [])
+    if _REFERENCE_MODEL_CFG.get("enabled", True) else []
+)
+
+
+def reference_llm(messages, **kwargs):
+    """LLM call for reference resolution, using the lightweight model chain."""
+    return llm_request(messages, prefer_chain=REFERENCE_MODEL_CHAIN or None, **kwargs)
 
 
 def is_bot_sender(sender, sender_id=""):
@@ -3926,6 +3988,32 @@ REFERENCE_PRONOUNS = (
     "俩机器人、两个机器人、这位同学、那位同学"
 )
 
+# P0：只有真正需要上下文时才拉群消息 / 跑指代消解。
+# 注意刻意不把「这件事」算作线索——「对于劳动合同转移这件事怎么看」本身自包含。
+_INTENT_CONTEXT_CUE_RE = re.compile(
+    r"这个|那个|这些|那些|这玩意|这东西|那东西|它|它们|"
+    r"他|她|他们|她们|这位|那位|人家|"
+    r"上面|上边|以上|上述|前面|上文|如下|"
+    r"刚才|刚刚|之前|上一条|最后一条|最早那条|最新的|"
+    r"这样|那样|这么|那么|同上|同理|照这个|按那个|照这样|"
+    r"原话|他说的|她说的|"
+    r"你俩|你们俩|你两个|两位|这俩|那俩|二位|你们几个|"
+    r"俩机器人|两个机器人|"
+    r"(?:也|还|再|又|同样)(?=来|要|给|发|有|是|行|来点|来一份)",
+    re.I,
+)
+
+
+def needs_intent_context(event, content):
+    """True when classification needs group history / reference resolution."""
+    try:
+        if get_quoted_plain_text(event):
+            return True
+    except Exception:
+        pass
+    text = re.sub(r"^@\S+\s*", "", str(content or ""))
+    return bool(_INTENT_CONTEXT_CUE_RE.search(text))
+
 # 群里口语里的「小助手 / 助手 / 另一个 AI」在本群固定指助手A机器人，
 # 不是泛指、不是通讯录真人，禁止当成姓名去查人事信息。
 BOT_ALIAS_RULE = (
@@ -3996,7 +4084,7 @@ def resolve_references(context_text):
         "- 不要改变请求的动作类型（查/发/画/构建等）"
     )
     try:
-        raw = intent_llm(
+        raw = reference_llm(
             [{"role": "system", "content": system},
              {"role": "user", "content": context_text}],
             max_tokens=300, temperature=0,
@@ -4163,17 +4251,27 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     """
     sender = str(event.get("sender") or "")
 
-    # 1) context + reference resolution —— 惰性执行（owner 2026-12-11）
-    # 上下文只服务 LLM 分类（classify_intent）与低置信度补全（low_conf_rewrite），
-    # 本地意图（引擎/OR 链）只吃 content 原文，从不读 classify_text。旧代码无
-    # 条件拉上下文，导致本地命中时也白跑一次 dws（实测 8~20s）。这里改为用到
-    # 才拉，本地命中路径直接省掉；需要 LLM 时行为与原来逐字一致，精确度不变。
+    # 1) context + reference resolution —— 按需执行（owner 2026-12-12 P0）
+    # 只有出现代词/省略/引用时才拉群消息并跑指代消解；自包含问题直接送分类器。
+    # 实测原来两步固定耗时 1.8s + 2.2~3.5s，且无指代时纯浪费。
+    _stage = {"engine_ms": 0.0, "context_ms": 0.0,
+              "resolve_ms": 0.0, "classify_ms": 0.0}
     _ctx_cache = {"text": None}
+    _need_ctx = ((not INTENT_CTX.get("context_on_demand", True))
+                 or needs_intent_context(event, content)
+                 or (not INTENT_CTX.get("lazy_context", True)))
 
     def get_classify_text():
         if _ctx_cache["text"] is None:
+            if not _need_ctx:
+                _ctx_cache["text"] = str(content or "")
+                return _ctx_cache["text"]
+            t0 = time.time()
             text = build_intent_context(event, content)
+            _stage["context_ms"] = (time.time() - t0) * 1000
+            t1 = time.time()
             resolved_text, ref_mappings = resolve_references(text)
+            _stage["resolve_ms"] = (time.time() - t1) * 1000
             if ref_mappings:
                 log("INFO", f"references resolved msg={msg_id}: {ref_mappings}")
                 text += ("\n\n【指代消解结果】\n" + "；".join(ref_mappings)
@@ -4192,10 +4290,12 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     analysis = None
     if _ie is not None and INTENT_CTX.get("engine_enabled", True):
         try:
+            _t_engine = time.time()
             reg = build_intent_registry()
             if reg is not None:
                 analysis = reg.analyse(content)
                 local_intent = analysis.intent
+                _stage["engine_ms"] = (time.time() - _t_engine) * 1000
                 if INTENT_CTX.get("engine_trace_log", True) and analysis.trace:
                     engine_trace = analysis.trace_text()
                     log("INFO", f"INTENT_ENGINE msg={msg_id} {analysis.trace_text()}")
@@ -4221,7 +4321,9 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     else:
         # 只有走到 LLM 分类才拉上下文（含指代消解），本地命中时不白拉 dws
         try:
+            _t_classify = time.time()
             intent = classify_intent(get_classify_text())
+            _stage["classify_ms"] = (time.time() - _t_classify) * 1000
         except Exception as exc:
             if looks_like_text2image(content):
                 log("WARN", f"intent classify failed, fallback text2image: {exc}")
@@ -4305,6 +4407,7 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             "low_conf": low_conf,
             "engine_trace": engine_trace[:400],
             "multi_actions": analysis.multi if analysis else False,
+            "intent_stage_ms": {k: int(v) for k, v in _stage.items()},
         }, ensure_ascii=False))
         _append_intent_log_file(
             sender=str(event.get("sender") or ""),
@@ -4437,36 +4540,84 @@ def _dify_classify_tripped():
     return time.time() < _DIFY_CLASSIFY_OPEN_UNTIL
 
 
+_CLASSIFY_CACHE = {}
+_CLASSIFY_CACHE_LOCK = threading.Lock()
+
+
+def _classify_cache_key(content):
+    text = re.sub(r"^@\S+\s*", "", str(content or ""))
+    text = re.sub(r"[\s，,。.!！?？、:：;；]+", "", text).lower()
+    return text[:240]
+
+
+def _classify_cache_get(key):
+    ttl = int(INTENT_CTX.get("classify_cache_seconds", 300) or 0)
+    if ttl <= 0 or not key:
+        return None
+    with _CLASSIFY_CACHE_LOCK:
+        hit = _CLASSIFY_CACHE.get(key)
+        if not hit:
+            return None
+        if time.time() - hit[0] > ttl:
+            _CLASSIFY_CACHE.pop(key, None)
+            return None
+        return dict(hit[1])
+
+
+def _classify_cache_put(key, obj):
+    if not key or not isinstance(obj, dict):
+        return
+    with _CLASSIFY_CACHE_LOCK:
+        _CLASSIFY_CACHE[key] = (time.time(), dict(obj))
+
+
+def _dify_classify_note_failure(reason):
+    """Count hard/slow failures and trip the circuit when threshold is hit."""
+    global _DIFY_CLASSIFY_FAILS, _DIFY_CLASSIFY_OPEN_UNTIL
+    threshold = max(1, int(DIFY_CFG.get("classify_fail_threshold", 2)))
+    cooldown = max(30, int(DIFY_CFG.get("classify_fail_cooldown", 600)))
+    _DIFY_CLASSIFY_FAILS += 1
+    log("WARN", f"dify classify {reason}, fallback local "
+                f"(fails={_DIFY_CLASSIFY_FAILS}/{threshold})")
+    if _DIFY_CLASSIFY_FAILS >= threshold:
+        _DIFY_CLASSIFY_OPEN_UNTIL = time.time() + cooldown
+        log("WARN", f"dify classify circuit OPEN for {cooldown}s, "
+                    f"use local LLM directly")
+
+
 def _intent_llm_for_classify(system, content):
     """Route intent classification to Dify or local LLM; auto-fallback.
 
-    owner 2026-12-07：意图分类是纯 LLM 任务，迁到 Dify 后在画布里调提示词、
-    看追踪更方便；本地快捷路径不变，Dify 失败时自动回退原链路。
-    owner 2026-12-12：加连续失败熔断，避免坏后端每条消息白等超时。
+    owner 2026-12-07：Dify 分类，画布里调提示词、看追踪更方便。
+    owner 2026-12-12：失败熔断 + 慢调用熔断 + 8s 超时 + compact 提示词。
+    compact 模式下只发当前请求，稳定提示词留在 Dify 应用里（yaml 已确认存在）。
     """
-    global _DIFY_CLASSIFY_FAILS, _DIFY_CLASSIFY_OPEN_UNTIL
+    global _DIFY_CLASSIFY_FAILS
     backend = str((DIFY_CFG.get("classify_backend") or "local")).lower()
-    threshold = max(1, int(DIFY_CFG.get("classify_fail_threshold", 2)))
-    cooldown = max(30, int(DIFY_CFG.get("classify_fail_cooldown", 600)))
+    timeout = max(3, int(DIFY_CFG.get("classify_timeout_seconds", 8)))
+    slow_after = max(0.01, float(DIFY_CFG.get("classify_slow_seconds", 5)))
+    prompt_mode = str(DIFY_CFG.get("classify_prompt_mode") or "compact").lower()
+    payload = str(content) if prompt_mode == "compact" else f"{system}\n\n{content}"
     if (backend in ("dify", "dify_only") and _dify_enabled()
             and not _dify_classify_tripped()):
+        t0 = time.time()
         try:
             answer = dify_chat(
-                f"{system}\n\n{content}",
+                payload,
                 conversation_id=DIFY_CFG.get("classify_conversation_id", ""),
+                timeout=timeout,
             )
+            elapsed = time.time() - t0
             if answer:
-                _DIFY_CLASSIFY_FAILS = 0
+                if elapsed >= slow_after:
+                    _dify_classify_note_failure(f"slow {elapsed:.1f}s")
+                else:
+                    _DIFY_CLASSIFY_FAILS = 0
                 return answer
             raise RuntimeError("empty answer")
         except Exception as exc:
-            _DIFY_CLASSIFY_FAILS += 1
-            log("WARN", f"dify classify failed ({type(exc).__name__}: {exc}), "
-                        f"fallback local (fails={_DIFY_CLASSIFY_FAILS})")
-            if _DIFY_CLASSIFY_FAILS >= threshold:
-                _DIFY_CLASSIFY_OPEN_UNTIL = time.time() + cooldown
-                log("WARN", f"dify classify circuit OPEN for {cooldown}s, "
-                            f"use local LLM directly")
+            _dify_classify_note_failure(
+                f"failed ({type(exc).__name__}: {str(exc)[:120]})")
     elif _dify_classify_tripped():
         log("DEBUG", "dify classify circuit open, skip to local")
     return intent_llm(
@@ -4483,6 +4634,10 @@ def classify_intent(content):
     owner 2026-12-07: 可通过 dify.classify_backend 切到 Dify 应用，
     提示词完全复用 INTENT_SYSTEM_PROMPT，分类逻辑不变。
     """
+    cache_key = _classify_cache_key(content)
+    cached = _classify_cache_get(cache_key)
+    if cached:
+        return cached
     system = INTENT_SYSTEM_PROMPT
     raw = _intent_llm_for_classify(system, content)
     raw = raw.strip().strip("`")
@@ -4506,6 +4661,7 @@ def classify_intent(content):
         obj["confidence"] = max(0.0, min(1.0, float(obj.get("confidence", 0.9))))
     except (TypeError, ValueError):
         obj["confidence"] = 0.9
+    _classify_cache_put(cache_key, obj)
     return obj
 
 

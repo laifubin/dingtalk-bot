@@ -48,7 +48,7 @@ for text in real_calls:
     check("real_bot_calls", (a.intent or {}).get("type") == "bot_calls",
           repr(text[:30]) + " -> " + str((a.intent or {}).get("type")))
 
-# 3) 端到端：事故原句进入 LLM 分类（chat），不产生 bot_calls
+# 3) 端到端：事故原句本地预分类为 chat（P1 提速），不产生 bot_calls
 orig_ctx = g.build_intent_context
 orig_res = g.resolve_references
 orig_cls = g.classify_intent
@@ -65,7 +65,8 @@ try:
     text = "@小bug @智能小助手2 @biu++ 对于员工劳动合同关系转移这件事怎么看？"
     it, words, low = g.analyse_intent_for_mode(ev, text, msg_id="labor-e2e")
     check("e2e_not_bot_calls", it.get("type") != "bot_calls", it.get("type"))
-    check("e2e_llm_called", len(seen) == 1, f"llm calls={len(seen)}")
+    check("e2e_fast_local_chat", len(seen) == 0,
+          f"llm calls={len(seen)} (P1 local preclassifier should handle it)")
     check("e2e_words", "劳动合同" in words, words)
 finally:
     g.build_intent_context = orig_ctx

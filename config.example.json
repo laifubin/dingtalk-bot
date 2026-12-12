@@ -43,6 +43,15 @@
       ],
       "note": "意图分析专用链：多条消息关联/指代消解用长上下文推理模型；已移除持续报错的 deepseek-v4.1-flash，失败兜底回原 llm.model_chain"
     },
+    "reference_model": {
+      "enabled": true,
+      "model_chain": [
+        "xiaomi/mimo-v2.6-flash-mopd",
+        "google/gemma-3-27b-it",
+        "deepseek/deepseek-chat"
+      ],
+      "note": "指代消解专用链：短上下文补代词优先快模型，失败兜底强模型"
+    },
     "max_tokens": 900,
     "temperature": 0.7,
     "classify_max_tokens": 1200,
@@ -65,6 +74,8 @@
     "confidence_gate": true,
     "confidence_threshold": 0.5,
     "confidence_threshold_chat": 0.35,
+    "context_on_demand": true,
+    "classify_cache_seconds": 300,
     "exclude_bot_messages": true,
     "two_stage": true,
     "intent_words_max_chars": 160,
@@ -534,6 +545,9 @@
     "classify_backend": "dify",
     "classify_fail_threshold": 2,
     "classify_fail_cooldown": 600,
+    "classify_timeout_seconds": 8,
+    "classify_slow_seconds": 5,
+    "classify_prompt_mode": "compact",
     "classify_conversation_id": "",
     "merged_text_workflow": true,
     "merged_text_workflow_note": "已启用 7 模式合并版：低置信度补全、Jenkins 诊断、ERP 源码分析/文档问答统一走 dify.text_analyst 应用。若需回退旧独立应用，改为 false 并确保对应子应用 Key 已配置。",
