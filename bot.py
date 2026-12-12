@@ -13546,13 +13546,13 @@ def main():
         "-f", "ndjson",
     ]
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    creationflags = (subprocess.CREATE_NEW_PROCESS_GROUP
+                     | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
     kwargs = {}
     if os.name == "nt" and dws.lower().endswith(".cmd"):
-        # .CMD files need a shell on Windows
+        # .CMD files need a shell on Windows; CREATE_NO_WINDOW is compatible.
         kwargs["shell"] = True
         cmd = ' '.join(f'"{c}"' for c in cmd)
-        creationflags = 0
     # dws event consume treats stdin EOF as a shutdown signal.  Without an
     # explicit stdin, the listener inherits the host session's stdin, which
     # gets closed when the session ends -> the process stays alive but stops

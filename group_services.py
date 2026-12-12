@@ -227,7 +227,11 @@ def _dws_cmd(args):
     dws = shutil.which("dws") or "dws"
     full = [dws] + list(args)
     if os.name == "nt" and dws.lower().endswith(".cmd"):
-        return " ".join('"' + str(a) + '"' for a in full), {"shell": True}
+        # CREATE_NO_WINDOW works with shell=True; without it the detached
+        # service flashes a console window on every dws call.
+        return (" ".join('"' + str(a) + '"' for a in full),
+                {"shell": True,
+                 "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)})
     return full, {}
 
 
@@ -877,9 +881,9 @@ def _spawn_listener():
         "--events", "message",
         "-f", "ndjson",
     ])
+    # shell=True and creationflags are compatible on Windows.
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    if kwargs:  # .cmd shim uses shell=True, cannot set creationflags
-        creationflags = 0
+    kwargs["creationflags"] = creationflags | kwargs.get("creationflags", 0)
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -889,7 +893,6 @@ def _spawn_listener():
         text=True,
         encoding="utf-8",
         bufsize=1,
-        creationflags=creationflags,
         **kwargs,
     )
     return proc, stderr_file
@@ -910,9 +913,9 @@ def _spawn_recall_listener(cid):
         "--events", "recall",
         "-f", "ndjson",
     ])
+    # shell=True and creationflags are compatible on Windows.
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    if kwargs:  # .cmd shim uses shell=True, cannot set creationflags
-        creationflags = 0
+    kwargs["creationflags"] = creationflags | kwargs.get("creationflags", 0)
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -922,7 +925,6 @@ def _spawn_recall_listener(cid):
         text=True,
         encoding="utf-8",
         bufsize=1,
-        creationflags=creationflags,
         **kwargs,
     )
     return proc, stderr_file

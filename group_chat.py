@@ -108,7 +108,11 @@ def _dws_cmd(args):
     dws = shutil.which("dws") or "dws"
     full = [dws] + list(args)
     if os.name == "nt" and dws.lower().endswith(".cmd"):
-        return " ".join('"' + a + '"' for a in full), {"shell": True}
+        # CREATE_NO_WINDOW works with shell=True; without it the detached
+        # service flashes a console window on every dws call.
+        return (" ".join('"' + a + '"' for a in full),
+                {"shell": True,
+                 "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)})
     return full, {}
 
 
@@ -241,9 +245,9 @@ def main():
     cmd, kwargs = _dws_cmd(
         ["event", "+listen-im", "--kind", "group", "--chat-id", GROUP_ID, "-f", "ndjson"]
     )
+    # shell=True and creationflags are compatible on Windows.
     creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    if kwargs:
-        creationflags = 0
+    kwargs["creationflags"] = creationflags | kwargs.get("creationflags", 0)
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
     # dws event consume treats stdin EOF as a shutdown signal.  Without an
     # explicit stdin, the listener inherits the host session's stdin, which
@@ -252,7 +256,7 @@ def main():
     proc = subprocess.Popen(
         cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=stderr_file,
         text=True, encoding="utf-8", bufsize=1,
-        creationflags=creationflags, **kwargs,
+        **kwargs,
     )
     log("INFO", f"group listener started pid={proc.pid}")
     try:

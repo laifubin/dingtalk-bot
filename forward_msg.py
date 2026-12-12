@@ -360,7 +360,11 @@ def _dws_cmd(args: List[str]) -> Tuple[Any, Dict[str, Any]]:
     dws = shutil.which("dws") or "dws"
     full = [dws] + list(args)
     if os.name == "nt" and str(dws).lower().endswith(".cmd"):
-        return " ".join('"' + str(a) + '"' for a in full), {"shell": True}
+        # CREATE_NO_WINDOW works with shell=True; without it the detached
+        # service flashes a console window on every dws call.
+        return (" ".join('"' + str(a) + '"' for a in full),
+                {"shell": True,
+                 "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)})
     return full, {}
 
 

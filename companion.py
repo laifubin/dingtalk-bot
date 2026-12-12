@@ -192,12 +192,12 @@ def main():
         "-f", "ndjson",
     ]
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
+    creationflags = (subprocess.CREATE_NEW_PROCESS_GROUP
+                     | getattr(subprocess, "CREATE_NO_WINDOW", 0)) if os.name == "nt" else 0
     kwargs = {}
     if os.name == "nt" and dws.lower().endswith(".cmd"):
         kwargs["shell"] = True
         cmd = " ".join('"' + str(c) + '"' for c in cmd)
-        creationflags = 0
     # Keep stdin open: dws event consume treats EOF as a shutdown signal.
     proc = subprocess.Popen(
         cmd,

@@ -28,6 +28,7 @@ import signal
 import subprocess
 import sys
 import threading
+import zlib
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
@@ -136,6 +137,72 @@ def _read_head() -> str:
         return ""
 
 
+def _git_object(oid: str):
+    """Read a loose git object -> (type, content), None if missing/packed."""
+    if not oid or len(oid) < 4:
+        return None
+    path = BASE_DIR / ".git" / "objects" / oid[:2] / oid[2:]
+    try:
+        raw = zlib.decompress(path.read_bytes())
+    except Exception:
+        return None
+    nul = raw.find(b"\0")
+    if nul < 0:
+        return None
+    kind = raw[:nul].decode("ascii", "replace").split(" ", 1)[0]
+    return kind, raw[nul + 1:]
+
+
+def _commit_tree(oid: str):
+    obj = _git_object(oid)
+    if not obj or obj[0] != "commit":
+        return None
+    for line in obj[1].decode("utf-8", "replace").splitlines():
+        if line.startswith("tree "):
+            return line[5:].strip()
+    return None
+
+
+def _tree_paths(tree_oid: str, prefix: str = "", out=None):
+    """Flatten a tree object into {path: blob_oid}; None when unreadable."""
+    obj = _git_object(tree_oid)
+    if not obj or obj[0] != "tree":
+        return None
+    if out is None:
+        out = {}
+    buf, i = obj[1], 0
+    while i < len(buf):
+        sp = buf.find(b" ", i)
+        nul = buf.find(b"\0", sp + 1)
+        if sp < 0 or nul < 0 or nul + 21 > len(buf):
+            return None
+        mode = buf[i:sp].decode("ascii", "replace")
+        name = buf[sp + 1:nul].decode("utf-8", "replace")
+        oid = buf[nul + 1:nul + 21].hex()
+        i = nul + 21
+        path = prefix + name
+        if mode.lstrip("0").startswith("4"):  # 40000 / 040000 -> subtree
+            if _tree_paths(oid, path + "/", out) is None:
+                return None
+        else:
+            out[path] = oid
+    return out
+
+
+def _diff_names(old: str, new: str):
+    """Changed paths between two commits, or None when objects are unreadable.
+
+    Same reason as _read_head(): a detached worker cannot reliably spawn git
+    once it has been running for a while (rc=5), so resolve the commit trees
+    from loose objects instead of calling `git diff`.
+    """
+    a = _tree_paths(_commit_tree(old) or "")
+    b = _tree_paths(_commit_tree(new) or "")
+    if a is None or b is None:
+        return None
+    return sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+
+
 def _load_reload_state() -> Dict[str, Any]:
     try:
         obj = json.loads(RELOAD_STATE.read_text(encoding="utf-8"))
@@ -175,6 +242,7 @@ def _code_reload_loop() -> None:
         _save_reload_state(state)
     log("INFO", f"code reload watcher started poll={interval}s head={last[:8] if last else '?'}")
 
+    diff_fail = 0
     while _running:
         for _ in range(interval):
             if not _running:
@@ -183,8 +251,24 @@ def _code_reload_loop() -> None:
         head = _read_head()
         if not head or head == last:
             continue
-        files = [x for x in _git("diff", "--name-only", f"{last}..{head}").splitlines() if x.strip()]
-        if _needs_chat_reload(files):
+        files = _diff_names(last, head)
+        if files is None:
+            # Loose objects may be packed by `git gc`; fall back to git once.
+            files = [x for x in _git("diff", "--name-only", f"{last}..{head}").splitlines()
+                     if x.strip()] or None
+        if files is None:
+            diff_fail += 1
+            if diff_fail < 3:
+                # Keep `last` unchanged so the next poll retries instead of
+                # silently swallowing this commit forever.
+                continue
+            log("WARN", f"diff unavailable, conservative reload {last[:8]}->{head[:8]}")
+            force_reload = True
+            files = []
+        else:
+            diff_fail = 0
+            force_reload = False
+        if force_reload or _needs_chat_reload(files):
             log("INFO", f"code reload triggered {last[:8]}->{head[:8]} "
                         f"files={','.join(files[:5])}")
             try:
