@@ -3478,11 +3478,13 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
     """LLM call with model failover.  (docstring as above)"""    """LLM call with model failover.
 
     Walks llm.model_chain in config.json order: :free models first, paid
-    models as the fallback. Deterministic failures (auth / empty output)
-    cool a model for model_cooldown_seconds, 429/quota for
-    rate_limit_cooldown_seconds, and transient network errors for
-    transient_cooldown_seconds. If every model happens to be cooling down,
-    the chain tail (a paid model) is forced once instead of failing.
+    models as the fallback. A model is cooled after
+    llm.fail_cooldown_threshold failures (default 1: first failure cools
+    immediately). Deterministic failures (auth / empty output) use
+    model_cooldown_seconds, 429/quota use rate_limit_cooldown_seconds, and
+    transient network errors use transient_cooldown_seconds. If every model
+    happens to be cooling down, the chain tail (a paid model) is forced once
+    instead of failing.
 
     `prefer_chain` (e.g. the dedicated intent-analysis chain) is tried first
     with the same cooldown bookkeeping; on total failure it falls back to the
@@ -3499,7 +3501,9 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
     cooldown = llm.get("model_cooldown_seconds", 3600)
     transient_cooldown = llm.get("transient_cooldown_seconds", 30)
     rate_limit_cooldown = llm.get("rate_limit_cooldown_seconds", 60)
+    fail_threshold = max(1, int(llm.get("fail_cooldown_threshold", 1)))
     failed_until = llm.setdefault("_failed_until", {})
+    failed_counts = llm.setdefault("_failed_counts", {})
     errors = []
     attempted = False
     for model in chain:
@@ -3511,6 +3515,7 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
         try:
             answer = _llm_once(model, messages, max_tokens, temperature)
             failed_until.pop(model, None)
+            failed_counts.pop(model, None)
             if answer and model != llm.get("_last_ok"):
                 log("INFO", f"llm model in use: {model}")
                 llm["_last_ok"] = model
@@ -3522,9 +3527,17 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
                 wait = transient_cooldown
             else:
                 wait = cooldown
-            failed_until[model] = time.time() + wait
+            failed_counts[model] = int(failed_counts.get(model, 0)) + 1
             errors.append(f"{model}: {type(exc).__name__}: {str(exc)[:80]}")
-            log("WARN", f"llm model {model} failed, cooling down {wait}s: {type(exc).__name__}")
+            if failed_counts[model] >= fail_threshold:
+                failed_until[model] = time.time() + wait
+                log("WARN", f"llm model {model} failed "
+                            f"({failed_counts[model]}/{fail_threshold}), "
+                            f"cooling down {wait}s: {type(exc).__name__}")
+            else:
+                log("WARN", f"llm model {model} failed "
+                            f"({failed_counts[model]}/{fail_threshold}), "
+                            f"no cooldown yet: {type(exc).__name__}")
 
     if not attempted and chain:
         fallback = chain[-1]
@@ -3534,6 +3547,7 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
             answer = _llm_once(fallback, messages, max_tokens, temperature)
             if answer and answer.strip():
                 failed_until.pop(fallback, None)
+                failed_counts.pop(fallback, None)
                 if fallback != llm.get("_last_ok"):
                     log("INFO", f"llm model in use: {fallback} (forced fallback)")
                     llm["_last_ok"] = fallback
@@ -3546,7 +3560,9 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
                 wait = transient_cooldown
             else:
                 wait = cooldown
-            failed_until[fallback] = time.time() + wait
+            failed_counts[fallback] = int(failed_counts.get(fallback, 0)) + 1
+            if failed_counts[fallback] >= fail_threshold:
+                failed_until[fallback] = time.time() + wait
             errors.append(f"{fallback}(forced): {type(exc).__name__}: {str(exc)[:80]}")
     raise RuntimeError("all LLM models failed => " + " | ".join(errors))
 

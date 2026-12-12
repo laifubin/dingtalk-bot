@@ -71,6 +71,7 @@ python -u unified_workers.py
 - 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
 - `intent_context.engine_enabled`（默认 true）开启声明式意图引擎：`intent_engine.py` 做分句+整句双通道分析，按 `triggers/vetoes/requires/priority` 仲裁，不再依赖 OR 链顺序；`engine_trace_log=true` 时每次意图日志带 `engine_trace`（命中词、否决、排序）与 `multi_actions`，可用 `grep INTENT_LOG bot.log` 回溯。设为 false 立即回退旧链路。
 - 响应速度相关：`query.style_parallel_cross`（默认 true）让跨群/私聊取样并行执行（原串行会叠加多次 dws 重试）；`query.dws_query_cache_seconds`（默认 45）缓存只读查询成功结果、`query.dws_fail_cache_seconds`（默认 20）在失败后短窗熔断跳过重试。缓存只作用于 `chat +search-msg` 等只读子命令，发消息/转发/事件流不缓存。
+- 回答生成链：`llm.strong_chain` 按实测可用性/延迟排序（xiaomi → gemma → liquid → deepseek-chat），已移除持续报错的 `deepseek/deepseek-v4.1-flash`。`llm.intent_model.model_chain` 是意图分析专用链，失败后回退 `llm.model_chain`。`llm.fail_cooldown_threshold`（默认 1）表示模型失败 1 次即进入冷却：鉴权/空输出按 `model_cooldown_seconds`，限流按 `rate_limit_cooldown_seconds`，网络抖动按 `transient_cooldown_seconds`。
 - `intent_context.lazy_context`（默认 true）：本地意图命中（取名/Jenkins/吐槽/月报等）时不再拉取群聊上下文做指代消解——这些意图只吃当前消息，上下文原本就是白拉；只有走 LLM 分类时才拉，精确度不变。设 false 可恢复旧的「先拉上下文」行为做 A/B 对照。
 - `intent_context.confidence_threshold_chat`（默认 0.35）：普通聊天单独用更低的置信度门控，Dify 对短句闲聊常给 0.4，直接回答比反问体验更好；执行类意图继续使用 `confidence_threshold`（默认 0.5）。
 

@@ -22,27 +22,26 @@
     "api_key": "",
     "model": "baidu/ernie-5.5-flash-preview:free",
     "strong_chain": [
-      "deepseek/deepseek-chat",
-      "xiaomi/mimo-v2.6-flash-mopd",
-      "deepseek/deepseek-v4.1-flash"
-    ],
-    "model_chain": [
-      "baidu/ernie-5.5-flash-preview:free",
-      "liquid/lfm-3-1.7b:free",
-      "nvidia/nemotron-3.5-lightning:free",
-      "deepseek/deepseek-chat",
       "xiaomi/mimo-v2.6-flash-mopd",
       "google/gemma-3-27b-it",
-      "openrouter/auto-code",
-      "tencent/hy4-flash"
+      "liquid/lfm-3-1.7b:free",
+      "deepseek/deepseek-chat"
+    ],
+    "model_chain": [
+      "liquid/lfm-3-1.7b:free",
+      "xiaomi/mimo-v2.6-flash-mopd",
+      "google/gemma-3-27b-it",
+      "deepseek/deepseek-chat",
+      "openrouter/auto-code"
     ],
     "intent_model": {
       "enabled": true,
       "model_chain": [
-        "deepseek/deepseek-v4.1-flash",
-        "deepseek/deepseek-chat"
+        "deepseek/deepseek-chat",
+        "xiaomi/mimo-v2.6-flash-mopd",
+        "google/gemma-3-27b-it"
       ],
-      "note": "意图分析专用链：多条消息关联/指代消解用长上下文强推理模型；失败兜底回原 llm.model_chain"
+      "note": "意图分析专用链：多条消息关联/指代消解用长上下文推理模型；已移除持续报错的 deepseek-v4.1-flash，失败兜底回原 llm.model_chain"
     },
     "max_tokens": 900,
     "temperature": 0.7,
@@ -52,6 +51,7 @@
     "model_cooldown_seconds": 3600,
     "transient_cooldown_seconds": 30,
     "rate_limit_cooldown_seconds": 7200,
+    "fail_cooldown_threshold": 1,
     "request_timeout_seconds": 25
   },
   "intent_context": {
