@@ -42,8 +42,10 @@ SERVICES = [
 if os.name == "nt":
     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     CREATE_FLAGS = 0x00000008 | 0x00000200
+    NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 else:
     CREATE_FLAGS = 0
+    NO_WINDOW_FLAGS = 0
 
 
 def log(msg: str) -> None:
@@ -89,7 +91,8 @@ def alive(pid: int) -> bool:
         proc = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace")
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW_FLAGS)
         return str(pid) in (proc.stdout or "")
     try:
         os.kill(pid, 0)
@@ -101,7 +104,8 @@ def alive(pid: int) -> bool:
 def kill_pid(pid: int) -> None:
     if os.name == "nt":
         subprocess.run(["taskkill", "/PID", str(pid), "/F", "/T"],
-                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       creationflags=NO_WINDOW_FLAGS)
     else:
         import signal
         try:

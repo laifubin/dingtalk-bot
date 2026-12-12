@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 _CATEGORY_ADVICE = {
     "factual": "回答前先核实事实、数据与来源；不确定就直说，不编造具体数字/人名/链接。",
@@ -259,7 +260,8 @@ def _git(repo: Path, args: List[str], check: bool = True) -> subprocess.Complete
     proc = subprocess.run(
         ["git", "-C", str(repo)] + args,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace")
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=NO_WINDOW_FLAGS)
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:2000]
         raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
@@ -279,7 +281,8 @@ def run_tests(repo: Path, commands: List[str]) -> None:
             continue
         proc = subprocess.run(
             parts, cwd=str(repo), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace")
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW_FLAGS)
         if proc.returncode != 0:
             detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-2000:]
             raise RuntimeError(f"test failed: {cmd}\n{detail}")

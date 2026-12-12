@@ -40,8 +40,10 @@ RELOAD_LOG = BASE_DIR / "code_reload.log"
 
 if os.name == "nt":
     CREATE_FLAGS = 0x00000008 | 0x00000200   # DETACHED_PROCESS | NEW_PROCESS_GROUP
+    NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 else:
     CREATE_FLAGS = 0
+    NO_WINDOW_FLAGS = 0
 
 # Files whose changes must be picked up by group/direct processes.  Worker/
 # scanner files do not need a chat-service restart.
@@ -90,10 +92,11 @@ def worker_cfg() -> Dict[str, Any]:
 def _git(*args: str) -> str:
     try:
         proc = subprocess.run(
-            ["git", "-C", str(BASE_DIR)] + list(args),
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace",
-        )
+        ["git", "-C", str(BASE_DIR)] + list(args),
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=NO_WINDOW_FLAGS,
+    )
         return proc.stdout.strip() if proc.returncode == 0 else ""
     except Exception:
         return ""

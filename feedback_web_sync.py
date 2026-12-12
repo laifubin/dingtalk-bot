@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import time
@@ -29,6 +30,7 @@ BASE_DIR = Path(__file__).resolve().parent
 CFG = json.loads((BASE_DIR / "config.json").read_text(encoding="utf-8"))
 WEB = CFG.get("feedback_web") or {}
 LOG_FILE = BASE_DIR / "feedback_web_sync.log"
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 
 PUBLIC_URL = str(WEB.get("public_url", "")).rstrip("/")
 TOKEN = str(WEB.get("token", "") or "")
@@ -98,10 +100,10 @@ def pull() -> int:
     rc = 0
     if scores:
         rc = subprocess.run([sys.executable, str(BASE_DIR / "feedback_web.py"), "--import-scores"],
-                            cwd=str(BASE_DIR)).returncode or rc
+                            cwd=str(BASE_DIR), creationflags=NO_WINDOW_FLAGS).returncode or rc
     if statuses:
         rc = subprocess.run([sys.executable, str(BASE_DIR / "feedback_web.py"), "--import-statuses"],
-                            cwd=str(BASE_DIR)).returncode or rc
+                            cwd=str(BASE_DIR), creationflags=NO_WINDOW_FLAGS).returncode or rc
     return rc
 
 

@@ -33,6 +33,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.json"
+NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
 STATE_FILE = BASE_DIR / "feedback_patch_ctl_state.json"
 CANDIDATES_FILE = BASE_DIR / "feedback_auto_fix_candidates.jsonl"
 
@@ -117,7 +118,8 @@ def _git(args: List[str], check: bool = True) -> subprocess.CompletedProcess:
     proc = subprocess.run(
         ["git", "-C", str(BASE_DIR)] + args,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace")
+        text=True, encoding="utf-8", errors="replace",
+        creationflags=NO_WINDOW_FLAGS)
     if check and proc.returncode != 0:
         detail = (proc.stderr or proc.stdout or "").strip()[:1500]
         raise RuntimeError(f"git {' '.join(args)} failed: {detail}")
@@ -231,7 +233,8 @@ def _run_tests(cfg: Dict[str, Any]) -> Optional[str]:
         proc = subprocess.run(
             parts, cwd=str(BASE_DIR),
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace")
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW_FLAGS)
         if proc.returncode != 0:
             detail = ((proc.stdout or "") + "\n" + (proc.stderr or "")).strip()[-1200:]
             return f"测试失败：{cmd}\n{detail}"
