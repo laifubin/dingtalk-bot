@@ -38,6 +38,11 @@ try:
 except Exception:  # 路由器缺失时降级到声明式引擎/旧 OR 链，机器人不停摆
     _cap_router_mod = None
 
+try:
+    import command_help as _cmd_help
+except Exception:  # 指令清单缺失时只影响 command 能力，不影响其它能力
+    _cmd_help = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 SEEN_PATH = os.path.join(BASE_DIR, "seen.json")
@@ -3802,6 +3807,16 @@ def reference_llm(messages, **kwargs):
 # 前置拦截；intent_engine / local_*_intent 仅在路由失败时应急兜底。
 # ---------------------------------------------------------------------------
 _CAPABILITY_ROUTER = None
+# 指令执行回调：group_services / direct_reply 在导入时注册自己的 handler，
+# bot.py 只需把 command 意图还原成标准指令字符串交给它们，避免重复实现。
+_COMMAND_HANDLERS = []
+
+
+def register_command_handler(fn):
+    """Register a callable(event, command_text) -> bool that executes a slash command."""
+    if fn not in _COMMAND_HANDLERS:
+        _COMMAND_HANDLERS.append(fn)
+    return fn
 
 
 def build_capability_router(force=False):
@@ -3829,6 +3844,7 @@ def build_capability_router(force=False):
         max_tokens=int(CAPABILITY_ROUTER_CFG.get(
             "max_tokens", cfg.get("classify_max_tokens", 1200)) or 1200),
         bot_names=list(_all_bot_names()),
+        command_catalog=(_cmd_help.command_catalog() if _cmd_help else None),
     )
     log("INFO", f"LLM capability router built: "
                 f"{len(_CAPABILITY_ROUTER.allowed_types)} capabilities")
@@ -10844,6 +10860,30 @@ def _process_event_impl(event, seen):
 
     def _dispatch_one(intent, intent_words):
         try:
+            # 大白话转指令：能力路由给出 type=command 后，还原成标准指令
+            # 交给 group_services / direct_reply 注册的既有 handler 执行。
+            # 静默执行：不额外提示识别结果，行为与直接输入斜杠指令一致。
+            if intent.get("type") == "command":
+                cmd_text = str(intent.get("command") or "").strip()
+                args = str(intent.get("command_args") or "").strip()
+                if cmd_text:
+                    full_cmd = (cmd_text + (" " + args if args else "")).strip()
+                    log("INFO", f"nl command converted msg={msg_id}: "
+                                f"{str(content or '')[:60]} -> {full_cmd[:80]}")
+                    for _handler in list(_COMMAND_HANDLERS):
+                        try:
+                            if _handler(event, full_cmd):
+                                return
+                        except Exception as exc:
+                            log("WARN", f"nl command handler failed msg={msg_id}: "
+                                        f"{type(exc).__name__}: {str(exc)[:120]}")
+                    # 没有 handler 认领：不伪装成普通聊天，直接回复未开放提示。
+                    mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                    send_webhook(
+                        f"{mention} 这条指令当前场景还不支持直接执行，"
+                        "请用对应的斜杠指令再发一次～",
+                        at_user_ids=requester_at_ids)
+                    return
             # P0 ERP 项目文档只读查询：技术词触发，全员可用，严禁修改。
             if intent.get("type") == "erp_doc" and handle_erp_doc_query(
                     event, intent.get("keyword") or content, sender, msg_id,

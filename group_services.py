@@ -1051,5 +1051,32 @@ def _listen_once(seen):
         stderr_file.close()
 
 
+# ---------------------------------------------------------------------------
+# 大白话 → 指令：把既有群聊指令 handler 注册给 bot.py 的能力路由执行链。
+# 这样「帮我看看有哪些审批」经 LLM 转成 /审批 后仍走同一套权限校验与业务逻辑，
+# 不需要在 bot.py 里重复实现任何指令。
+# ---------------------------------------------------------------------------
+def _handle_nl_command(event, command_text):
+    """Try registered group slash-command handlers on a normalised command."""
+    handlers = (
+        handle_approval_command,
+        handle_calendar_command,
+        handle_patch_command,
+        handle_dev_request_command,
+        handle_forward_command,
+    )
+    for handler in handlers:
+        try:
+            if handler(event, command_text):
+                return True
+        except Exception as exc:
+            log("ERROR", f"nl command handler {handler.__name__} failed: {exc}")
+            return True   # handler already replied with an error
+    return False
+
+
+g.register_command_handler(_handle_nl_command)
+
+
 if __name__ == "__main__":
     main()

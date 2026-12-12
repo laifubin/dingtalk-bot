@@ -289,6 +289,36 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "examples": ["帮我画一只在窗台打盹的猫", "根据这份名单做一张花名海报"],
     },
     {
+        "type": "command",
+        "description": "管理/配置类操作：OA 审批、反馈补丁合并推送回滚、开发需求队列、消息转发、群聊/私聊/陪聊服务开关、请假、未读消息查询。这类操作有严格的固定指令格式，LLM 必须把大白话转成清单里已有的标准指令。",
+        "when_to_use": [
+            "用户要查看或处理 OA 审批待办、同意/驳回某条审批",
+            "用户要列出/查看/合并/推送/回滚反馈补丁",
+            "用户要提交/查询开发需求",
+            "用户要把消息转发给某人或某群",
+            "用户要开启或关闭代聊、陪聊、私聊自动回复等服务",
+            "用户要在私聊里请假，或查询某人的私聊/群聊未读消息",
+        ],
+        "when_not_to_use": [
+            "用户只是查询日程、个人信息、群聊记录、文档或ERP源码——这些有各自独立能力",
+            "用户只是闲聊、吐槽、取名、看图或普通问答",
+            "用户要触发 Jenkins 构建或用自然语言提问",
+        ],
+        "slots": {
+            "command": {"type": "string", "description": "标准指令原文，必须来自【指令清单】中的 command 或 aliases，例如 /审批、/补丁详情 1、/需求 修复登录"},
+            "command_args": {"type": "string", "description": "指令后面的参数，没有则留空"},
+        },
+        "examples": [
+            "看看有哪些审批要我处理 → /审批",
+            "把第1个补丁合并进去 → /合并 1",
+            "记个需求：给构建加耗时统计 → /需求 给构建加耗时统计",
+        ],
+        "counterexamples": [
+            "明天有什么会议 → calendar（不是 /日程）",
+            "触发一下开发构建 → jenkins",
+        ],
+    },
+    {
         "type": "at",
         "description": "让机器人在群里 @ 指定的人。",
         "when_to_use": ["用户明确要求机器人 @ 某些人"],
@@ -344,7 +374,8 @@ class CapabilityRouter:
                  min_confidence: float = 0.0,
                  retries: int = 1,
                  max_tokens: int = 900,
-                 bot_names: Optional[List[str]] = None):
+                 bot_names: Optional[List[str]] = None,
+                 command_catalog: Optional[List[Dict[str, Any]]] = None):
         self.llm_call = llm_call
         self.capabilities = list(capabilities or CAPABILITY_SPECS)
         self.cache_seconds = max(0, int(cache_seconds or 0))
@@ -352,6 +383,7 @@ class CapabilityRouter:
         self.retries = max(0, int(retries or 0))
         self.max_tokens = max(200, int(max_tokens or 900))
         self.bot_names = [str(x).strip().lstrip("@") for x in (bot_names or []) if str(x).strip()]
+        self.command_catalog = list(command_catalog or [])
         self._cache: Dict[str, tuple] = {}
         self._by_type = {str(c.get("type") or ""): c for c in self.capabilities}
 
@@ -382,6 +414,16 @@ class CapabilityRouter:
             "只有一个动作时直接输出单个能力对象，不要包 intents。\n"
             f"【能力清单】\n{manifest}\n"
         )
+        if self.command_catalog:
+            catalog = json.dumps(self.command_catalog, ensure_ascii=False, indent=2)
+            system += (
+                "\n【指令清单·仅 type=command 时使用】\n"
+                "command 字段必须原样取自下面清单里的 command 或 aliases，"
+                "不要凭空编造指令名；参数放进 command_args，不要塞进 command：\n"
+                f"{catalog}\n"
+                "- 只转换语义明确的管理/配置请求；拿不准是普通能力还是指令时，选普通能力。\n"
+                "- 「/日程」查询走 calendar 能力，「/构建」触发走 jenkins 能力，不要转成 command。\n"
+            )
         user = (
             f"【场景】{mode or '@助手'}\n"
             f"【当前请求】\n{text}\n"

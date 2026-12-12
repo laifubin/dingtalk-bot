@@ -356,3 +356,23 @@ def match_help(content: str) -> Optional[str]:
 
 def is_help_request(content: str) -> bool:
     return match_help(content) is not None
+
+
+def command_catalog() -> List[Dict[str, Any]]:
+    """Public, serialisable catalogue for the LLM command router.
+
+    Returns one compact entry per supported command (including aliases and
+    the same usage/examples already used for ``/帮助``), so the natural-language
+    → command conversion reads the SAME source of truth as the help text.
+    """
+    out = []
+    for spec in _SPECS:
+        out.append({
+            "command": str(spec.get("cmd") or ""),
+            "aliases": [str(a) for a in (spec.get("aliases") or [])],
+            "title": str(spec.get("title") or ""),
+            "usage": str(spec.get("usage") or ""),
+            "examples": [str(e) for e in (spec.get("examples") or [])],
+            "note": str(spec.get("note") or ""),
+        })
+    return out
