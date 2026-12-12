@@ -10366,8 +10366,13 @@ def local_roast_intent(content):
     }
 
 
-def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_ids):
-    """Deterministic 'src>dst [build]' handler.  True = event fully handled."""
+def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_ids,
+                                  parsed_intent=None):
+    """Deterministic 'src>dst [build]' handler.  True = event fully handled.
+
+    `parsed_intent` carries LLM-extracted notify slots for the spoken form;
+    it goes through the SAME admin gate in resolve_build_notify_targets.
+    """
     if not (MERGE_CFG.get("enabled", True)
             and (MERGE_CFG.get("allow_all_members", True) or is_query_allowed(event))):
         return False
@@ -10375,7 +10380,7 @@ def handle_branch_merge_fast_path(event, content, sender, msg_id, requester_at_i
     if not pairs:
         return False
     notify_group, notify_names, notify_message = resolve_build_notify_targets(
-        {}, content, event, sender)
+        parsed_intent or {}, content, event, sender)
     build_job_override = merge_build_job_from_command(content)
     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
     sources = list(dict.fromkeys(src for src, _, _ in pairs))
@@ -10860,6 +10865,40 @@ def _process_event_impl(event, seen):
 
     def _dispatch_one(intent, intent_words):
         try:
+            # 分支合并（LLM 能力路由识别的大白话版本）：把结构化槽位还原成
+            # 规范化 "src1、src2>dst1、dst2 构建" 语法，复用既有合并/构建/
+            # 通知 handler，保证与直接输指令的行为完全一致。
+            if intent.get("type") == "branch_merge":
+                sources = [str(x).strip() for x in (intent.get("source_branches") or [])
+                           if str(x).strip()]
+                targets = [str(x).strip() for x in (intent.get("target_branches") or [])
+                           if str(x).strip()]
+                if not sources or not targets:
+                    # 槽位缺失时退回原始内容，让既有口语解析器再试一次。
+                    sources, targets = [], []
+                if sources and targets:
+                    want_build = str(intent.get("build_after") or "").strip().lower() in (
+                        "yes", "true", "1", "是", "要", "构建")
+                    canonical = "、".join(sources) + ">" + "、".join(targets)
+                    if want_build:
+                        canonical += " 构建"
+                    parsed_intent = {
+                        "notify_names": intent.get("notify_names") or [],
+                        "notify_message": intent.get("notify_message") or "",
+                    }
+                    log("INFO", f"nl branch merge msg={msg_id}: "
+                                f"{str(content or '')[:60]} -> {canonical[:100]}")
+                    if handle_branch_merge_fast_path(
+                            event, canonical, sender, msg_id, requester_at_ids,
+                            parsed_intent=parsed_intent):
+                        return
+                # 解析失败不伪装成聊天，提示用户用标准语法重试。
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                send_webhook(
+                    f"{mention} 没太确定要合并哪些分支，按「源分支>目标分支 构建」"
+                    "再说一次我就立刻执行～",
+                    at_user_ids=requester_at_ids)
+                return
             # 大白话转指令：能力路由给出 type=command 后，还原成标准指令
             # 交给 group_services / direct_reply 注册的既有 handler 执行。
             # 静默执行：不额外提示识别结果，行为与直接输入斜杠指令一致。

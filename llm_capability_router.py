@@ -289,6 +289,33 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "examples": ["帮我画一只在窗台打盹的猫", "根据这份名单做一张花名海报"],
     },
     {
+        "type": "branch_merge",
+        "description": "把一个分支合并到另一个或多个分支，通常还要求合并后触发构建并在成功时通知某人。这是代码分支的 git 合并，不是文档/文件合并。",
+        "when_to_use": [
+            "用户说把某分支合并/合入/合到另一个分支，可能一次指定多个目标分支",
+            "用户说合并后构建/然后构建/顺便触发构建",
+            "用户附带构建成功后通知某人并转达一句话",
+        ],
+        "when_not_to_use": [
+            "用户只是查构建状态或单纯触发构建——用 jenkins 能力",
+            "用户说的是文档、数据或消息的合并",
+        ],
+        "slots": {
+            "source_branches": {"type": "array", "items": {"type": "string"}, "description": "要被合并出去的源分支名数组"},
+            "target_branches": {"type": "array", "items": {"type": "string"}, "description": "合并到的目标分支名数组"},
+            "build_after": {"type": "string", "description": "是否合并后构建：yes/no"},
+            "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建成功后要通知的人名"},
+            "notify_message": {"type": "string", "description": "构建成功后转达给这些人的话"},
+        },
+        "examples": [
+            "把 lfb-purchase 合并到 dev 和 test，然后构建，成功后告诉张三：都改好了",
+            "feature-a>dev 构建",
+        ],
+        "counterexamples": [
+            "查一下 dev 构建状态 → jenkins",
+        ],
+    },
+    {
         "type": "command",
         "description": "管理/配置类操作：OA 审批、反馈补丁合并推送回滚、开发需求队列、消息转发、群聊/私聊/陪聊服务开关、请假、未读消息查询。这类操作有严格的固定指令格式，LLM 必须把大白话转成清单里已有的标准指令。",
         "when_to_use": [
@@ -423,6 +450,9 @@ class CapabilityRouter:
                 f"{catalog}\n"
                 "- 只转换语义明确的管理/配置请求；拿不准是普通能力还是指令时，选普通能力。\n"
                 "- 「/日程」查询走 calendar 能力，「/构建」触发走 jenkins 能力，不要转成 command。\n"
+            "- 只要请求里含有『把某分支合并到某分支』这类代码分支合并动作，无论后面是否还要求构建或通知，"
+            "都必须整体选 branch_merge 并填好源/目标分支，不要只选 jenkins 而漏掉合并动作；"
+            "单纯查构建状态或只触发构建才选 jenkins。\n"
             )
         user = (
             f"【场景】{mode or '@助手'}\n"
