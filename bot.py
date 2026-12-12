@@ -4493,6 +4493,7 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             "route_source": route_source,
             "engine_trace": engine_trace[:400],
             "multi_actions": analysis.multi if analysis else False,
+            "multi_intents": [i.get("type") for i in (intent.get("_multi_intents") or [])],
             "intent_stage_ms": {k: int(v) for k, v in _stage.items()},
         }, ensure_ascii=False))
         _append_intent_log_file(
@@ -10822,7 +10823,10 @@ def _process_event_impl(event, seen):
         return
     log("INFO", f"intent words msg={msg_id}: {intent_words[:80]}")
 
-    if isinstance(event.get("quoted_message") or event.get("quotedMessage"), dict):
+    # 多意图时每个子请求已有自己的 intent_words，引用只按主意图回答会漏答，
+    # 因此跳过引用直通，交给下面的多意图分发逐条执行。
+    if (isinstance(event.get("quoted_message") or event.get("quotedMessage"), dict)
+            and not intent.get("_multi_intents")):
         quoted_type = intent.get("type")
         use_quote = (quoted_type not in _ACTION_INTENTS) or is_reference_question(content)
         if use_quote:
@@ -10838,559 +10842,573 @@ def _process_event_impl(event, seen):
             except Exception as exc:
                 log("ERROR", f"quoted reply failed for msg={msg_id}: {type(exc).__name__}: {exc}")
 
-    try:
-        # P0 ERP 项目文档只读查询：技术词触发，全员可用，严禁修改。
-        if intent.get("type") == "erp_doc" and handle_erp_doc_query(
-                event, intent.get("keyword") or content, sender, msg_id,
-                requester_at_ids):
-            return
-        # owner 2026-12-08：『有人叫你做什么』= 别人 @ 机器人下的指令，
-        # 按时间统计归纳，不再走 query 的 sender_query（方向反）或公网兜底。
-        if intent.get("type") == "bot_calls":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not is_group_member_allowed(event):
-                send_webhook(
-                    f"{mention} 抱歉，查询群聊记录属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids)
+    def _dispatch_one(intent, intent_words):
+        try:
+            # P0 ERP 项目文档只读查询：技术词触发，全员可用，严禁修改。
+            if intent.get("type") == "erp_doc" and handle_erp_doc_query(
+                    event, intent.get("keyword") or content, sender, msg_id,
+                    requester_at_ids):
                 return
-            try:
-                calls, total = query_bot_calls(intent)
-            except Exception as exc:
-                log("WARN", f"query_bot_calls failed msg={msg_id}: "
-                            f"{type(exc).__name__}: {exc}")
-                calls, total = [], 0
-            if not calls:
-                send_webhook(
-                    f"{mention} 翻了下最近 {intent.get('days', 7)} 天群聊，"
-                    "没找到别人 @ 我下的指令，可能那段时间没人派活给我～",
-                    at_user_ids=requester_at_ids)
-                log("INFO", f"bot_calls 0-hit msg={msg_id}")
-                return
-            answer = summarize_bot_calls(
-                intent.get("intent_words") or content, calls, total,
-                intent.get("days", 7))
-            if not answer:
-                raise RuntimeError("empty bot_calls answer")
-            send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
-            log("INFO", f"bot_calls replied msg={msg_id}: total={total} "
-                        f"{answer[:160]}")
-            return
-        if intent.get("type") == "calendar":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            import org_calendar as cal
-            allowed = (is_group_member_allowed(event) if cal.ALLOW_ALL_MEMBERS
-                       else is_query_allowed(event))
-            if not allowed:
-                send_webhook(
-                    f"{mention} 抱歉，查询日程属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids)
-                return
-            try:
-                text = cal.answer(intent.get("query") or content)
-                send_webhook(f"{mention} {text}", at_user_ids=requester_at_ids)
-                log("INFO", f"calendar replied msg={msg_id}: {text[:120]}")
-            except Exception as exc:
-                log("ERROR", f"calendar query failed msg={msg_id}: "
-                             f"{type(exc).__name__}: {exc}")
-                send_webhook(
-                    f"{mention} 查询日程失败：{_safe_public_reason(exc) or '请稍后重试'}",
-                    at_user_ids=requester_at_ids)
-            return
-        if intent.get("type") == "query":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not is_group_member_allowed(event):
-                log("INFO", f"query denied for sender={sender}")
-                send_webhook(
-                    f"{mention} 抱歉，查询组织内消息/文件属于受限功能，目前仅对管理员开放。普通聊天我随时可以陪你。",
-                    at_user_ids=requester_at_ids,
-                )
-                return
-            kind = intent.get("kind", "message")
-            log("INFO", f"query allowed kind={kind} intent={json.dumps(intent, ensure_ascii=False)[:200]}")
-            if kind == "file":
-                keyword = resolve_action_keyword(intent.get("keyword"), event) or "文档"
-                search_intent = dict(intent, keyword=keyword)
-                results, total = query_files(search_intent)
-                # File queries must include clickable links, not just names.
-                link_rows = [
-                    {"name": r.get("name") or "未命名", "url": r["url"]}
-                    for r in results if r.get("url")
-                ]
-                md_text = f"{mention} " + format_doc_links(link_rows, keyword)
-                if total and len(results) < total:
-                    md_text += f"\n\n> 共命中 {total} 条，这里展示前 {len(results)} 条"
-                send_webhook_markdown(
-                    md_text, title=f"文档：{keyword[:40]}", at_user_ids=requester_at_ids
-                )
-                log("INFO", f"query file replied msg={msg_id}: {len(link_rows)} links")
-                return
-            # 总结类问题取更多样本（默认 20 条对『总结今天发言』偏少）
-            _summarizing = bool(re.search(
-                r"总结|归纳|概括|小结|梳理|要点|重点|并总|汇总",
-                f"{intent.get('intent_words') or ''} {content}"))
-            results, total = query_messages(
-                intent, max_items=60 if _summarizing else None)
-            # 组织内消息 0 命中 -> 网上查阅兜底（owner 2026-12-03）。
-            if kind == "message" and total == 0 and not results:
-                web_answer = message_query_web_fallback(
-                    content, intent, sender, msg_id=msg_id)
-                if web_answer:
-                    send_webhook(f"{mention} {web_answer}", at_user_ids=requester_at_ids)
-                    log("INFO", f"query web fallback replied msg={msg_id}: "
-                                f"{web_answer[:160]}")
-                    return
-            # owner 2026-12-04：用分类器补全的 intent_words（如『…并总结』）
-            # 而非被截断的原文（『…并总』）判断是否走总结归纳模式。
-            answer = summarize_query(
-                intent.get("intent_words") or content, results, total, kind)
-            if not answer:
-                raise RuntimeError("empty LLM answer")
-            send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
-            log("INFO", f"replied msg={msg_id}: {answer[:160]}")
-        elif intent.get("type") == "send_doc":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not is_group_member_allowed(event):
-                send_webhook(
-                    f"{mention} 转发组织内文档属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids,
-                )
-                log("INFO", f"send_doc denied for sender={sender}")
-                return
-            keyword = resolve_action_keyword(intent.get("keyword"), event) or "文档"
-            log("INFO", f"send_doc request msg={msg_id} keyword={keyword}")
-            docs = search_doc_links(keyword, limit=CFG["query"].get("max_files", 5))
-            # Only exact-name hits when they exist: loose partial matches used
-            # to make the bot "send the wrong document" (see 16:23 feedback).
-            core = re.sub(r"(文档|资料|文件|一份)$", "", keyword).strip() or keyword
-            exact = [d for d in docs if core in (d.get("name") or "")]
-            if exact:
-                docs = exact
-            md_text = f"{mention} {format_doc_links(docs, keyword)}"
-            send_webhook_markdown(
-                md_text,
-                title=f"文档链接：{keyword[:40]}",
-                at_user_ids=requester_at_ids,
-            )
-            log("INFO", f"send_doc replied msg={msg_id}: {len(docs)} docs")
-        elif intent.get("type") == "read_doc":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not is_group_member_allowed(event):
-                send_webhook(
-                    f"{mention} 读取组织内文档内容属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids,
-                )
-                log("INFO", f"read_doc denied for sender={sender}")
-                return
-            keyword = resolve_action_keyword(intent.get("keyword"), event) or "文档"
-            question = (intent.get("question") or "").strip() or "文档里写了什么？"
-            log("INFO", f"read_doc request msg={msg_id} keyword={keyword} q={question[:80]}")
-            docs = search_doc_links(keyword, limit=3)
-            if not docs:
-                send_webhook(
-                    f"{mention} 没找到「{keyword}」这份文档，换个关键词试试？",
-                    at_user_ids=requester_at_ids,
-                )
-                return
-            # Prefer the exact-name match; fall back to the top result.
-            target = next(
-                (d for d in docs if keyword in d.get("name", "")),
-                docs[0],
-            )
-            answer, rerr = read_doc_answer(target["url"], question, target["name"])
-            if rerr or not answer:
-                send_webhook(
-                    f"{mention} 读取文档内容失败：{rerr or '未知错误'}；链接：{target['url']}",
-                    at_user_ids=requester_at_ids,
-                )
-                return
-            md_text = (
-                f"{mention} **{target['name']}**\n\n{answer}\n\n"
-                f"> 文档链接：[{target['name']}]({target['url']})"
-            )
-            send_webhook_markdown(
-                md_text, title=f"文档解读：{target['name'][:40]}", at_user_ids=requester_at_ids
-            )
-            log("INFO", f"read_doc replied msg={msg_id}: {answer[:120]}")
-        elif intent.get("type") == "at":
-            # Let the admin ask the bot to really @ specific people or @all.
-            self_mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not (at_cfg.get("specified_person_admins_only", True) and is_query_allowed(event)):
-                send_webhook(
-                    f"{self_mention} @指定的人属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids,
-                )
-                log("INFO", f"at request denied for sender={sender}")
-                return
-            if wants_at_all(content, intent):
-                # @全体：正文必须经 LLM 润色，不原话转发；text 消息才能真的
-                # 提醒到群里每个人。任何环节失败都要兜底发出，绝不静默。
-                notice, ok = compose_at_all_broadcast(sender, content, intent_words)
-                if not ok:
-                    notice = at_all_notice(content) or intent_words or "各位注意啦，请查收这条群通知～"
-                broadcast = f"📢 群通知：{notice}"
-                try:
-                    send_webhook_at_all(broadcast)
-                except Exception as exc:
-                    # @all 不能因为发送异常而变成"不回复"：降级为普通发送。
-                    log("WARN", f"@all send failed, fallback to plain webhook: {exc}")
-                    try:
-                        send_webhook(broadcast, at_user_ids=requester_at_ids)
-                    except Exception as exc2:
-                        log("ERROR", f"@all fallback send failed: {exc2}")
-                log("INFO", f"@all broadcast for {sender} msg={msg_id} llm={ok}")
-                return
-            names = extract_at_names(content, intent)
-            at_ids = []
-            shown = []
-            for nm in names:
-                uid = resolve_user_id_by_name(nm)
-                if uid:
-                    at_ids.append(uid)
-                    shown.append((uid, nm))  # @userId renders as highlighted @
-                else:
-                    log("WARN", f"at target '{nm}' not resolved, skipped")
-            if not at_ids:
-                send_webhook(
-                    f"{self_mention} 没找到要@的人，请确认姓名是否准确。",
-                    at_user_ids=requester_at_ids,
-                )
-                return
-            targets = " ".join(at_mention(uid, nm) for uid, nm in shown)
-            send_webhook(
-                f"{self_mention} 已帮你@：{targets}",
-                at_user_ids=at_ids + requester_at_ids,
-            )
-            log("INFO", f"@'ed {len(at_ids)} people for {sender}: {at_ids}")
-        elif intent.get("type") == "image":
-            handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
-                                intent_words=intent_words, content=content)
-        elif intent.get("type") == "text2image":
-            handle_text2image_intent(intent, event, sender, requester_at_ids, msg_id,
-                                     intent_words=intent_words, content=content)
-        elif intent.get("type") == "dify_knowledge":
-            handle_dify_knowledge(intent, event, sender, requester_at_ids, msg_id)
-        elif intent.get("type") == "jenkins":
-            handle_jenkins_intent(intent, event, sender, requester_at_ids,
-                                  msg_id, content)
-        elif intent.get("type") == "monthly_report":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            person = clean_person_name(str(intent.get("person") or "")).strip()
-            if not person or person in ("我", "我的", "本人", "自己"):
-                person = sender
-            year = int(intent.get("year") or 0)
-            month = int(intent.get("month") or 0)
-            # Time words in the request (今天/本周/上月/具体日期…) override the
-            # default "last month"; explicit 2026年11月 still wins via year/month.
-            since = until = ""
-            label = ""
-            if not month:
-                # An explicit "11月"/"2026年11月" was already captured by the
-                # classifier; only resolve free-form words when no month given.
-                since, until, label, resolved = parse_report_period(content)
-                if not resolved:
-                    t = time.localtime()
-                    if t.tm_mon == 1:
-                        year = year or (t.tm_year - 1)
-                        month = 12
-                    else:
-                        year = year or t.tm_year
-                        month = t.tm_mon - 1
-            if not year:
-                year = time.localtime().tm_year
-            if not month:
-                month = time.localtime().tm_mon
-            try:
-                text, count = build_monthly_report(person, year, month,
-                                                   since=since, until=until,
-                                                   label=label)
-                if count == 0:
-                    send_webhook(f"{mention} {text}", at_user_ids=requester_at_ids)
-                else:
-                    send_webhook_markdown(
-                        f"{mention}\n\n{text}",
-                        title=f"{person} {label or f'{year}年{month}月'}工作统计",
-                        at_user_ids=requester_at_ids,
-                    )
-                log("INFO", f"monthly report sent msg={msg_id} person={person} "
-                            f"period={label or f'{year}-{month}'} commits={count}")
-            except ValueError as exc:
-                send_webhook(f"{mention} {exc}", at_user_ids=requester_at_ids)
-            except Exception as exc:
-                log("ERROR", f"monthly report failed msg={msg_id}: "
-                             f"{type(exc).__name__}: {exc}")
-                send_webhook(f"{mention} {_safe_public_reason(exc) or '月报生成失败，请稍后再试'}",
-                             at_user_ids=requester_at_ids)
-        elif intent.get("type") == "personal_info":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            persons = extract_person_list(intent, event)
-            question = (intent.get("question") or "").strip() or "个人信息"
-            if not persons:
-                # owner 2026-12-04：『我想请假的话，工作交接人可以是哪些人』
-                # 这类问题没有显式人名——默认查提问人自己（交接候选按其
-                # 职位计算），不再反问打断。
-                if re.search(
-                        r"工作交接|交接人|谁来接|谁能接|接手|同职位|相同职位|"
-                        r"职位一样|职位相同|顶班|替班", question):
-                    persons = [sender]
-                    question = f"{question}（按 {sender} 的职位找交接候选）"
-                else:
+            # owner 2026-12-08：『有人叫你做什么』= 别人 @ 机器人下的指令，
+            # 按时间统计归纳，不再走 query 的 sender_query（方向反）或公网兜底。
+            if intent.get("type") == "bot_calls":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not is_group_member_allowed(event):
                     send_webhook(
-                        f"{mention} 请告诉我要查谁的信息（人名，或者『前端组』这类部门名都行）～",
+                        f"{mention} 抱歉，查询群聊记录属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids)
+                    return
+                try:
+                    calls, total = query_bot_calls(intent)
+                except Exception as exc:
+                    log("WARN", f"query_bot_calls failed msg={msg_id}: "
+                                f"{type(exc).__name__}: {exc}")
+                    calls, total = [], 0
+                if not calls:
+                    send_webhook(
+                        f"{mention} 翻了下最近 {intent.get('days', 7)} 天群聊，"
+                        "没找到别人 @ 我下的指令，可能那段时间没人派活给我～",
+                        at_user_ids=requester_at_ids)
+                    log("INFO", f"bot_calls 0-hit msg={msg_id}")
+                    return
+                answer = summarize_bot_calls(
+                    intent.get("intent_words") or content, calls, total,
+                    intent.get("days", 7))
+                if not answer:
+                    raise RuntimeError("empty bot_calls answer")
+                send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
+                log("INFO", f"bot_calls replied msg={msg_id}: total={total} "
+                            f"{answer[:160]}")
+                return
+            if intent.get("type") == "calendar":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                import org_calendar as cal
+                allowed = (is_group_member_allowed(event) if cal.ALLOW_ALL_MEMBERS
+                           else is_query_allowed(event))
+                if not allowed:
+                    send_webhook(
+                        f"{mention} 抱歉，查询日程属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids)
+                    return
+                try:
+                    text = cal.answer(intent.get("query") or content)
+                    send_webhook(f"{mention} {text}", at_user_ids=requester_at_ids)
+                    log("INFO", f"calendar replied msg={msg_id}: {text[:120]}")
+                except Exception as exc:
+                    log("ERROR", f"calendar query failed msg={msg_id}: "
+                                 f"{type(exc).__name__}: {exc}")
+                    send_webhook(
+                        f"{mention} 查询日程失败：{_safe_public_reason(exc) or '请稍后重试'}",
+                        at_user_ids=requester_at_ids)
+                return
+            if intent.get("type") == "query":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not is_group_member_allowed(event):
+                    log("INFO", f"query denied for sender={sender}")
+                    send_webhook(
+                        f"{mention} 抱歉，查询组织内消息/文件属于受限功能，目前仅对管理员开放。普通聊天我随时可以陪你。",
                         at_user_ids=requester_at_ids,
                     )
                     return
-            log("INFO", f"personal_info request msg={msg_id} persons={persons} q={question[:60]}")
-            # owner 2026-12-03 修复「我们部门的UI设计师叫什么名字」查不到：
-            # 指代词 person 由 build_person_answer_md 内部替换为职位词（见其
-            # 开头逻辑）；此处仅做批量去重保护。
-            placeholder_re = re.compile(r"^(我们|我|咱们)(部门|组|团队|公司)$")
-            if any(placeholder_re.match(str(p).strip()) for p in persons):
-                title_guess = _extract_title_from_question(question)
-                if title_guess and title_guess not in persons:
-                    persons = [p for p in persons
-                               if not placeholder_re.match(str(p).strip())]
-                    persons.append(title_guess)
-                    log("INFO", f"personal_info placeholder replaced msg={msg_id} "
-                                f"title={title_guess}")
-
-            sections, sources = [], []
-            for one_person in persons:
-                md, src = build_person_answer_md(one_person, question, event, msg_id)
-                sections.append(md)
-                sources.append(src)
-            if all(s == "none" for s in sources):
-                title_guess = _extract_title_from_question(question)
-                if title_guess and title_guess not in persons:
-                    log("INFO", f"personal_info title fallback msg={msg_id} "
-                                f"title={title_guess}")
-                    md, src = build_person_answer_md(title_guess, question,
-                                                     event, msg_id)
-                    if src == "org":
-                        sections, sources = [md], [src]
-            if all(s in ("none", "denied") for s in sources):
-                send_webhook(
-                    f"{mention} 「{'、'.join(persons)}」在组织通讯录和公开网络里都没查到可靠信息，"
-                    "换个姓名或说得更具体些～",
+                kind = intent.get("kind", "message")
+                log("INFO", f"query allowed kind={kind} intent={json.dumps(intent, ensure_ascii=False)[:200]}")
+                if kind == "file":
+                    keyword = resolve_action_keyword(intent.get("keyword"), event) or "文档"
+                    search_intent = dict(intent, keyword=keyword)
+                    results, total = query_files(search_intent)
+                    # File queries must include clickable links, not just names.
+                    link_rows = [
+                        {"name": r.get("name") or "未命名", "url": r["url"]}
+                        for r in results if r.get("url")
+                    ]
+                    md_text = f"{mention} " + format_doc_links(link_rows, keyword)
+                    if total and len(results) < total:
+                        md_text += f"\n\n> 共命中 {total} 条，这里展示前 {len(results)} 条"
+                    send_webhook_markdown(
+                        md_text, title=f"文档：{keyword[:40]}", at_user_ids=requester_at_ids
+                    )
+                    log("INFO", f"query file replied msg={msg_id}: {len(link_rows)} links")
+                    return
+                # 总结类问题取更多样本（默认 20 条对『总结今天发言』偏少）
+                _summarizing = bool(re.search(
+                    r"总结|归纳|概括|小结|梳理|要点|重点|并总|汇总",
+                    f"{intent.get('intent_words') or ''} {content}"))
+                results, total = query_messages(
+                    intent, max_items=60 if _summarizing else None)
+                # 组织内消息 0 命中 -> 网上查阅兜底（owner 2026-12-03）。
+                if kind == "message" and total == 0 and not results:
+                    web_answer = message_query_web_fallback(
+                        content, intent, sender, msg_id=msg_id)
+                    if web_answer:
+                        send_webhook(f"{mention} {web_answer}", at_user_ids=requester_at_ids)
+                        log("INFO", f"query web fallback replied msg={msg_id}: "
+                                    f"{web_answer[:160]}")
+                        return
+                # owner 2026-12-04：用分类器补全的 intent_words（如『…并总结』）
+                # 而非被截断的原文（『…并总』）判断是否走总结归纳模式。
+                answer = summarize_query(
+                    intent.get("intent_words") or content, results, total, kind)
+                if not answer:
+                    raise RuntimeError("empty LLM answer")
+                send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
+                log("INFO", f"replied msg={msg_id}: {answer[:160]}")
+            elif intent.get("type") == "send_doc":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not is_group_member_allowed(event):
+                    send_webhook(
+                        f"{mention} 转发组织内文档属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"send_doc denied for sender={sender}")
+                    return
+                keyword = resolve_action_keyword(intent.get("keyword"), event) or "文档"
+                log("INFO", f"send_doc request msg={msg_id} keyword={keyword}")
+                docs = search_doc_links(keyword, limit=CFG["query"].get("max_files", 5))
+                # Only exact-name hits when they exist: loose partial matches used
+                # to make the bot "send the wrong document" (see 16:23 feedback).
+                core = re.sub(r"(文档|资料|文件|一份)$", "", keyword).strip() or keyword
+                exact = [d for d in docs if core in (d.get("name") or "")]
+                if exact:
+                    docs = exact
+                md_text = f"{mention} {format_doc_links(docs, keyword)}"
+                send_webhook_markdown(
+                    md_text,
+                    title=f"文档链接：{keyword[:40]}",
                     at_user_ids=requester_at_ids,
                 )
-                log("INFO", f"personal_info all sources empty msg={msg_id}")
-                return
-            if len(persons) == 1:
-                md_text = f"{mention} " + sections[0]
-            else:
+                log("INFO", f"send_doc replied msg={msg_id}: {len(docs)} docs")
+            elif intent.get("type") == "read_doc":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not is_group_member_allowed(event):
+                    send_webhook(
+                        f"{mention} 读取组织内文档内容属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"read_doc denied for sender={sender}")
+                    return
+                keyword = resolve_action_keyword(intent.get("keyword"), event) or "文档"
+                question = (intent.get("question") or "").strip() or "文档里写了什么？"
+                log("INFO", f"read_doc request msg={msg_id} keyword={keyword} q={question[:80]}")
+                docs = search_doc_links(keyword, limit=3)
+                if not docs:
+                    send_webhook(
+                        f"{mention} 没找到「{keyword}」这份文档，换个关键词试试？",
+                        at_user_ids=requester_at_ids,
+                    )
+                    return
+                # Prefer the exact-name match; fall back to the top result.
+                target = next(
+                    (d for d in docs if keyword in d.get("name", "")),
+                    docs[0],
+                )
+                answer, rerr = read_doc_answer(target["url"], question, target["name"])
+                if rerr or not answer:
+                    send_webhook(
+                        f"{mention} 读取文档内容失败：{rerr or '未知错误'}；链接：{target['url']}",
+                        at_user_ids=requester_at_ids,
+                    )
+                    return
                 md_text = (
-                    f"{mention} **共查询 {len(persons)} 人** · "
-                    f"组织通讯录 {sources.count('org')} 人 / 网上搜索 {sources.count('web')} 人\n\n"
-                    + "\n\n".join(sections)
+                    f"{mention} **{target['name']}**\n\n{answer}\n\n"
+                    f"> 文档链接：[{target['name']}]({target['url']})"
                 )
-            send_webhook_markdown(
-                md_text,
-                title=f"个人信息：{'、'.join(persons)[:30]}",
-                at_user_ids=requester_at_ids,
-            )
-            log("INFO", f"personal_info replied msg={msg_id}: sources={sources}")
-        elif intent.get("type") == "inference":
-            # P0 独立分支：私生活细节题先查真实群聊线索再标注「推测」作答。
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            question = (intent.get("question") or intent.get("intent_words")
-                        or intent_words or content).strip()
-            answer = answer_grounded_inference(
-                question, sender, at_ids=requester_at_ids, msg_id=msg_id,
-            )
-            if not answer:
-                raise RuntimeError("empty inference answer")
-            send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
-            log("INFO", f"inference replied msg={msg_id}: {answer[:160]}")
-        elif intent.get("type") == "roast":
-            # 纯生成接话：不查群消息、不拉证据、不做画像，跟用户一起吐槽。
-            # @ 对象是被吐槽的人（有则 @），不是发起者。
-            mention, target_ids = roast_at_targets(intent, event, sender)
-            question = (intent.get("intent_words") or intent.get("topic")
-                        or intent_words or content).strip()
-            log("INFO", f"roast request msg={msg_id}: {question[:80]} "
-                        f"targets={target_ids}")
-            answer = roast_answer(question, sender)
-            if not answer:
-                raise RuntimeError("empty roast answer")
-            send_webhook(f"{mention} {answer}".strip(), at_user_ids=target_ids)
-            log("INFO", f"roast replied msg={msg_id}: {answer[:160]}")
-        elif intent.get("type") == "bot_naming":
-            # 用户要的是「按某人画风给机器人取名」，不是人物画像报告。
-            # 必须复用真实群聊样本，但用取名专用提示词输出名字+短理由。
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not is_group_member_allowed(event):
+                send_webhook_markdown(
+                    md_text, title=f"文档解读：{target['name'][:40]}", at_user_ids=requester_at_ids
+                )
+                log("INFO", f"read_doc replied msg={msg_id}: {answer[:120]}")
+            elif intent.get("type") == "at":
+                # Let the admin ask the bot to really @ specific people or @all.
+                self_mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not (at_cfg.get("specified_person_admins_only", True) and is_query_allowed(event)):
+                    send_webhook(
+                        f"{self_mention} @指定的人属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"at request denied for sender={sender}")
+                    return
+                if wants_at_all(content, intent):
+                    # @全体：正文必须经 LLM 润色，不原话转发；text 消息才能真的
+                    # 提醒到群里每个人。任何环节失败都要兜底发出，绝不静默。
+                    notice, ok = compose_at_all_broadcast(sender, content, intent_words)
+                    if not ok:
+                        notice = at_all_notice(content) or intent_words or "各位注意啦，请查收这条群通知～"
+                    broadcast = f"📢 群通知：{notice}"
+                    try:
+                        send_webhook_at_all(broadcast)
+                    except Exception as exc:
+                        # @all 不能因为发送异常而变成"不回复"：降级为普通发送。
+                        log("WARN", f"@all send failed, fallback to plain webhook: {exc}")
+                        try:
+                            send_webhook(broadcast, at_user_ids=requester_at_ids)
+                        except Exception as exc2:
+                            log("ERROR", f"@all fallback send failed: {exc2}")
+                    log("INFO", f"@all broadcast for {sender} msg={msg_id} llm={ok}")
+                    return
+                names = extract_at_names(content, intent)
+                at_ids = []
+                shown = []
+                for nm in names:
+                    uid = resolve_user_id_by_name(nm)
+                    if uid:
+                        at_ids.append(uid)
+                        shown.append((uid, nm))  # @userId renders as highlighted @
+                    else:
+                        log("WARN", f"at target '{nm}' not resolved, skipped")
+                if not at_ids:
+                    send_webhook(
+                        f"{self_mention} 没找到要@的人，请确认姓名是否准确。",
+                        at_user_ids=requester_at_ids,
+                    )
+                    return
+                targets = " ".join(at_mention(uid, nm) for uid, nm in shown)
                 send_webhook(
-                    f"{mention} 按群成员画风给机器人取名属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids,
+                    f"{self_mention} 已帮你@：{targets}",
+                    at_user_ids=at_ids + requester_at_ids,
                 )
-                log("INFO", f"bot_naming denied for sender={sender}")
-                return
-            persons = extract_person_list(intent, event)
-            if not persons:
-                person = (intent.get("person") or "").strip()
-                persons = [person] if person else []
-            if not persons:
-                send_webhook(f"{mention} 请告诉我要按谁的画风给机器人取名～", at_user_ids=requester_at_ids)
-                return
-            days = int(intent.get("days") or CFG["query"]["default_days"])
-            question = (intent.get("intent_words") or content or "").strip()
-            log("INFO", f"bot_naming request msg={msg_id} persons={persons} days={days}")
-            sections, totals, ok_any = [], [], False
-            for p in persons[:3]:
-                md, total = run_bot_naming(p, days, question)
-                totals.append(total)
-                if md:
-                    sections.append(md)
-                    ok_any = True
-                else:
-                    sections.append(f"**{p}**\n\n> 近 {days} 天没拉到该成员的群消息")
-            if not ok_any:
-                send_webhook(
-                    f"{mention} 近 {days} 天没拉到这些成员的群消息，换个名字或把时间范围说长一点～",
-                    at_user_ids=requester_at_ids,
-                )
-                log("INFO", f"bot_naming no rows msg={msg_id}")
-                return
-            head = "" if len(sections) == 1 else f"**按 {len(sections)} 位成员画风取名**\n\n"
-            md_text = f"{mention} {head}" + "\n\n---\n\n".join(sections)
-            send_webhook_markdown(
-                md_text,
-                title="机器人取名",
-                at_user_ids=requester_at_ids,
-            )
-            log("INFO", f"bot_naming replied msg={msg_id}: persons={persons} totals={totals}")
-        elif intent.get("type") == "style_summary":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            if not is_group_member_allowed(event):
-                send_webhook(
-                    f"{mention} 归纳群成员发言风格属于受限功能，目前仅对管理员开放。",
-                    at_user_ids=requester_at_ids,
-                )
-                log("INFO", f"style_summary denied for sender={sender}")
-                return
-            persons = extract_person_list(intent, event)
-            if not persons:
-                person = (intent.get("person") or intent.get("sender_query") or "").strip()
-                m = re.search(
-                    r"([\u4e00-\u9fa5A-Za-z]{2,8})的?(?:聊天)?(?:画风|说话风格|语言风格|发言风格|说话习惯|评价)",
-                    content,
-                )
-                person = person or (m.group(1) if m else "")
-                persons = [person] if person else []
-            if not persons:
-                send_webhook(f"{mention} 请告诉我要评价/总结谁的聊天画风～", at_user_ids=requester_at_ids)
-                return
-            days = int(intent.get("days") or CFG["query"]["default_days"])
-            log("INFO", f"style_summary request msg={msg_id} persons={persons} days={days}")
-            sections, totals, ok_any = [], [], False
-            for p in persons[:5]:
-                md, total = run_style_eval(p, days, content)
-                totals.append(total)
-                if md:
-                    sections.append(md)
-                    ok_any = True
-                else:
-                    sections.append(f"**{p}**\n\n> 近 {days} 天没拉到该成员的群消息")
-            if not ok_any:
-                send_webhook(
-                    f"{mention} 近 {days} 天没拉到这些成员的群消息，换个名字或把时间范围说长一点～",
-                    at_user_ids=requester_at_ids,
-                )
-                log("INFO", f"style_summary no rows msg={msg_id}")
-                return
-            head = "" if len(sections) == 1 else f"**成员评价（{len(sections)} 人）**\n\n"
-            md_text = f"{mention} {head}" + "\n\n---\n\n".join(sections)
-            send_webhook_markdown(
-                md_text,
-                title="成员评价",
-                at_user_ids=requester_at_ids,
-            )
-            log("INFO", f"style_summary replied msg={msg_id}: persons={persons} totals={totals}")
-        elif intent.get("type") == "websearch":
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            keyword = resolve_action_keyword(intent.get("keyword"), event)
-            if not keyword:
-                send_webhook(
-                    f"{mention} 请告诉我要搜索什么内容～",
-                    at_user_ids=requester_at_ids,
-                )
-                return
-            # 禁搜人保护：即便分类器判成 websearch（如『网上查一下管理员』），
-            # 也不允许外网查其个人信息，改走组织查询并说明原因。
-            if is_web_search_denied_person(keyword) and _denied_person_re():
-                log("INFO", f"websearch blocked for denied person msg={msg_id} kw={keyword}")
-                md, _src = build_person_answer_md(_primary_owner_name(), content, event, msg_id)
-                send_webhook(f"{mention} {md}", at_user_ids=requester_at_ids)
-                return
-            # 人员查询优先组织内：关键词明显是查某个人的资料/职位等时，
-            # 先查组织通讯录，命中就用组织结果，不再外网搜。
-            pq = org_first_person_from_keyword(keyword)
-            if pq and PERSONAL_INFO.get("org_first", True):
-                person, question = pq
+                log("INFO", f"@'ed {len(at_ids)} people for {sender}: {at_ids}")
+            elif intent.get("type") == "image":
+                handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
+                                    intent_words=intent_words, content=content)
+            elif intent.get("type") == "text2image":
+                handle_text2image_intent(intent, event, sender, requester_at_ids, msg_id,
+                                         intent_words=intent_words, content=content)
+            elif intent.get("type") == "dify_knowledge":
+                handle_dify_knowledge(intent, event, sender, requester_at_ids, msg_id)
+            elif intent.get("type") == "jenkins":
+                handle_jenkins_intent(intent, event, sender, requester_at_ids,
+                                      msg_id, content)
+            elif intent.get("type") == "monthly_report":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                person = clean_person_name(str(intent.get("person") or "")).strip()
+                if not person or person in ("我", "我的", "本人", "自己"):
+                    person = sender
+                year = int(intent.get("year") or 0)
+                month = int(intent.get("month") or 0)
+                # Time words in the request (今天/本周/上月/具体日期…) override the
+                # default "last month"; explicit 2026年11月 still wins via year/month.
+                since = until = ""
+                label = ""
+                if not month:
+                    # An explicit "11月"/"2026年11月" was already captured by the
+                    # classifier; only resolve free-form words when no month given.
+                    since, until, label, resolved = parse_report_period(content)
+                    if not resolved:
+                        t = time.localtime()
+                        if t.tm_mon == 1:
+                            year = year or (t.tm_year - 1)
+                            month = 12
+                        else:
+                            year = year or t.tm_year
+                            month = t.tm_mon - 1
+                if not year:
+                    year = time.localtime().tm_year
+                if not month:
+                    month = time.localtime().tm_mon
                 try:
-                    kind, payload = lookup_org_person(person, question)
+                    text, count = build_monthly_report(person, year, month,
+                                                       since=since, until=until,
+                                                       label=label)
+                    if count == 0:
+                        send_webhook(f"{mention} {text}", at_user_ids=requester_at_ids)
+                    else:
+                        send_webhook_markdown(
+                            f"{mention}\n\n{text}",
+                            title=f"{person} {label or f'{year}年{month}月'}工作统计",
+                            at_user_ids=requester_at_ids,
+                        )
+                    log("INFO", f"monthly report sent msg={msg_id} person={person} "
+                                f"period={label or f'{year}-{month}'} commits={count}")
+                except ValueError as exc:
+                    send_webhook(f"{mention} {exc}", at_user_ids=requester_at_ids)
                 except Exception as exc:
-                    log("WARN", f"org-first probe failed: {type(exc).__name__}: {exc}")
-                    kind, payload = "none", {}
-                if kind != "none":
-                    log("INFO", f"websearch redirected to org msg={msg_id} "
-                                f"person={person} kind={kind}")
-                    md, _src = build_person_answer_md(person, question, event, msg_id)
+                    log("ERROR", f"monthly report failed msg={msg_id}: "
+                                 f"{type(exc).__name__}: {exc}")
+                    send_webhook(f"{mention} {_safe_public_reason(exc) or '月报生成失败，请稍后再试'}",
+                                 at_user_ids=requester_at_ids)
+            elif intent.get("type") == "personal_info":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                persons = extract_person_list(intent, event)
+                question = (intent.get("question") or "").strip() or "个人信息"
+                if not persons:
+                    # owner 2026-12-04：『我想请假的话，工作交接人可以是哪些人』
+                    # 这类问题没有显式人名——默认查提问人自己（交接候选按其
+                    # 职位计算），不再反问打断。
+                    if re.search(
+                            r"工作交接|交接人|谁来接|谁能接|接手|同职位|相同职位|"
+                            r"职位一样|职位相同|顶班|替班", question):
+                        persons = [sender]
+                        question = f"{question}（按 {sender} 的职位找交接候选）"
+                    else:
+                        send_webhook(
+                            f"{mention} 请告诉我要查谁的信息（人名，或者『前端组』这类部门名都行）～",
+                            at_user_ids=requester_at_ids,
+                        )
+                        return
+                log("INFO", f"personal_info request msg={msg_id} persons={persons} q={question[:60]}")
+                # owner 2026-12-03 修复「我们部门的UI设计师叫什么名字」查不到：
+                # 指代词 person 由 build_person_answer_md 内部替换为职位词（见其
+                # 开头逻辑）；此处仅做批量去重保护。
+                placeholder_re = re.compile(r"^(我们|我|咱们)(部门|组|团队|公司)$")
+                if any(placeholder_re.match(str(p).strip()) for p in persons):
+                    title_guess = _extract_title_from_question(question)
+                    if title_guess and title_guess not in persons:
+                        persons = [p for p in persons
+                                   if not placeholder_re.match(str(p).strip())]
+                        persons.append(title_guess)
+                        log("INFO", f"personal_info placeholder replaced msg={msg_id} "
+                                    f"title={title_guess}")
+
+                sections, sources = [], []
+                for one_person in persons:
+                    md, src = build_person_answer_md(one_person, question, event, msg_id)
+                    sections.append(md)
+                    sources.append(src)
+                if all(s == "none" for s in sources):
+                    title_guess = _extract_title_from_question(question)
+                    if title_guess and title_guess not in persons:
+                        log("INFO", f"personal_info title fallback msg={msg_id} "
+                                    f"title={title_guess}")
+                        md, src = build_person_answer_md(title_guess, question,
+                                                         event, msg_id)
+                        if src == "org":
+                            sections, sources = [md], [src]
+                if all(s in ("none", "denied") for s in sources):
+                    send_webhook(
+                        f"{mention} 「{'、'.join(persons)}」在组织通讯录和公开网络里都没查到可靠信息，"
+                        "换个姓名或说得更具体些～",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"personal_info all sources empty msg={msg_id}")
+                    return
+                if len(persons) == 1:
+                    md_text = f"{mention} " + sections[0]
+                else:
+                    md_text = (
+                        f"{mention} **共查询 {len(persons)} 人** · "
+                        f"组织通讯录 {sources.count('org')} 人 / 网上搜索 {sources.count('web')} 人\n\n"
+                        + "\n\n".join(sections)
+                    )
+                send_webhook_markdown(
+                    md_text,
+                    title=f"个人信息：{'、'.join(persons)[:30]}",
+                    at_user_ids=requester_at_ids,
+                )
+                log("INFO", f"personal_info replied msg={msg_id}: sources={sources}")
+            elif intent.get("type") == "inference":
+                # P0 独立分支：私生活细节题先查真实群聊线索再标注「推测」作答。
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                question = (intent.get("question") or intent.get("intent_words")
+                            or intent_words or content).strip()
+                answer = answer_grounded_inference(
+                    question, sender, at_ids=requester_at_ids, msg_id=msg_id,
+                )
+                if not answer:
+                    raise RuntimeError("empty inference answer")
+                send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
+                log("INFO", f"inference replied msg={msg_id}: {answer[:160]}")
+            elif intent.get("type") == "roast":
+                # 纯生成接话：不查群消息、不拉证据、不做画像，跟用户一起吐槽。
+                # @ 对象是被吐槽的人（有则 @），不是发起者。
+                mention, target_ids = roast_at_targets(intent, event, sender)
+                question = (intent.get("intent_words") or intent.get("topic")
+                            or intent_words or content).strip()
+                log("INFO", f"roast request msg={msg_id}: {question[:80]} "
+                            f"targets={target_ids}")
+                answer = roast_answer(question, sender)
+                if not answer:
+                    raise RuntimeError("empty roast answer")
+                send_webhook(f"{mention} {answer}".strip(), at_user_ids=target_ids)
+                log("INFO", f"roast replied msg={msg_id}: {answer[:160]}")
+            elif intent.get("type") == "bot_naming":
+                # 用户要的是「按某人画风给机器人取名」，不是人物画像报告。
+                # 必须复用真实群聊样本，但用取名专用提示词输出名字+短理由。
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not is_group_member_allowed(event):
+                    send_webhook(
+                        f"{mention} 按群成员画风给机器人取名属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"bot_naming denied for sender={sender}")
+                    return
+                persons = extract_person_list(intent, event)
+                if not persons:
+                    person = (intent.get("person") or "").strip()
+                    persons = [person] if person else []
+                if not persons:
+                    send_webhook(f"{mention} 请告诉我要按谁的画风给机器人取名～", at_user_ids=requester_at_ids)
+                    return
+                days = int(intent.get("days") or CFG["query"]["default_days"])
+                question = (intent.get("intent_words") or content or "").strip()
+                log("INFO", f"bot_naming request msg={msg_id} persons={persons} days={days}")
+                sections, totals, ok_any = [], [], False
+                for p in persons[:3]:
+                    md, total = run_bot_naming(p, days, question)
+                    totals.append(total)
+                    if md:
+                        sections.append(md)
+                        ok_any = True
+                    else:
+                        sections.append(f"**{p}**\n\n> 近 {days} 天没拉到该成员的群消息")
+                if not ok_any:
+                    send_webhook(
+                        f"{mention} 近 {days} 天没拉到这些成员的群消息，换个名字或把时间范围说长一点～",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"bot_naming no rows msg={msg_id}")
+                    return
+                head = "" if len(sections) == 1 else f"**按 {len(sections)} 位成员画风取名**\n\n"
+                md_text = f"{mention} {head}" + "\n\n---\n\n".join(sections)
+                send_webhook_markdown(
+                    md_text,
+                    title="机器人取名",
+                    at_user_ids=requester_at_ids,
+                )
+                log("INFO", f"bot_naming replied msg={msg_id}: persons={persons} totals={totals}")
+            elif intent.get("type") == "style_summary":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not is_group_member_allowed(event):
+                    send_webhook(
+                        f"{mention} 归纳群成员发言风格属于受限功能，目前仅对管理员开放。",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"style_summary denied for sender={sender}")
+                    return
+                persons = extract_person_list(intent, event)
+                if not persons:
+                    person = (intent.get("person") or intent.get("sender_query") or "").strip()
+                    m = re.search(
+                        r"([\u4e00-\u9fa5A-Za-z]{2,8})的?(?:聊天)?(?:画风|说话风格|语言风格|发言风格|说话习惯|评价)",
+                        content,
+                    )
+                    person = person or (m.group(1) if m else "")
+                    persons = [person] if person else []
+                if not persons:
+                    send_webhook(f"{mention} 请告诉我要评价/总结谁的聊天画风～", at_user_ids=requester_at_ids)
+                    return
+                days = int(intent.get("days") or CFG["query"]["default_days"])
+                log("INFO", f"style_summary request msg={msg_id} persons={persons} days={days}")
+                sections, totals, ok_any = [], [], False
+                for p in persons[:5]:
+                    md, total = run_style_eval(p, days, content)
+                    totals.append(total)
+                    if md:
+                        sections.append(md)
+                        ok_any = True
+                    else:
+                        sections.append(f"**{p}**\n\n> 近 {days} 天没拉到该成员的群消息")
+                if not ok_any:
+                    send_webhook(
+                        f"{mention} 近 {days} 天没拉到这些成员的群消息，换个名字或把时间范围说长一点～",
+                        at_user_ids=requester_at_ids,
+                    )
+                    log("INFO", f"style_summary no rows msg={msg_id}")
+                    return
+                head = "" if len(sections) == 1 else f"**成员评价（{len(sections)} 人）**\n\n"
+                md_text = f"{mention} {head}" + "\n\n---\n\n".join(sections)
+                send_webhook_markdown(
+                    md_text,
+                    title="成员评价",
+                    at_user_ids=requester_at_ids,
+                )
+                log("INFO", f"style_summary replied msg={msg_id}: persons={persons} totals={totals}")
+            elif intent.get("type") == "websearch":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                keyword = resolve_action_keyword(intent.get("keyword"), event)
+                if not keyword:
+                    send_webhook(
+                        f"{mention} 请告诉我要搜索什么内容～",
+                        at_user_ids=requester_at_ids,
+                    )
+                    return
+                # 禁搜人保护：即便分类器判成 websearch（如『网上查一下管理员』），
+                # 也不允许外网查其个人信息，改走组织查询并说明原因。
+                if is_web_search_denied_person(keyword) and _denied_person_re():
+                    log("INFO", f"websearch blocked for denied person msg={msg_id} kw={keyword}")
+                    md, _src = build_person_answer_md(_primary_owner_name(), content, event, msg_id)
                     send_webhook(f"{mention} {md}", at_user_ids=requester_at_ids)
                     return
-            log("INFO", f"websearch request msg={msg_id} keyword={keyword}")
-            answer = websearch_answer(keyword, content)
-            if not answer:
-                send_webhook(
-                    f"{mention} 搜索没找到相关内容，换个关键词再试试？",
+                # 人员查询优先组织内：关键词明显是查某个人的资料/职位等时，
+                # 先查组织通讯录，命中就用组织结果，不再外网搜。
+                pq = org_first_person_from_keyword(keyword)
+                if pq and PERSONAL_INFO.get("org_first", True):
+                    person, question = pq
+                    try:
+                        kind, payload = lookup_org_person(person, question)
+                    except Exception as exc:
+                        log("WARN", f"org-first probe failed: {type(exc).__name__}: {exc}")
+                        kind, payload = "none", {}
+                    if kind != "none":
+                        log("INFO", f"websearch redirected to org msg={msg_id} "
+                                    f"person={person} kind={kind}")
+                        md, _src = build_person_answer_md(person, question, event, msg_id)
+                        send_webhook(f"{mention} {md}", at_user_ids=requester_at_ids)
+                        return
+                log("INFO", f"websearch request msg={msg_id} keyword={keyword}")
+                answer = websearch_answer(
+                    keyword, content,
+                    extra_rules=(BOT_MULTI_QUESTION_RULE
+                                 if is_multi_question(content) else ""))
+                if not answer:
+                    send_webhook(
+                        f"{mention} 搜索没找到相关内容，换个关键词再试试？",
+                        at_user_ids=requester_at_ids,
+                    )
+                    return
+                md_text = f"{mention} {answer}"
+                # Menu / photo queries: attach 1-2 real images (SERP text often
+                # can't carry the actual menu photos a browser would show).
+                if re.search(r"菜单|价目|菜品|图片|照片|长什么样|外观", keyword):
+                    try:
+                        img_urls = search_images(keyword, count=2)
+                        if img_urls:
+                            md_text += "\n\n" + "\n\n".join(f"![]({u})" for u in img_urls)
+                            log("INFO", f"websearch attached {len(img_urls)} image(s)")
+                    except Exception as img_exc:
+                        log("WARN", f"websearch image attach failed: {img_exc}")
+                send_webhook_markdown(
+                    md_text,
+                    title=keyword[:60],
                     at_user_ids=requester_at_ids,
                 )
-                return
-            md_text = f"{mention} {answer}"
-            # Menu / photo queries: attach 1-2 real images (SERP text often
-            # can't carry the actual menu photos a browser would show).
-            if re.search(r"菜单|价目|菜品|图片|照片|长什么样|外观", keyword):
-                try:
-                    img_urls = search_images(keyword, count=2)
-                    if img_urls:
-                        md_text += "\n\n" + "\n\n".join(f"![]({u})" for u in img_urls)
-                        log("INFO", f"websearch attached {len(img_urls)} image(s)")
-                except Exception as img_exc:
-                    log("WARN", f"websearch image attach failed: {img_exc}")
-            send_webhook_markdown(
-                md_text,
-                title=keyword[:60],
-                at_user_ids=requester_at_ids,
-            )
-            log("INFO", f"websearch replied msg={msg_id}: {answer[:160]}")
-        else:
-            # 防御性双保险：正常已被 P0 inference 分支拦截；这里仅防分类器
-            # 漏判后落到 chat，仍走真实线索推断而不空拒、不查文档。
-            if is_inference_question(intent_words or content):
-                answer = answer_grounded_inference(
-                    intent_words or content, sender,
-                    at_ids=requester_at_ids, msg_id=msg_id,
-                )
+                log("INFO", f"websearch replied msg={msg_id}: {answer[:160]}")
             else:
-                answer = ask_llm(intent_words or content, sender)
-            if not answer:
-                raise RuntimeError("empty LLM answer")
-            mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-            send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
-            log("INFO", f"replied msg={msg_id}: {answer[:160]}")
-    except Exception as exc:
-        log("ERROR", f"process event {msg_id} failed: {type(exc).__name__}: {exc}")
-        # 有问必答兜底：执行链路任何未捕获异常也要回群一句话，不能沉默。
-        try:
-            mention = at_mention(
-                requester_at_ids[0] if requester_at_ids else None, sender)
-            send_webhook(
-                f"{mention} 这个问题处理时出错了（{type(exc).__name__}），"
-                "请稍后再试或换个说法～",
-                at_user_ids=requester_at_ids,
-            )
-        except Exception as exc2:
-            log("ERROR", f"process event fallback reply failed msg={msg_id}: {exc2}")
+                # 防御性双保险：正常已被 P0 inference 分支拦截；这里仅防分类器
+                # 漏判后落到 chat，仍走真实线索推断而不空拒、不查文档。
+                if is_inference_question(intent_words or content):
+                    answer = answer_grounded_inference(
+                        intent_words or content, sender,
+                        at_ids=requester_at_ids, msg_id=msg_id,
+                    )
+                else:
+                    answer = ask_llm(intent_words or content, sender)
+                if not answer:
+                    raise RuntimeError("empty LLM answer")
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
+                log("INFO", f"replied msg={msg_id}: {answer[:160]}")
+        except Exception as exc:
+            log("ERROR", f"process event {msg_id} failed: {type(exc).__name__}: {exc}")
+            # 有问必答兜底：执行链路任何未捕获异常也要回群一句话，不能沉默。
+            try:
+                mention = at_mention(
+                    requester_at_ids[0] if requester_at_ids else None, sender)
+                send_webhook(
+                    f"{mention} 这个问题处理时出错了（{type(exc).__name__}），"
+                    "请稍后再试或换个说法～",
+                    at_user_ids=requester_at_ids,
+                )
+            except Exception as exc2:
+                log("ERROR", f"process event fallback reply failed msg={msg_id}: {exc2}")
+
+    # 多意图：按用户提问顺序逐条执行，每条走原有分支与异常处理。
+    _subs = intent.pop("_multi_intents", None) or []
+    if not _subs:
+        _subs = [dict(intent, intent_words=intent_words)]
+    for _idx, _sub in enumerate(_subs):
+        if _idx:
+            log("INFO", f"multi-intent {_idx + 1}/{len(_subs)} msg={msg_id} "
+                        f"type={_sub.get('type')}")
+        _dispatch_one(_sub, _sub.get("intent_words") or intent_words)
 
 
 # --------------------------------------------------------------------------

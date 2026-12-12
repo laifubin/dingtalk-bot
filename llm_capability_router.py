@@ -375,6 +375,11 @@ class CapabilityRouter:
             "- 若用户只是询问你的身份、模型或能力，选 chat，不要推断或调用工具。\n"
             "- 请求开头的 @名字通常只是呼叫/选中机器人，不代表要把任务转给别的机器人；不要仅因 @ 的名字不是本机器人就选 chat。只有明确『让/叫某个机器人去做』时才视为转派。\n"
             "- 若用户请求超出所有能力范围，选最接近的现有能力；实在没有对应动作才选 chat。\n"
+            "- 一句话里有多个独立问题时，逐句理解每个动作：如果它们需要不同能力才能完成，不要只选一个，"
+            "改输出 {\"intents\":[能力结果1,能力结果2,...],\"confidence\":整体把握,\"intent_words\":\"完整原始请求\"}；"
+            "intents 里每个元素都按所选能力输出自己的 type、confidence、intent_words 和槽位，按用户提问顺序排列，最多 5 个。\n"
+            "- 同一能力的多个对象（比如查张三和李四的岗位、发两份文档）要合并成一个能力并用 persons/keyword 等数组槽位，不要拆成多个 intents；"
+            "只有一个动作时直接输出单个能力对象，不要包 intents。\n"
             f"【能力清单】\n{manifest}\n"
         )
         user = (
@@ -408,7 +413,7 @@ class CapabilityRouter:
                     temperature=0,
                 )
                 obj = self._parse(raw)
-                result = self._normalise(obj, raw_text)
+                result = self._normalise_result(obj, raw_text)
                 if self.min_confidence > 0:
                     conf = float(result.get("confidence", 0.0))
                     if conf < self.min_confidence:
@@ -454,6 +459,25 @@ class CapabilityRouter:
         if not isinstance(obj, dict):
             raise RouteError("router output is not an object")
         return obj
+
+    def _normalise_result(self, obj: Dict[str, Any], fallback_text: str) -> Dict[str, Any]:
+        """Accept both legacy single-intent JSON and multi-intent JSON."""
+        if "intents" not in obj:
+            return self._normalise(obj, fallback_text)
+        arr = obj.get("intents")
+        if not isinstance(arr, list) or not arr:
+            raise RouteError("empty intents array")
+        items = [item for item in arr if isinstance(item, dict)]
+        if len(items) != len(arr):
+            raise RouteError("bad intent item in intents")
+        results = [self._normalise(item, fallback_text) for item in items[:5]]
+        main = dict(results[0])
+        main["_multi_intents"] = results
+        # Whole request is only as trustworthy as its weakest sub-intent.
+        main["confidence"] = min(float(r.get("confidence", 0.0)) for r in results)
+        main["intent_words"] = _normalise_text(
+            obj.get("intent_words") or fallback_text, 160)
+        return main
 
     def _normalise(self, obj: Dict[str, Any], fallback_text: str) -> Dict[str, Any]:
         raw_type = obj.get("type")
