@@ -5045,6 +5045,15 @@ def handle_text2image_intent(intent, event, sender, requester_at_ids, msg_id,
     return True
 
 
+def _strip_prompt_mentions(content):
+    """Drop @bot mentions using config-driven tokens (hot-reload safe)."""
+    s = str(content or "")
+    for token in sorted(_all_mention_tokens(), key=len, reverse=True):
+        if token:
+            s = re.sub(r"@?" + re.escape(token), "", s, flags=re.I)
+    return s
+
+
 def extract_video_prompt(content, intent=None):
     """Extract a complete video prompt: LLM result first, regex fallback."""
     if intent:
@@ -5052,7 +5061,7 @@ def extract_video_prompt(content, intent=None):
         if prompt:
             return re.sub(r"\s+", " ", prompt)[:int(VIDEO.get("max_prompt_chars", 512))]
 
-    text = re.sub(re.escape(MENTION_TOKEN), "", content or "", flags=re.I).strip()
+    text = _strip_prompt_mentions(content).strip()
     text = text.strip().strip("“”\"'")
     prefixes = [
         r"^(?:请|麻烦|帮忙|帮我|给|麻烦帮我)\s*",
@@ -5072,7 +5081,7 @@ def extract_video_prompt(content, intent=None):
                 changed = True
     text = text.strip().strip("“”\"'").strip()
     if not text:
-        text = re.sub(re.escape(MENTION_TOKEN), "", content or "", flags=re.I).strip()
+        text = _strip_prompt_mentions(content).strip()
     return re.sub(r"\s+", " ", text)[:int(VIDEO.get("max_prompt_chars", 512))]
 
 # owner 2026-12-11：dws 查询缓存 + 失败熔断。
