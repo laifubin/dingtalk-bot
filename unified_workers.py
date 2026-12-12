@@ -92,14 +92,19 @@ def worker_cfg() -> Dict[str, Any]:
 def _git(*args: str) -> str:
     try:
         proc = subprocess.run(
-        ["git", "-C", str(BASE_DIR)] + list(args),
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace",
-        creationflags=NO_WINDOW_FLAGS,
-    )
-        return proc.stdout.strip() if proc.returncode == 0 else ""
-    except Exception:
+            ["git", "-C", str(BASE_DIR)] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=NO_WINDOW_FLAGS,
+        )
+    except Exception as exc:
+        log("WARN", f"git {' '.join(args)} failed: {type(exc).__name__}: {exc}")
         return ""
+    if proc.returncode != 0:
+        log("WARN", f"git {' '.join(args)} rc={proc.returncode}: "
+                    f"{(proc.stderr or '').strip()[:200]}")
+        return ""
+    return proc.stdout.strip()
 
 
 def _load_reload_state() -> Dict[str, Any]:
