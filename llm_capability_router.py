@@ -1,0 +1,509 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""LLM 能力路由器。
+
+目标：功能分支不再靠关键词/正则命中选择，而是由 LLM 通读请求后，根据每个
+能力的自然语言描述、适用/不适用边界和示例，自主选出唯一一个能力并抽槽位。
+
+这里刻意不放 trigger/veto/require 正则。正则只保留在 `intent_engine.py` 的
+旧链路里作为 LLM 失败时的应急兜底，不再决定正常请求走哪条功能分支。
+"""
+from __future__ import annotations
+
+import json
+import re
+import time
+from typing import Any, Callable, Dict, List, Optional
+
+__all__ = ["CapabilityRouter", "RouteError", "CAPABILITY_SPECS", "TYPE_ALIASES"]
+
+
+# 能力清单是路由器的唯一配置。新增功能只需要在这里加一段自然语言声明，
+# 不需要再写关键词表、正则、优先级或改 analyse_intent_for_mode 的 OR 链。
+CAPABILITY_SPECS: List[Dict[str, Any]] = [
+    {
+        "type": "chat",
+        "description": "普通聊天、观点咨询、身份/能力询问，或其他没有明确工具执行动作的请求。",
+        "when_to_use": [
+            "用户只是在聊天、寒暄、征求意见或问机器人本身的情况",
+            "用户提出的是开放式问题，没有要求查询、生成文件或调用具体工具",
+            "上下文不足，无法确认用户要执行任何具体能力",
+        ],
+        "when_not_to_use": [
+            "用户明确要求查询内部资料、群聊、人员或文档",
+            "用户明确要求触发构建、生成图片、发图、@人等动作",
+            "用户要求根据真实聊天线索推断某件事",
+        ],
+        "slots": {},
+        "examples": [
+            "你怎么看最近的价格战",
+            "你是什么模型",
+            "陪我随便聊聊",
+        ],
+        "counterexamples": [
+            "查一下张三的部门",
+            "帮我查明天有什么会",
+        ],
+    },
+    {
+        "type": "query",
+        "description": "查询组织内部信息：群聊消息/发言记录，或内部文档/表格/制度文件。",
+        "when_to_use": [
+            "用户要查群里谁说过什么、某关键词的消息、某人的发言或对消息做汇总",
+            "用户要找内部文件、文档、表格、制度、手册、模板",
+            "问题带有明确内部指向，例如我们公司、部门、项目或内部系统",
+            "用户要把内部数据和外部公开信息放在一起对比，此时应先选此能力获取内部部分",
+        ],
+        "when_not_to_use": [
+            "只是问公开网络信息",
+            "只是问某个人的职位、部门、主管等个人信息",
+            "只是让机器人读某份已知文档的内容",
+        ],
+        "slots": {
+            "kind": {"type": "string", "enum": ["message", "file"], "description": "查消息填 message，查文件填 file"},
+            "keyword": {"type": "string", "description": "核心搜索词"},
+            "sender_query": {"type": "string", "description": "要查其发言的人，没有则留空"},
+            "days": {"type": "integer", "description": "查询时间范围天数，没有则填 0"},
+        },
+        "examples": [
+            "查一下上周群里关于合同的讨论",
+            "找一下员工手册",
+            "张三今天说了什么",
+        ],
+    },
+    {
+        "type": "send_doc",
+        "description": "把指定的内部文档或资料发送/转发给提问人或群里。",
+        "when_to_use": ["用户明确要求发我、发群里、转发某个内部文档的链接或文件"],
+        "when_not_to_use": ["只是问文档里写了什么", "只是查找文档位置但没有发送动作"],
+        "slots": {"keyword": {"type": "string", "description": "文档名称关键词"}},
+        "examples": ["把项目排期文档发群里", "发我一份报销制度"],
+    },
+    {
+        "type": "read_doc",
+        "description": "阅读、总结或分析某份已知内部文档的内容。",
+        "when_to_use": ["用户明确要求看、读、总结、解释某份文档的内容"],
+        "when_not_to_use": ["用户只是要文档链接或文件本身", "用户要查 ERP 前端项目源码或组件文档"],
+        "slots": {
+            "keyword": {"type": "string", "description": "文档名称关键词"},
+            "question": {"type": "string", "description": "用户想从文档里知道什么"},
+        },
+        "examples": ["看一下项目排期文档的工作安排", "这个文档讲了什么"],
+    },
+    {
+        "type": "personal_info",
+        "description": "查询某个人的资料、部门、职位、主管、工号、邮箱，或组织架构/部门负责人/按职位找人。",
+        "when_to_use": [
+            "用户问某个人本身的信息或某部门/组织的信息",
+            "用户问谁负责某项工作、某岗位的负责人是谁",
+            "用户一次问多个人时也应选此能力并填 persons",
+        ],
+        "when_not_to_use": [
+            "查某人的聊天发言记录",
+            "让机器人 @ 某人",
+            "查询公开的互联网人物资料",
+        ],
+        "slots": {
+            "person": {"type": "string", "description": "第一个人名或部门名；问组织架构时填组织架构"},
+            "persons": {"type": "array", "items": {"type": "string"}, "description": "所有人名或职位，逐个列出"},
+            "question": {"type": "string", "description": "用户具体想问什么"},
+        },
+        "examples": [
+            "研发部的负责人是谁",
+            "给我张三和李四的个人信息",
+            "前端组长是谁",
+        ],
+    },
+    {
+        "type": "inference",
+        "description": "根据真实群聊线索推断私生活、偏好、行为主体或状态，而不是直接查询文档或搜索网络。",
+        "when_to_use": [
+            "用户问谁今天休息、谁出差、谁发了某个红包等行为主体",
+            "用户问昨天吃了什么、最近喜欢喝什么等偏好细节",
+            "用户问谁最话多、谁最能喝等需要群聊证据的判断",
+        ],
+        "when_not_to_use": [
+            "用户明确要求查群聊原始记录",
+            "用户问的是公开信息或个人资料",
+        ],
+        "slots": {
+            "question": {"type": "string", "description": "完整原始问题"},
+            "keyword": {"type": "string", "description": "关键名词或状态词"},
+        },
+        "examples": [
+            "大家中午吃什么",
+            "谁今天休息",
+            "昨天吃了什么鱼",
+        ],
+    },
+    {
+        "type": "style_summary",
+        "description": "基于真实发言归纳某个人的聊天画风、说话风格、语言习惯或人物画像。",
+        "when_to_use": ["用户要求总结、评价、分析某人的风格、画风、性格或平时怎么说话"],
+        "when_not_to_use": ["用户要求给机器人取名", "用户只是吐槽某件事", "用户只问个人信息"],
+        "slots": {
+            "person": {"type": "string", "description": "第一个被评价的人"},
+            "persons": {"type": "array", "items": {"type": "string"}, "description": "所有被评价的人"},
+            "days": {"type": "integer", "description": "参考最近多少天，没有填 0"},
+        },
+        "examples": [
+            "总结一下张三的聊天画风",
+            "评价一下李四平时怎么说话",
+        ],
+    },
+    {
+        "type": "bot_naming",
+        "description": "参考某个真人的说话风格，给机器人或助手取名字、花名、外号、绰号。",
+        "when_to_use": ["用户明确要求给机器人取名/起名/想花名，且通常指定参考对象"],
+        "when_not_to_use": ["用户只是归纳人的画风", "用户只是吐槽", "用户给真人取外号而不是给机器人"],
+        "slots": {
+            "person": {"type": "string", "description": "作为风格参考的人"},
+            "days": {"type": "integer", "description": "参考最近多少天，没有填 0"},
+        },
+        "examples": [
+            "按张三的说话风格给机器人取个名字",
+            "给小bug的助手想个花名",
+        ],
+    },
+    {
+        "type": "roast",
+        "description": "跟着用户一起吐槽、调侃某件事或某个人，是纯生成聊天，不查群聊证据。",
+        "when_to_use": ["用户想吐槽、吐槽、找槽点、接话调侃、就某件事损一下"],
+        "when_not_to_use": ["用户要求基于真实发言做画像", "用户只是提出普通问题"],
+        "slots": {
+            "topic": {"type": "string", "description": "要吐槽的话题或事"},
+            "target": {"type": "string", "description": "被吐槽的人，没有则留空"},
+        },
+        "examples": [
+            "吐槽一下今天的需求变更",
+            "说说这个 bug 的槽点",
+        ],
+    },
+    {
+        "type": "jenkins",
+        "description": "查询或触发 Jenkins 构建、查看构建日志。",
+        "when_to_use": ["用户要求查构建状态、触发/重新构建、看某次构建日志"],
+        "when_not_to_use": ["用户只是随口提到构建两个字但没有操作意图"],
+        "slots": {
+            "action": {"type": "string", "enum": ["status", "trigger", "log"], "description": "status=查状态，trigger=触发，log=日志"},
+            "job": {"type": "string", "description": "任务名或别名；没有明确指定则留空"},
+            "number": {"type": "integer", "description": "构建号，没有填 0"},
+            "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建完成后要通知的人"},
+            "notify_message": {"type": "string", "description": "构建成功后要转达的话"},
+        },
+        "examples": [
+            "查一下前端测试构建状态",
+            "重新触发一次开发构建，完成后通知张三",
+            "看一下 2875 的日志",
+        ],
+    },
+    {
+        "type": "monthly_report",
+        "description": "根据 GitLab 提交记录生成月报、月度总结或工作总结。",
+        "when_to_use": ["用户要求生成、查看某个时间段的工作总结或月报"],
+        "when_not_to_use": ["用户要查群聊发言总结", "用户要读某份文档"],
+        "slots": {
+            "person": {"type": "string", "description": "人名；说我的或没提人时留空"},
+            "year": {"type": "integer", "description": "年份，没有填 0"},
+            "month": {"type": "integer", "description": "月份数字，没有填 0"},
+        },
+        "examples": ["帮我做一下11月的月报", "生成上个月的工作总结"],
+    },
+    {
+        "type": "calendar",
+        "description": "只读查询日程、会议安排；本机器人不创建或修改日程。",
+        "when_to_use": ["用户询问某天/本周有哪些日程、会议或会议安排"],
+        "when_not_to_use": ["用户要求创建、修改、取消日程", "用户只是普通聊天提到会议"],
+        "slots": {"query": {"type": "string", "description": "用户原始日程问题"}},
+        "examples": ["明天有什么会议", "本周有哪些安排"],
+    },
+    {
+        "type": "erp_doc",
+        "description": "只读查询 ERP 前端项目源码、组件说明、方法用法或文件路径。",
+        "when_to_use": ["用户问前端仓库里的源码、组件、方法、文档或路径"],
+        "when_not_to_use": ["用户问后端、数据库、人、鱼或普通群聊内容", "用户要修改代码或执行写操作"],
+        "slots": {
+            "keyword": {"type": "string", "description": "前端技术词或文件路径"},
+            "question": {"type": "string", "description": "用户想查什么"},
+        },
+        "examples": ["vtable 组件怎么用", "采购订单页面源码在哪"],
+    },
+    {
+        "type": "dify_knowledge",
+        "description": "查询私有知识库或 Dify 知识库内容。",
+        "when_to_use": ["用户明确说查知识库、我的文档、内部知识或资料库"],
+        "when_not_to_use": ["用户要查群聊消息或共享文档", "用户问公开网络信息"],
+        "slots": {"query": {"type": "string", "description": "要问知识库的问题"}},
+        "examples": ["知识库里有没有请假流程", "查一下资料库里的报销规则"],
+    },
+    {
+        "type": "bot_calls",
+        "description": "统计或查询别人给机器人派了什么活、@ 机器人下过什么指令。",
+        "when_to_use": ["用户问谁叫机器人做了什么、最近被安排了什么任务"],
+        "when_not_to_use": ["用户同时 @ 多个机器人向它们提问", "用户问机器人自己的计划或想法"],
+        "slots": {"days": {"type": "integer", "description": "查询天数，没有填 0"}},
+        "examples": ["昨天有人叫你做什么", "最近大家让机器人干了什么"],
+    },
+    {
+        "type": "websearch",
+        "description": "搜索完全没有内部指向的公开信息，例如天气、菜单、路线、新闻、通用知识。",
+        "when_to_use": ["用户要查店、菜单、天气、新闻、路线、价格或公开的通用知识"],
+        "when_not_to_use": [
+            "问题带有内部指向，例如我们公司、部门、同事、项目或内部资料",
+            "用户问某个人本身的信息",
+            "用户问需要根据群聊线索推断的事",
+            "用户把我们的/内部的报价、数据、方案和网上公开信息做对比，此时不能只做外部搜索",
+        ],
+        "slots": {"keyword": {"type": "string", "description": "搜索关键词"}},
+        "examples": ["上海今天天气怎么样", "帮我搜一下79号渔船的菜单"],
+    },
+    {
+        "type": "image",
+        "description": "搜索并发送现成的网图。",
+        "when_to_use": ["用户要发一张或几张现成图片、表情包、风景图、猫图"],
+        "when_not_to_use": ["用户明确要求 AI 生成图片", "用户附带图片链接让机器人识别"],
+        "slots": {
+            "keyword": {"type": "string", "description": "图片主题"},
+            "count": {"type": "integer", "description": "张数，没有填 1"},
+        },
+        "examples": ["来三张风景图", "发张猫图"],
+    },
+    {
+        "type": "text2image",
+        "description": "用 AI 生成一张定制图片或海报。",
+        "when_to_use": ["用户要求画、生成、制作图片或海报，尤其是引用了定制内容"],
+        "when_not_to_use": ["用户要现成网图", "用户只是发图让机器人识别"],
+        "slots": {"prompt": {"type": "string", "description": "完整画面描述"}},
+        "examples": ["帮我画一只在窗台打盹的猫", "根据这份名单做一张花名海报"],
+    },
+    {
+        "type": "at",
+        "description": "让机器人在群里 @ 指定的人。",
+        "when_to_use": ["用户明确要求机器人 @ 某些人"],
+        "when_not_to_use": ["用户只是向机器人提问", "用户问某人是谁"],
+        "slots": {"at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名"}},
+        "examples": ["帮忙 @ 一下张三和王五"],
+    },
+]
+
+TYPE_ALIASES = {
+    "dify": "dify_knowledge",
+    "knowledge": "dify_knowledge",
+    "search": "websearch",
+    "image_search": "image",
+    "generate_image": "text2image",
+    "build": "jenkins",
+}
+
+
+class RouteError(RuntimeError):
+    """LLM 没有给出可用的能力选择。"""
+
+
+def _normalise_text(value: Any, limit: int = 240) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def _as_int(value: Any, default: int = 0) -> int:
+    try:
+        if value in (None, "", False):
+            return default
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_list(value: Any) -> List[str]:
+    if isinstance(value, list):
+        raw = value
+    elif isinstance(value, str):
+        raw = [value]
+    else:
+        return []
+    return [_normalise_text(v, 40) for v in raw if _normalise_text(v, 40)]
+
+
+class CapabilityRouter:
+    """用能力清单驱动 LLM 选择功能分支；失败时抛出异常交给调用方兜底。"""
+
+    def __init__(self, llm_call: Callable[..., str], *,
+                 capabilities: Optional[List[Dict[str, Any]]] = None,
+                 cache_seconds: int = 300,
+                 min_confidence: float = 0.0,
+                 retries: int = 1,
+                 max_tokens: int = 900,
+                 bot_names: Optional[List[str]] = None):
+        self.llm_call = llm_call
+        self.capabilities = list(capabilities or CAPABILITY_SPECS)
+        self.cache_seconds = max(0, int(cache_seconds or 0))
+        self.min_confidence = max(0.0, min(1.0, float(min_confidence or 0.0)))
+        self.retries = max(0, int(retries or 0))
+        self.max_tokens = max(200, int(max_tokens or 900))
+        self.bot_names = [str(x).strip().lstrip("@") for x in (bot_names or []) if str(x).strip()]
+        self._cache: Dict[str, tuple] = {}
+        self._by_type = {str(c.get("type") or ""): c for c in self.capabilities}
+
+    @property
+    def allowed_types(self) -> List[str]:
+        return list(self._by_type.keys())
+
+    def build_messages(self, text: str, mode: str = "@",
+                       context: str = "") -> List[Dict[str, str]]:
+        manifest = json.dumps(self.capabilities, ensure_ascii=False, indent=2)
+        system = (
+            "你是功能路由器。请通读用户请求，理解动作、对象和上下文后，从【能力清单】里"
+            "选择唯一一个最匹配的能力；不要按零散关键词做匹配，也不要因为某个词出现就机械选类。\n"
+            "只输出严格 JSON，不要解释、不要 Markdown 代码块：\n"
+            '{"type":"能力type","confidence":0到1的数字,"intent_words":"补全后的完整可执行请求",...该能力的slots字段}\n'
+            "仲裁要求：\n"
+            "- 先看用户真正想完成什么；有多个能力都可能时，选更具体、能实际执行用户动作的那个，chat 只作兜底。\n"
+            "- 能力里的 when_not_to_use 是硬边界，命中排除语义时不得选择该能力。\n"
+            "- 输出字段只能使用所选能力 slots 中声明的字段，加上 type/confidence/intent_words；不要输出 Manifest 里没有的字段。\n"
+            "- intent_words 要把省略和指代补全成一句可直接执行的完整请求，保留关键对象和时间信息。\n"
+            "- 若用户只是询问你的身份、模型或能力，选 chat，不要推断或调用工具。\n"
+            "- 请求开头的 @名字通常只是呼叫/选中机器人，不代表要把任务转给别的机器人；不要仅因 @ 的名字不是本机器人就选 chat。只有明确『让/叫某个机器人去做』时才视为转派。\n"
+            "- 若用户请求超出所有能力范围，选最接近的现有能力；实在没有对应动作才选 chat。\n"
+            f"【能力清单】\n{manifest}\n"
+        )
+        user = (
+            f"【场景】{mode or '@助手'}\n"
+            f"【当前请求】\n{text}\n"
+        )
+        if context and _normalise_text(context) != _normalise_text(text):
+            user += f"\n【已消解上下文，仅供补全指代，不改变当前动作】\n{context}\n"
+        return [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ]
+
+    def route(self, text: str, mode: str = "@",
+              context: str = "") -> Dict[str, Any]:
+        raw_text = str(text or "")
+        cache_key = self._cache_key(raw_text, mode, context)
+        if cache_key:
+            hit = self._cache.get(cache_key)
+            if hit and time.time() - hit[0] <= self.cache_seconds:
+                return dict(hit[1])
+            self._cache.pop(cache_key, None)
+
+        messages = self.build_messages(raw_text, mode, context)
+        last_error = "no attempt"
+        for attempt in range(self.retries + 1):
+            try:
+                raw = self.llm_call(
+                    messages,
+                    max_tokens=self.max_tokens,
+                    temperature=0,
+                )
+                obj = self._parse(raw)
+                result = self._normalise(obj, raw_text)
+                if self.min_confidence > 0:
+                    conf = float(result.get("confidence", 0.0))
+                    if conf < self.min_confidence:
+                        raise RouteError(
+                            f"low confidence {conf:.2f} < {self.min_confidence:.2f}")
+                if cache_key:
+                    self._cache[cache_key] = (time.time(), dict(result))
+                return result
+            except Exception as exc:
+                last_error = f"{type(exc).__name__}: {str(exc)[:160]}"
+        raise RouteError(last_error)
+
+    def clear_cache(self) -> None:
+        self._cache.clear()
+
+    # -- internal ----------------------------------------------------------
+    def _cache_key(self, text: str, mode: str, context: str) -> str:
+        if self.cache_seconds <= 0:
+            return ""
+        parts = [mode, re.sub(r"^@\S+\s*", "", text or "")]
+        if context and _normalise_text(context) != _normalise_text(text):
+            parts.append(context)
+        joined = "\n".join(parts)
+        return re.sub(r"[\s，,。.!！?？、:：;；]+", "", joined).lower()[:300]
+
+    def _parse(self, raw: Any) -> Dict[str, Any]:
+        text = str(raw or "").strip()
+        if not text:
+            raise RouteError("empty router output")
+        if text.lower().startswith("json"):
+            text = text[4:].strip()
+        text = text.strip("`").strip()
+        try:
+            obj = json.loads(text)
+        except Exception:
+            start, end = text.find("{"), text.rfind("}")
+            if start < 0 or end <= start:
+                raise RouteError("router output is not JSON")
+            try:
+                obj = json.loads(text[start:end + 1])
+            except Exception as exc:
+                raise RouteError(f"router JSON parse failed: {exc}")
+        if not isinstance(obj, dict):
+            raise RouteError("router output is not an object")
+        return obj
+
+    def _normalise(self, obj: Dict[str, Any], fallback_text: str) -> Dict[str, Any]:
+        raw_type = obj.get("type")
+        if not isinstance(raw_type, str) or not raw_type.strip():
+            raise RouteError("router output has no type")
+        routed_type = str(raw_type).strip().lower()
+        routed_type = TYPE_ALIASES.get(routed_type, routed_type)
+        spec = self._by_type.get(routed_type)
+        if spec is None:
+            raise RouteError(f"unknown capability type: {routed_type}")
+
+        slots = obj.get("slots")
+        merged: Dict[str, Any] = {}
+        if isinstance(slots, dict):
+            merged.update(slots)
+        for key, value in obj.items():
+            if key not in ("type", "confidence", "intent_words", "slots"):
+                merged[key] = value
+
+        allowed_slots = set((spec.get("slots") or {}).keys())
+        clean: Dict[str, Any] = {"type": routed_type}
+        try:
+            conf = float(obj.get("confidence", 0.8))
+        except (TypeError, ValueError):
+            conf = 0.8
+        clean["confidence"] = max(0.0, min(1.0, conf))
+        words = _normalise_text(
+            obj.get("intent_words") or merged.get("intent_words") or fallback_text, 160)
+        clean["intent_words"] = words
+
+        for key in allowed_slots:
+            if key not in merged:
+                continue
+            value = merged[key]
+            schema = (spec.get("slots") or {}).get(key) or {}
+            if schema.get("type") == "integer":
+                clean[key] = _as_int(value)
+            elif schema.get("type") == "array":
+                clean[key] = _as_list(value)
+            else:
+                clean[key] = _normalise_text(value, 240)
+
+        # 字段语义修正（不是分支选择）：这些字段下游有固定枚举/格式。
+        if routed_type == "query":
+            kind = str(clean.get("kind") or "message").lower()
+            clean["kind"] = kind if kind in ("message", "file") else "message"
+        if routed_type == "jenkins":
+            action = str(clean.get("action") or "status").lower()
+            zh_action = {"触发": "trigger", "重新构建": "trigger", "构建": "trigger",
+                         "日志": "log", "查日志": "log", "状态": "status", "查状态": "status"}
+            clean["action"] = zh_action.get(action, action)
+            if clean["action"] not in ("status", "trigger", "log"):
+                clean["action"] = "status"
+            job = str(clean.get("job") or "").strip().lower()
+            job_alias = {"测试": "test", "开发": "dev"}
+            clean["job"] = job_alias.get(job, job)
+
+        # @ 里的人名不应该是机器人自己；过滤后保持数组类型。
+        if routed_type == "at" and clean.get("at_names"):
+            names = {n.lower() for n in self.bot_names}
+            clean["at_names"] = [n for n in clean["at_names"] if n.lower() not in names]
+        if routed_type in ("personal_info", "style_summary") and clean.get("persons"):
+            names = {n.lower() for n in self.bot_names}
+            clean["persons"] = [n for n in clean["persons"] if n.lower() not in names]
+        return clean

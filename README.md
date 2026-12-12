@@ -21,7 +21,8 @@
 | 文件 | 说明 |
 |---|---|
 | `bot.py` | 主逻辑：Dify 客户端、意图分类、Jenkins/GitLab、网页、反馈、自进化 |
-| `intent_engine.py` | 声明式意图引擎：分句+整句双通道、规格注册、候选仲裁、通用槽位抽取、决策 trace |
+| `llm_capability_router.py` | LLM 能力路由：用自然语言能力清单让模型自主选择功能分支并抽槽位（正常请求首选） |
+| `intent_engine.py` | 声明式意图引擎：关键词/正则规格与仲裁，仅在 LLM 路由失败时应急兜底 |
 | `group_services.py` | 群聊监听与事件分发（dws event +listen-im） |
 | `direct_reply.py` | 私聊监听与 OA 请假入口 |
 | `command_help.py` | 所有斜杠指令的帮助文本与匹配（`/指令 帮助`、`/帮助`） |
@@ -69,33 +70,34 @@ python -u unified_workers.py
 - `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。需求写入 `done/failed` 后，worker 的完成通知线程（默认 10 秒检查一次）会自动私聊通知管理员，首次启动只建基线、不补发历史需求。可用 `python req_scanner.py --status` 查看队列状态。
 - `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
 - 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
-- `intent_context.engine_enabled`（默认 true）开启声明式意图引擎：`intent_engine.py` 做分句+整句双通道分析，按 `triggers/vetoes/requires/priority` 仲裁，不再依赖 OR 链顺序；`engine_trace_log=true` 时每次意图日志带 `engine_trace`（命中词、否决、排序）与 `multi_actions`，可用 `grep INTENT_LOG bot.log` 回溯。设为 false 立即回退旧链路。
+- `llm_capability_router.enabled`（默认 true）开启 LLM 能力路由：`llm_capability_router.py` 用每个功能的自然语言描述、适用/不适用边界和示例让模型自主选择分支，不再靠补关键词或调正则。路由失败时按 `fallback_to_local`（默认 true）回退 `intent_engine` → 旧 OR 链 → Dify/LLM 分类。`cache_seconds=300` 缓存同一请求，`min_confidence=0` 表示低置信度交给现有门控处理。模型链用 `llm.router_model.model_chain`，未配置时回退 `llm.reference_model.model_chain`。`INTENT_LOG.route_source=llm_capability|fallback` 可核对实际来源。
+- `intent_context.engine_enabled`（默认 true）仅控制应急兜底用的声明式意图引擎：`intent_engine.py` 仍保留分句+整句双通道、`triggers/vetoes/requires/priority` 仲裁和 `engine_trace`，正常请求不再经过它；`engine_trace_log=true` 时可在回退日志里看到命中词、否决和排序，用 `grep INTENT_LOG bot.log` 回溯。
 - 响应速度相关：`query.style_parallel_cross`（默认 true）让跨群/私聊取样并行执行（原串行会叠加多次 dws 重试）；`query.dws_query_cache_seconds`（默认 45）缓存只读查询成功结果、`query.dws_fail_cache_seconds`（默认 20）在失败后短窗熔断跳过重试。缓存只作用于 `chat +search-msg` 等只读子命令，发消息/转发/事件流不缓存。
 - 回答生成链：`llm.strong_chain` 按实测可用性/延迟排序（xiaomi → gemma → liquid → deepseek-chat），已移除持续报错的 `deepseek/deepseek-v4.1-flash`。`llm.intent_model.model_chain` 是意图分析专用链，失败后回退 `llm.model_chain`。`llm.fail_cooldown_threshold`（默认 1）表示模型失败 1 次即进入冷却：鉴权/空输出按 `model_cooldown_seconds`，限流按 `rate_limit_cooldown_seconds`，网络抖动按 `transient_cooldown_seconds`。
-- `intent_context.lazy_context`（默认 true）：本地意图命中（取名/Jenkins/吐槽/月报等）时不再拉取群聊上下文做指代消解——这些意图只吃当前消息，上下文原本就是白拉；只有走 LLM 分类时才拉，精确度不变。设 false 可恢复旧的「先拉上下文」行为做 A/B 对照。
+- `intent_context.lazy_context`（默认 true）与 `context_on_demand`：自包含请求不再拉取群聊上下文；只有代词、省略或引用出现时才拉上下文并做指代消解，消解结果作为路由输入。设 `lazy_context=false` 可恢复旧的「先拉上下文」行为做 A/B 对照。
 - `intent_context.confidence_threshold_chat`（默认 0.35）：普通聊天单独用更低的置信度门控，Dify 对短句闲聊常给 0.4，直接回答比反问体验更好；执行类意图继续使用 `confidence_threshold`（默认 0.5）。
 - 意图分析提速 P0：`intent_context.context_on_demand=true` 时，只有出现代词、省略或引用才拉群消息并跑指代消解；`dify.classify_timeout_seconds=8`、`classify_slow_seconds=5` 让慢调用也计入熔断；`classify_prompt_mode=compact` 只发请求正文（提示词留在 Dify 应用）；`intent_context.classify_cache_seconds=300` 缓存归一化后的分类结果。`INTENT_LOG.intent_stage_ms` 记录每阶段耗时。
-- 意图分析提速 P1：`llm.reference_model.model_chain` 让指代消解优先走快模型；`intent_engine` 新增 `websearch`、`chat`、`query` 三条高精度预分类规则，清晰天气/观点/文档问题不再走 Dify，仍保留 veto 防止误抢 ERP、带代词和消息检索类问题。
+- 意图分析提速 P1（现作为路由兜底保留）：`llm.reference_model.model_chain` 让指代消解优先走快模型；`intent_engine` 的 `websearch`、`chat`、`query` 预分类规则只在 LLM 路由不可用时使用，避免兜底链路每条都等 Dify。
 
-### 新增一个意图（不再改 6 处硬编码）
+### 新增一个能力（不写关键词/正则）
 
-只需在 `bot.py` 的 `build_intent_registry()` 里追加一条声明，无需改 `analyse_intent_for_mode`、`classify_intent` 白名单或提示词：
+正常请求由 LLM 能力路由选择分支。新增功能时，在 `llm_capability_router.py` 的 `CAPABILITY_SPECS` 里加一条自然语言能力声明，再在 `bot.py::_process_event_impl()` 里按 `intent["type"]` 接执行分支即可：
 
 ```python
-_ie.register_custom(
-    reg, "my_intent",
-    triggers=[(r"关键词一|关键词二", 8)],   # 命中加分
-    vetoes=[r"互斥说法"],                  # 命中即否决（消歧）
-    requires=[r"必需要素"],                # 必须命中才成立
-    slots={"person": lambda t: _ie.extract_person(t, reg.bot_names),
-           "days": lambda t: _ie.extract_days(t)},  # 复用通用槽位
-    priority=70,                           # 同分时的仲裁优先级
-    handler=lambda text, slots: my_local_intent(text),  # 复用既有业务逻辑
-    actions=True,
-)
+{
+    "type": "my_intent",
+    "description": "用一句话说明这个能力能做什么",
+    "when_to_use": ["用户想完成什么", "什么上下文适合用它"],
+    "when_not_to_use": ["哪些情况不能选它", "与相邻能力的边界"],
+    "slots": {
+        "keyword": {"type": "string", "description": "要处理的核心对象"}
+    },
+    "examples": ["一个用户可能怎么说"],
+    "counterexamples": ["一个容易被误抢的说法应该走哪个能力"],
+}
 ```
 
-白名单由注册表自动导出；`test_intent_engine.py` 演示了「只加一条 spec 就能识别新场景」。
+不需要维护关键词表、veto 正则或优先级；`test_llm_capability_router.py` 用「提示词里没有的说法」验证同义改写仍能被模型选中。`intent_engine.py` 的 `register_custom` 只用于应急兜底能力，不再作为正常分支的首选配置方式。
 
 ## 安全
 

@@ -48,30 +48,35 @@ for text in real_calls:
     check("real_bot_calls", (a.intent or {}).get("type") == "bot_calls",
           repr(text[:30]) + " -> " + str((a.intent or {}).get("type")))
 
-# 3) 端到端：事故原句本地预分类为 chat（P1 提速），不产生 bot_calls
+# 3) 端到端：LLM 能力路由给出 chat 后，不产生 bot_calls，也不走旧分类器
 orig_ctx = g.build_intent_context
 orig_res = g.resolve_references
 orig_cls = g.classify_intent
+orig_route = g.llm_route_intent
 seen = []
 g.build_intent_context = lambda ev, c: "CTX:" + c
 g.resolve_references = lambda t: (t, [])
-def fake_classify(text):
+def fake_route(text, mode="@", context=""):
     seen.append(text)
     return {"type": "chat", "confidence": 0.9,
             "intent_words": "对劳动合同关系转移发表看法"}
+g.llm_route_intent = fake_route
+def fake_classify(text):
+    raise AssertionError("路由已命中，不应该调用旧 LLM 分类")
 g.classify_intent = fake_classify
 try:
     ev = {"sender": "赖福彬", "conversation_id": g.CFG["conversation_id"]}
     text = "@小bug @智能小助手2 @biu++ 对于员工劳动合同关系转移这件事怎么看？"
     it, words, low = g.analyse_intent_for_mode(ev, text, msg_id="labor-e2e")
     check("e2e_not_bot_calls", it.get("type") != "bot_calls", it.get("type"))
-    check("e2e_fast_local_chat", len(seen) == 0,
-          f"llm calls={len(seen)} (P1 local preclassifier should handle it)")
+    check("e2e_llm_route_used", len(seen) == 1,
+          f"route calls={len(seen)}")
     check("e2e_words", "劳动合同" in words, words)
 finally:
     g.build_intent_context = orig_ctx
     g.resolve_references = orig_res
     g.classify_intent = orig_cls
+    g.llm_route_intent = orig_route
 
 print("RESULT:", "ALL PASS" if not fails else f"FAILED {fails}")
 sys.exit(0 if not fails else 1)

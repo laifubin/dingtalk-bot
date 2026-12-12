@@ -33,6 +33,11 @@ try:
 except Exception:  # 引擎缺失时降级到旧 OR 链，机器人不停摆
     _ie = None
 
+try:
+    import llm_capability_router as _cap_router_mod
+except Exception:  # 路由器缺失时降级到声明式引擎/旧 OR 链，机器人不停摆
+    _cap_router_mod = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 SEEN_PATH = os.path.join(BASE_DIR, "seen.json")
@@ -3568,6 +3573,7 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
 
 
 INTENT_CTX = CFG.get("intent_context") or {}
+CAPABILITY_ROUTER_CFG = CFG.get("llm_capability_router") or {}
 
 
 # ---------------------------------------------------------------------------
@@ -3788,6 +3794,53 @@ REFERENCE_MODEL_CHAIN = (
 def reference_llm(messages, **kwargs):
     """LLM call for reference resolution, using the lightweight model chain."""
     return llm_request(messages, prefer_chain=REFERENCE_MODEL_CHAIN or None, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# LLM 能力路由：功能分支由 LLM 依据能力清单自主选择，不再靠关键词/正则命中。
+# 只有斜杠指令、附件、URL、分支合并语法等确定性入口仍在 _process_event_impl
+# 前置拦截；intent_engine / local_*_intent 仅在路由失败时应急兜底。
+# ---------------------------------------------------------------------------
+_CAPABILITY_ROUTER = None
+
+
+def build_capability_router(force=False):
+    """Build (once) the LLM capability router declared in config.json."""
+    global _CAPABILITY_ROUTER
+    if _CAPABILITY_ROUTER is not None and not force:
+        return _CAPABILITY_ROUTER
+    if _cap_router_mod is None or not CAPABILITY_ROUTER_CFG.get("enabled", True):
+        return None
+    cfg = CFG.get("llm") or {}
+    router_model_cfg = cfg.get("router_model") or cfg.get("reference_model") or {}
+    chain = (
+        list(router_model_cfg.get("model_chain") or [])
+        if router_model_cfg.get("enabled", True) else []
+    )
+
+    def call(messages, **kwargs):
+        return llm_request(messages, prefer_chain=chain or None, **kwargs)
+
+    _CAPABILITY_ROUTER = _cap_router_mod.CapabilityRouter(
+        call,
+        cache_seconds=int(CAPABILITY_ROUTER_CFG.get("cache_seconds", 300) or 0),
+        min_confidence=float(CAPABILITY_ROUTER_CFG.get("min_confidence", 0) or 0),
+        retries=int(CAPABILITY_ROUTER_CFG.get("retries", 1) or 0),
+        max_tokens=int(CAPABILITY_ROUTER_CFG.get(
+            "max_tokens", cfg.get("classify_max_tokens", 1200)) or 1200),
+        bot_names=list(_all_bot_names()),
+    )
+    log("INFO", f"LLM capability router built: "
+                f"{len(_CAPABILITY_ROUTER.allowed_types)} capabilities")
+    return _CAPABILITY_ROUTER
+
+
+def llm_route_intent(text, mode="@", context=""):
+    """Ask the LLM to choose one capability and return a normalised intent dict."""
+    router = build_capability_router()
+    if router is None:
+        raise RuntimeError("capability router disabled")
+    return router.route(text, mode=mode, context=context)
 
 
 def is_bot_sender(sender, sender_id=""):
@@ -4254,8 +4307,8 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
     # 1) context + reference resolution —— 按需执行（owner 2026-12-12 P0）
     # 只有出现代词/省略/引用时才拉群消息并跑指代消解；自包含问题直接送分类器。
     # 实测原来两步固定耗时 1.8s + 2.2~3.5s，且无指代时纯浪费。
-    _stage = {"engine_ms": 0.0, "context_ms": 0.0,
-              "resolve_ms": 0.0, "classify_ms": 0.0}
+    _stage = {"engine_ms": 0.0, "context_ms": 0.0, "resolve_ms": 0.0,
+              "classify_ms": 0.0, "router_ms": 0.0}
     _ctx_cache = {"text": None}
     _need_ctx = ((not INTENT_CTX.get("context_on_demand", True))
                  or needs_intent_context(event, content)
@@ -4280,57 +4333,89 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
         return _ctx_cache["text"]
 
     # 2) classification
-    # 优化点 1/3：双通道声明式引擎优先。整句解读 + 逐句分析，用 veto/requires/
-    # priority 仲裁，不再依赖 OR 链排列顺序；引擎无候选则回退旧 OR 链与 LLM。
+    # owner 2026-12-13：功能分支改为 LLM 能力路由自主选择。
+    # 能力清单（llm_capability_router.py）描述每个功能「能做什么/不能做什么」，
+    # 不再用 trigger/veto/require 关键词决定正常请求走哪条分支。
+    # 旧声明式引擎/local_*_intent 只作为路由失败时的应急兜底保留。
     # 关闭惰性拉取时预热上下文，恢复旧行为（用于 A/B 对照排障）
     if not INTENT_CTX.get("lazy_context", True):
         get_classify_text()
+
+    intent = None
     local_intent = None
     engine_trace = ""
     analysis = None
-    if _ie is not None and INTENT_CTX.get("engine_enabled", True):
+    route_source = "fallback"
+    routed = False
+
+    if CAPABILITY_ROUTER_CFG.get("enabled", True):
         try:
-            _t_engine = time.time()
-            reg = build_intent_registry()
-            if reg is not None:
-                analysis = reg.analyse(content)
-                local_intent = analysis.intent
-                _stage["engine_ms"] = (time.time() - _t_engine) * 1000
-                if INTENT_CTX.get("engine_trace_log", True) and analysis.trace:
-                    engine_trace = analysis.trace_text()
-                    log("INFO", f"INTENT_ENGINE msg={msg_id} {analysis.trace_text()}")
+            _t_router = time.time()
+            routed_intent = llm_route_intent(
+                get_classify_text(), mode=mode)
+            _stage["router_ms"] = (time.time() - _t_router) * 1000
+            if not isinstance(routed_intent, dict) or not routed_intent.get("type"):
+                raise RuntimeError("empty capability route result")
+            intent = routed_intent
+            routed = True
+            route_source = "llm_capability"
         except Exception as exc:
-            log("WARN", f"intent engine failed msg={msg_id}: "
-                        f"{type(exc).__name__}: {str(exc)[:120]}")
-            local_intent = None
-    if local_intent is None:
-        # 旧链路兜底：引擎未覆盖的意图（含 LLM 分类）保持原行为。
-        local_intent = (
-            local_jenkins_intent(content)
-            or local_monthly_report_intent(content)
-            or local_calendar_intent(content)
-            or local_dify_intent(content)
-            or local_inference_intent(content)
-            or local_roast_intent(content)
-            or local_bot_naming_intent(content)
-            or local_style_summary_intent(content)
-            or local_erp_doc_intent(content)
-            or local_bot_calls_intent(content))
-    if local_intent:
-        intent = local_intent
-    else:
-        # 只有走到 LLM 分类才拉上下文（含指代消解），本地命中时不白拉 dws
-        try:
-            _t_classify = time.time()
-            intent = classify_intent(get_classify_text())
-            _stage["classify_ms"] = (time.time() - _t_classify) * 1000
-        except Exception as exc:
-            if looks_like_text2image(content):
-                log("WARN", f"intent classify failed, fallback text2image: {exc}")
-                intent = {"type": "text2image"}
-            else:
-                log("WARN", f"intent classify failed, fallback chat: {exc}")
-                intent = {"type": "chat"}
+            log("WARN", f"capability router failed msg={msg_id}: "
+                        f"{type(exc).__name__}: {str(exc)[:160]}")
+            if not CAPABILITY_ROUTER_CFG.get("fallback_to_local", True):
+                if looks_like_text2image(content):
+                    intent = {"type": "text2image", "confidence": 0.6}
+                else:
+                    intent = {"type": "chat", "confidence": 0.6,
+                              "intent_words": str(content or "")[:160]}
+                routed = True
+                route_source = "router_fail_chat"
+
+    if not routed:
+        # 应急兜底 1：声明式引擎（旧链路，仍保留关键词能力用于排障/灰度回退）
+        if _ie is not None and INTENT_CTX.get("engine_enabled", True):
+            try:
+                _t_engine = time.time()
+                reg = build_intent_registry()
+                if reg is not None:
+                    analysis = reg.analyse(content)
+                    local_intent = analysis.intent
+                    _stage["engine_ms"] = (time.time() - _t_engine) * 1000
+                    if INTENT_CTX.get("engine_trace_log", True) and analysis.trace:
+                        engine_trace = analysis.trace_text()
+                        log("INFO", f"INTENT_ENGINE msg={msg_id} {analysis.trace_text()}")
+            except Exception as exc:
+                log("WARN", f"intent engine failed msg={msg_id}: "
+                            f"{type(exc).__name__}: {str(exc)[:120]}")
+                local_intent = None
+        # 应急兜底 2：旧 OR 链
+        if local_intent is None:
+            local_intent = (
+                local_jenkins_intent(content)
+                or local_monthly_report_intent(content)
+                or local_calendar_intent(content)
+                or local_dify_intent(content)
+                or local_inference_intent(content)
+                or local_roast_intent(content)
+                or local_bot_naming_intent(content)
+                or local_style_summary_intent(content)
+                or local_erp_doc_intent(content)
+                or local_bot_calls_intent(content))
+        if local_intent:
+            intent = local_intent
+        else:
+            # 应急兜底 3：旧 Dify/LLM 分类提示词
+            try:
+                _t_classify = time.time()
+                intent = classify_intent(get_classify_text())
+                _stage["classify_ms"] = (time.time() - _t_classify) * 1000
+            except Exception as exc:
+                if looks_like_text2image(content):
+                    log("WARN", f"intent classify failed, fallback text2image: {exc}")
+                    intent = {"type": "text2image"}
+                else:
+                    log("WARN", f"intent classify failed, fallback chat: {exc}")
+                    intent = {"type": "chat"}
 
     # 3) confidence gate
     low_conf = False
@@ -4405,6 +4490,7 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             "confidence": intent.get("confidence"),
             "words": intent_words[:80],
             "low_conf": low_conf,
+            "route_source": route_source,
             "engine_trace": engine_trace[:400],
             "multi_actions": analysis.multi if analysis else False,
             "intent_stage_ms": {k: int(v) for k, v in _stage.items()},
@@ -10378,7 +10464,8 @@ def maybe_reload_config():
     global RECALL_KEYS_PATH, RECALL_KEYS_CAP, FALLBACK_TO_WEBHOOK
     global PERSONAL_INFO, RECALL_CFG, WEB_FETCH_CFG, VISION_CFG
     global SELF_MEMORY_CFG, SELF_MEMORY_PATH, SELF_MEMORY_MAX, SELF_MEMORY_TOP_K
-    global INTENT_CTX, COMPANION, COMPANION_ENABLE_CMD, COMPANION_DISABLE_CMD
+    global INTENT_CTX, CAPABILITY_ROUTER_CFG, _CAPABILITY_ROUTER
+    global COMPANION, COMPANION_ENABLE_CMD, COMPANION_DISABLE_CMD
     global RELAY, DIFY_CFG, DIFY_WEBPAGE_CFG, DIFY_TEXT_ANALYST_CFG
     global DIFY_CONVERSATION_CFG, DIFY_REWRITE_CFG
     global DIFY_KNOWLEDGE_CFG, DIFY_ADVISOR_CFG
@@ -10415,6 +10502,8 @@ def maybe_reload_config():
     SELF_MEMORY_MAX = int(SELF_MEMORY_CFG.get("max_items", 500))
     SELF_MEMORY_TOP_K = int(SELF_MEMORY_CFG.get("top_k", 4))
     INTENT_CTX = CFG.get("intent_context") or {}
+    CAPABILITY_ROUTER_CFG = CFG.get("llm_capability_router") or {}
+    _CAPABILITY_ROUTER = None
     COMPANION = CFG.get("companion") or {}
     COMPANION_ENABLE_CMD = COMPANION.get("enable_command", "/开启陪聊服务")
     COMPANION_DISABLE_CMD = COMPANION.get("disable_command", "/关闭陪聊服务")

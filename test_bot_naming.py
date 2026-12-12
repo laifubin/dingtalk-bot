@@ -41,16 +41,22 @@ profile = g.local_bot_naming_intent("总结一下陈潘的聊天画风")
 check("no_hijack_profile", profile is None, profile)
 
 # ---------------------------------------------------------------------------
-# 3) 完整分析链路：取名句子必须在 LLM 分类之前被本地意图截获
+# 3) 完整分析链路：LLM 能力路由给出 bot_naming 后不得再调用旧分类器
 # ---------------------------------------------------------------------------
 orig_ctx = g.build_intent_context
 orig_ref = g.resolve_references
 orig_cls = g.classify_intent
+orig_route = g.llm_route_intent
 orig_gate = g.INTENT_CTX.get("confidence_gate")
 g.build_intent_context = lambda ev, c: c
 g.resolve_references = lambda t: (t, [])
+g.llm_route_intent = lambda text, mode="@", context="": {
+    "type": "bot_naming", "person": "陈潘", "days": 0,
+    "intent_words": "参考陈潘的说话风格，给他的机器人取一个名字",
+    "confidence": 0.95,
+}
 def boom(*a, **k):
-    raise AssertionError("取名请求不应该调用 LLM 分类")
+    raise AssertionError("路由已命中，不应该调用旧 LLM 分类")
 g.classify_intent = boom
 g.INTENT_CTX["confidence_gate"] = False
 try:
@@ -63,6 +69,7 @@ finally:
     g.build_intent_context = orig_ctx
     g.resolve_references = orig_ref
     g.classify_intent = orig_cls
+    g.llm_route_intent = orig_route
     if orig_gate is not None:
         g.INTENT_CTX["confidence_gate"] = orig_gate
 

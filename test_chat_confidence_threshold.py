@@ -23,6 +23,9 @@ def check(name, cond, detail=""):
 
 
 orig_classify = g.classify_intent
+orig_route = g.llm_route_intent
+route_result = {"type": "chat", "confidence": 0.4, "intent_words": "继续聊"}
+g.llm_route_intent = lambda text, mode="@", context="": dict(route_result)
 orig_ctx = dict(g.INTENT_CTX)
 orig_context = g.build_intent_context
 orig_resolve = g.resolve_references
@@ -42,7 +45,7 @@ g.INTENT_CTX.update({
 })
 
 try:
-    g.classify_intent = lambda text: {
+    route_result = {
         "type": "chat", "confidence": 0.4, "intent_words": "继续聊"}
     intent, words, low = g.analyse_intent_for_mode(
         {"sender": "测试用户"}, "@biu++ 你觉得呢", msg_id="chat-low",
@@ -51,7 +54,7 @@ try:
     check("chat_no_clarify_sent", not sent, f"sent={len(sent)}")
     check("chat_words_kept", "继续聊" in words, words)
 
-    g.classify_intent = lambda text: {
+    route_result = {
         "type": "websearch", "confidence": 0.4, "intent_words": "搜一下"}
     sent.clear()
     intent, words, low = g.analyse_intent_for_mode(
@@ -60,7 +63,7 @@ try:
     check("action_conf_0.4_still_low_conf", low is True, f"low={low} type={intent.get('type')}")
     check("action_clarify_sent", len(sent) == 1, f"sent={len(sent)}")
 
-    g.classify_intent = lambda text: {
+    route_result = {
         "type": "chat", "confidence": 0.2, "intent_words": "继续聊"}
     sent.clear()
     intent, words, low = g.analyse_intent_for_mode(
@@ -69,6 +72,7 @@ try:
     check("chat_conf_0.2_still_low_conf", low is True, f"low={low}")
 finally:
     g.classify_intent = orig_classify
+    g.llm_route_intent = orig_route
     g.INTENT_CTX.clear()
     g.INTENT_CTX.update(orig_ctx)
     g.build_intent_context = orig_context

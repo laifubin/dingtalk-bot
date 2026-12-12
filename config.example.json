@@ -52,6 +52,15 @@
       ],
       "note": "指代消解专用链：短上下文补代词优先快模型，失败兜底强模型"
     },
+    "router_model": {
+      "enabled": true,
+      "model_chain": [
+        "xiaomi/mimo-v2.6-flash-mopd",
+        "google/gemma-3-27b-it",
+        "deepseek/deepseek-chat"
+      ],
+      "note": "能力路由专用链：优先快模型，失败按链降级；不填时回退 reference_model。"
+    },
     "max_tokens": 900,
     "temperature": 0.7,
     "classify_max_tokens": 1200,
@@ -85,6 +94,15 @@
     "low_conf_reasoning": false,
     "low_conf_reasoning_min_gain": 0.15,
     "low_conf_rewrite_max_tokens": 200
+  },
+  "llm_capability_router": {
+    "enabled": true,
+    "fallback_to_local": true,
+    "cache_seconds": 300,
+    "min_confidence": 0.0,
+    "retries": 1,
+    "max_tokens": 1200,
+    "note": "功能分支由 LLM 依据能力清单自主选择；关键词/正则仅作为路由失败时的应急兜底。"
   },
   "vision": {
     "model_chain": [

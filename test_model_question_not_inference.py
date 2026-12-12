@@ -46,6 +46,7 @@ for text in INFERENCE_CASES:
     check("real_inference_kept", g.is_inference_question(text), text)
 
 orig_classify = g.classify_intent
+orig_route = g.llm_route_intent
 orig_context = g.build_intent_context
 orig_resolve = g.resolve_references
 orig_ctx = dict(g.INTENT_CTX)
@@ -59,6 +60,8 @@ g.INTENT_CTX.update({
     "low_conf_reasoning": False,
 })
 g.classify_intent = lambda text: {
+    "type": "chat", "confidence": 0.95, "intent_words": text}
+g.llm_route_intent = lambda text, mode="@", context="": {
     "type": "chat", "confidence": 0.95, "intent_words": text}
 g.build_intent_context = lambda event, content: content
 g.resolve_references = lambda text: (text, [])
@@ -77,6 +80,7 @@ try:
           (answer or "")[:140])
 finally:
     g.classify_intent = orig_classify
+    g.llm_route_intent = orig_route
     g.build_intent_context = orig_context
     g.resolve_references = orig_resolve
     g.INTENT_CTX.clear()

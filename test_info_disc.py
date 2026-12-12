@@ -1,5 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Verify the info-discrimination rules injected into classify_intent (real LLM)."""
+"""Verify capability-router info discrimination with the real LLM.
+
+旧版本验证 classify_intent 的硬编码提示词；现在功能分支由能力清单 + LLM
+自主选择，因此改为验证 llm_route_intent 的输出。
+"""
 import os
 import sys
 import io
@@ -49,7 +53,7 @@ CASES = [
 fails = []
 for q, checker in CASES:
     try:
-        intent = g.classify_intent(q)
+        intent = g.llm_route_intent(q, mode="@助手")
         ok, detail = checker(intent)
     except Exception as exc:
         ok, detail = False, f"EXC {type(exc).__name__}: {exc}"
