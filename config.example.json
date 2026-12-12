@@ -210,7 +210,10 @@
     "recall_keys_file": "recall_keys.json",
     "recall_keys_cap": 500,
     "timeout_seconds": 30,
-    "fallback_to_webhook": false
+    "fallback_to_webhook": false,
+    "reply_split_chars": 1800,
+    "reply_split_max_parts": 8,
+    "reply_split_gap_seconds": 0.35
   },
   "companion": {
     "enable_command": "/开启陪聊服务",

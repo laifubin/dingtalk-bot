@@ -68,6 +68,11 @@ SEND_TIMEOUT = int(SEND.get("timeout_seconds", 30))
 RECALL_KEYS_PATH = os.path.join(BASE_DIR, SEND.get("recall_keys_file", "recall_keys.json"))
 RECALL_KEYS_CAP = int(SEND.get("recall_keys_cap", 500))
 FALLBACK_TO_WEBHOOK = bool(SEND.get("fallback_to_webhook", False))
+# Long replies are sent as several messages so DingTalk never truncates them
+# (owner 2026-12-12). 0 disables splitting; see _split_reply_text().
+REPLY_SPLIT_CHARS = int(SEND.get("reply_split_chars", 1800) or 0)
+REPLY_SPLIT_MAX_PARTS = max(1, int(SEND.get("reply_split_max_parts", 8) or 8))
+REPLY_SPLIT_GAP = float(SEND.get("reply_split_gap_seconds", 0.35) or 0)
 PERSONAL_INFO = CFG.get("personal_info") or {}
 RECALL_CFG = CFG.get("recall") or {}
 JENKINS = CFG.get("jenkins") or {}
@@ -620,16 +625,79 @@ def _send_webhook_markdown_impl(text, title="", at_user_ids=None):
     return _webhook_post(payload)
 
 
+_SPLIT_UNSET = object()
+
+
+def _split_reply_text(content):
+    """Split a too-long reply into ordered messages instead of one truncated one.
+
+    Reuses ``_split_md_chunks`` (document full-text mode) so code fences and
+    line boundaries survive the cut. Returns [] when splitting is disabled or
+    unnecessary. Each part carries a ``(i/n)`` marker for readability.
+    """
+    text = str(content or "")
+    limit = REPLY_SPLIT_CHARS
+    if limit <= 0 or len(text) <= limit:
+        return []
+    parts = _split_md_chunks(text, chunk=limit)
+    if len(parts) <= 1:
+        return []
+    cap = REPLY_SPLIT_MAX_PARTS
+    if len(parts) > cap:
+        # Avoid flooding the group by re-cutting with a wider chunk. Folding
+        # the tail into one part would make THAT part long enough to be
+        # truncated again, defeating the whole point.
+        wider = min(4000, max(limit, -(-len(text) // cap) + 1))
+        parts = _split_md_chunks(text, chunk=wider)
+        if len(parts) > cap:  # extreme line-boundary case: fold the tail
+            # chunks keep their own line endings; "" avoids injecting a "\n".
+            parts = parts[:cap - 1] + ["".join(parts[cap - 1:])]
+    n = len(parts)
+    return [f"（{i}/{n}）\n{p}" for i, p in enumerate(parts, 1)]
+
+
+def _send_split_reply(content, send_one, at_user_ids=None):
+    """Send a long reply as several messages; returns (did_split, last_result).
+
+    ``send_one(part, ids, index)`` performs the single-message send. @mentions
+    are attached to the first part only so people are not pinged repeatedly.
+    """
+    parts = _split_reply_text(content)
+    if not parts:
+        return False, _SPLIT_UNSET
+    result = _SPLIT_UNSET
+    n = len(parts)
+    for i, part in enumerate(parts, 1):
+        result = send_one(part, at_user_ids if i == 1 else None, i)
+        if i < n and REPLY_SPLIT_GAP > 0:
+            time.sleep(REPLY_SPLIT_GAP)
+    log("INFO", f"long reply split into {n} messages chars={len(str(content or ''))}")
+    return True, result
+
+
 def send_webhook(content, at_user_ids=None):
     """Public sender: record the reply for later feedback attribution."""
-    result = _send_webhook_impl(content, at_user_ids=at_user_ids)
+    sent, result = _send_split_reply(
+        content,
+        lambda part, ids, i: _send_webhook_impl(part, at_user_ids=ids),
+        at_user_ids=at_user_ids)
+    if not sent:
+        result = _send_webhook_impl(content, at_user_ids=at_user_ids)
     _rf_record_reply(content)
     return result
 
 
 def send_webhook_markdown(text, title="", at_user_ids=None):
     """Public markdown sender: same feedback ledger hook as send_webhook."""
-    result = _send_webhook_markdown_impl(text, title=title, at_user_ids=at_user_ids)
+    sent, result = _send_split_reply(
+        text,
+        lambda part, ids, i: _send_webhook_markdown_impl(
+            part,
+            title=(title or _md_title(text)) if i == 1 else f"（续 {i}）",
+            at_user_ids=ids),
+        at_user_ids=at_user_ids)
+    if not sent:
+        result = _send_webhook_markdown_impl(text, title=title, at_user_ids=at_user_ids)
     _rf_record_reply(text)
     return result
 
@@ -10493,6 +10561,7 @@ def maybe_reload_config():
     global _CFG_MTIME, _CFG_SIGNATURE, JENKINS, GITLAB, MERGE_CFG, BOT_INSTANCES
     global VIDEO, SEND, SEND_MODE, BOT_ROBOT_CODE, SEND_TIMEOUT
     global RECALL_KEYS_PATH, RECALL_KEYS_CAP, FALLBACK_TO_WEBHOOK
+    global REPLY_SPLIT_CHARS, REPLY_SPLIT_MAX_PARTS, REPLY_SPLIT_GAP
     global PERSONAL_INFO, RECALL_CFG, WEB_FETCH_CFG, VISION_CFG
     global SELF_MEMORY_CFG, SELF_MEMORY_PATH, SELF_MEMORY_MAX, SELF_MEMORY_TOP_K
     global INTENT_CTX, CAPABILITY_ROUTER_CFG, _CAPABILITY_ROUTER
@@ -10523,6 +10592,9 @@ def maybe_reload_config():
         BASE_DIR, SEND.get("recall_keys_file", "recall_keys.json"))
     RECALL_KEYS_CAP = int(SEND.get("recall_keys_cap", 500))
     FALLBACK_TO_WEBHOOK = bool(SEND.get("fallback_to_webhook", False))
+    REPLY_SPLIT_CHARS = int(SEND.get("reply_split_chars", 1800) or 0)
+    REPLY_SPLIT_MAX_PARTS = max(1, int(SEND.get("reply_split_max_parts", 8) or 8))
+    REPLY_SPLIT_GAP = float(SEND.get("reply_split_gap_seconds", 0.35) or 0)
     PERSONAL_INFO = CFG.get("personal_info") or {}
     RECALL_CFG = CFG.get("recall") or {}
     WEB_FETCH_CFG = CFG.get("web_fetch") or {}
