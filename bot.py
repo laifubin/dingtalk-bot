@@ -9332,8 +9332,14 @@ _INFERENCE_SKIP_RE = re.compile(
 
 
 def is_inference_question(text):
-    """True for grounded guesses: 'what did X eat' / 'who is off tonight'."""
+    """True for grounded guesses: 'what did X eat' / 'who is off tonight'.
+
+    owner 2026-12-12：模型身份询问会被推断正则里的「用…什么」命中
+    （如「使用的是什么模型」），但它是身份/能力问题，不该查群消息推测。
+    """
     t = str(text or "")
+    if is_model_question(t):
+        return False
     return bool(_INFERENCE_Q_RE.search(t) and not _INFERENCE_SKIP_RE.search(t))
 
 
