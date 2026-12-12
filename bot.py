@@ -4405,25 +4405,48 @@ INTENT_SYSTEM_PROMPT = (
 
 
 
+# owner 2026-12-12：Dify 分类后端熔断。实测 Dify 分类接口持续 HTTP 400，
+# 每条兜底消息白等 ~12s 才回退本地 LLM。连续失败达阈值后短窗内直接走本地。
+_DIFY_CLASSIFY_FAILS = 0
+_DIFY_CLASSIFY_OPEN_UNTIL = 0.0
+
+
+def _dify_classify_tripped():
+    return time.time() < _DIFY_CLASSIFY_OPEN_UNTIL
+
+
 def _intent_llm_for_classify(system, content):
     """Route intent classification to Dify or local LLM; auto-fallback.
 
     owner 2026-12-07：意图分类是纯 LLM 任务，迁到 Dify 后在画布里调提示词、
     看追踪更方便；本地快捷路径不变，Dify 失败时自动回退原链路。
+    owner 2026-12-12：加连续失败熔断，避免坏后端每条消息白等超时。
     """
+    global _DIFY_CLASSIFY_FAILS, _DIFY_CLASSIFY_OPEN_UNTIL
     backend = str((DIFY_CFG.get("classify_backend") or "local")).lower()
-    if backend in ("dify", "dify_only") and _dify_enabled():
+    threshold = max(1, int(DIFY_CFG.get("classify_fail_threshold", 2)))
+    cooldown = max(30, int(DIFY_CFG.get("classify_fail_cooldown", 600)))
+    if (backend in ("dify", "dify_only") and _dify_enabled()
+            and not _dify_classify_tripped()):
         try:
             answer = dify_chat(
                 f"{system}\n\n{content}",
                 conversation_id=DIFY_CFG.get("classify_conversation_id", ""),
             )
             if answer:
+                _DIFY_CLASSIFY_FAILS = 0
                 return answer
-            log("WARN", "dify classify returned empty, fallback local")
+            raise RuntimeError("empty answer")
         except Exception as exc:
-            log("WARN", f"dify classify failed "
-                        f"({type(exc).__name__}: {exc}), fallback local")
+            _DIFY_CLASSIFY_FAILS += 1
+            log("WARN", f"dify classify failed ({type(exc).__name__}: {exc}), "
+                        f"fallback local (fails={_DIFY_CLASSIFY_FAILS})")
+            if _DIFY_CLASSIFY_FAILS >= threshold:
+                _DIFY_CLASSIFY_OPEN_UNTIL = time.time() + cooldown
+                log("WARN", f"dify classify circuit OPEN for {cooldown}s, "
+                            f"use local LLM directly")
+    elif _dify_classify_tripped():
+        log("DEBUG", "dify classify circuit open, skip to local")
     return intent_llm(
         [{"role": "system", "content": system},
          {"role": "user", "content": content}],
