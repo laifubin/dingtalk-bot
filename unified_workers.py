@@ -107,6 +107,35 @@ def _git(*args: str) -> str:
     return proc.stdout.strip()
 
 
+def _read_head() -> str:
+    """Read current HEAD without spawning git.
+
+    The 10s code-reload poll used to call ``git rev-parse HEAD`` on Windows.
+    With CREATE_NO_WINDOW in a detached worker, the git shim starts returning
+    rc=5 after a few dozen calls, so the watcher silently stopped tracking
+    commits.  Reading .git/HEAD directly is faster and has no console side
+    effect at all.
+    """
+    try:
+        git_dir = BASE_DIR / ".git"
+        raw = (git_dir / "HEAD").read_text(encoding="utf-8").strip()
+        if raw.startswith("ref: "):
+            ref = raw[5:].strip()
+            ref_file = git_dir / ref
+            if ref_file.is_file():
+                return ref_file.read_text(encoding="utf-8").strip()
+            packed = git_dir / "packed-refs"
+            if packed.is_file():
+                for line in packed.read_text(encoding="utf-8").splitlines():
+                    if line.endswith(" " + ref):
+                        return line.split(" ", 1)[0].strip()
+            return ""
+        return raw
+    except Exception as exc:
+        log("WARN", f"read HEAD failed: {type(exc).__name__}: {exc}")
+        return ""
+
+
 def _load_reload_state() -> Dict[str, Any]:
     try:
         obj = json.loads(RELOAD_STATE.read_text(encoding="utf-8"))
@@ -140,7 +169,7 @@ def _code_reload_loop() -> None:
         return
     interval = max(5, int(cfg.get("poll_seconds", 10)))
     state = _load_reload_state()
-    last = str(state.get("head") or "").strip() or _git("rev-parse", "HEAD")
+    last = str(state.get("head") or "").strip() or _read_head()
     if last and last != state.get("head"):
         state["head"] = last
         _save_reload_state(state)
@@ -151,7 +180,7 @@ def _code_reload_loop() -> None:
             if not _running:
                 return
             time.sleep(1)
-        head = _git("rev-parse", "HEAD")
+        head = _read_head()
         if not head or head == last:
             continue
         files = [x for x in _git("diff", "--name-only", f"{last}..{head}").splitlines() if x.strip()]
