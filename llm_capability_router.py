@@ -125,6 +125,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "when_not_to_use": [
             "用户明确要求查群聊原始记录",
             "用户问的是公开信息或个人资料",
+            "用户说打探/打听某家店、某项公开服务或公开价格，即使措辞像打听，也属于公开信息搜索",
         ],
         "slots": {
             "question": {"type": "string", "description": "完整原始问题"},
@@ -168,7 +169,10 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     {
         "type": "roast",
         "description": "跟着用户一起吐槽、调侃某件事或某个人，是纯生成聊天，不查群聊证据。",
-        "when_to_use": ["用户想吐槽、吐槽、找槽点、接话调侃、就某件事损一下"],
+        "when_to_use": [
+            "用户想吐槽、找槽点、接话调侃、就某件事损一下",
+            "用户说顺着说两句、接两句、来点好笑的、把可笑之处展开讲讲，本质是想一起调侃",
+        ],
         "when_not_to_use": ["用户要求基于真实发言做画像", "用户只是提出普通问题"],
         "slots": {
             "topic": {"type": "string", "description": "要吐槽的话题或事"},
@@ -177,6 +181,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "examples": [
             "吐槽一下今天的需求变更",
             "说说这个 bug 的槽点",
+            "把那个脱口秀里最好笑的段子接两句",
         ],
     },
     {
@@ -247,7 +252,10 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     {
         "type": "websearch",
         "description": "搜索完全没有内部指向的公开信息，例如天气、菜单、路线、新闻、通用知识。",
-        "when_to_use": ["用户要查店、菜单、天气、新闻、路线、价格或公开的通用知识"],
+        "when_to_use": [
+            "用户要查店、菜单、天气、新闻、路线、价格或公开的通用知识",
+            "用户说打探/打听某家店、某类服务、某个公开价格，本质上是在问公开信息",
+        ],
         "when_not_to_use": [
             "问题带有内部指向，例如我们公司、部门、同事、项目或内部资料",
             "用户问某个人本身的信息",
@@ -255,7 +263,11 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户把我们的/内部的报价、数据、方案和网上公开信息做对比，此时不能只做外部搜索",
         ],
         "slots": {"keyword": {"type": "string", "description": "搜索关键词"}},
-        "examples": ["上海今天天气怎么样", "帮我搜一下79号渔船的菜单"],
+        "examples": [
+            "上海今天天气怎么样",
+            "帮我搜一下79号渔船的菜单",
+            "打探下那家刚开的小馆子什么菜值得点",
+        ],
     },
     {
         "type": "image",
