@@ -4222,7 +4222,13 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             conf = float(intent.get("confidence", 0.9))
         except (TypeError, ValueError):
             conf = 0.9
-        if conf < float(INTENT_CTX.get("confidence_threshold", 0.5)):
+        # 普通聊天容错更高：Dify 对短句闲聊常给 0.4，直接答比反问体验更好。
+        # 执行类意图仍用统一阈值，避免低置信度误执行。
+        if str(intent.get("type") or "") == "chat":
+            conf_min = float(INTENT_CTX.get("confidence_threshold_chat", 0.35))
+        else:
+            conf_min = float(INTENT_CTX.get("confidence_threshold", 0.5))
+        if conf < conf_min:
             # 方案 A：先尝试「强推理补全 → 重分类」，成功提升置信度就采用，
             # 只有 @ 助手做（它会执行任务，值得多花一次推理）；代聊/陪聊
             # 只取 intent_words，不必额外调用。失败/无提升则照旧走反问。
@@ -4237,7 +4243,7 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
                         low_conf = False   # 已恢复，不再反问也不 return
                         log("INFO", f"low-conf recovered msg={msg_id} "
                                     f"type={intent.get('type')} conf={conf:.2f}")
-            if conf < float(INTENT_CTX.get("confidence_threshold", 0.5)):
+            if conf < conf_min:
                 low_conf = True
                 if low_conf_ask:
                     mention = at_mention(

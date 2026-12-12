@@ -64,6 +64,7 @@
     "topic_fetch_messages": 60,
     "confidence_gate": true,
     "confidence_threshold": 0.5,
+    "confidence_threshold_chat": 0.35,
     "exclude_bot_messages": true,
     "two_stage": true,
     "intent_words_max_chars": 160,
