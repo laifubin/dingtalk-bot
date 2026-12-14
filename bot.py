@@ -2885,6 +2885,50 @@ _WEBPAGE_REQUEST_RE = re.compile(
 _WEBPAGE_STOPWORDS = re.compile(
     r"^(一下|这个|那个|网页|网站|页面|链接|文章|内容|帮我|请|给我|"
     r"看看|看下|访问|打开|读一下|总结|总结一下|的|吧|呢|啊)$")
+# owner 2026-12-14 (A)：这些是内部能力的对象，不是网页名。前置网页总结入口
+# 曾把「@biu++ 总结叶智强的聊天画风」当成无 URL 网页请求，搜到百度百科
+# 「叶」字条目并回「没能抓到有效正文」，绕过 style_summary 能力路由。
+# 命中任一内部语义时直接交回能力路由（返回空搜索词）。
+_WEBPAGE_INTERNAL_INTENT_RE = re.compile(
+    r"画风|画像|发言|聊天记录|群聊|群里|群内|本群|谁说过|讨论过|消息|"
+    r"报表|月报|周报|手册|制度|模板|文档|表格|日程|构建|分支|补丁|需求|"
+    r"审批|转发|知识库|取名|取个名|性格|人物|成员|今天|本周|本月|最近|"
+    r"近\s*\d+\s*天|近几天|这段时间", re.I)
+# owner 2026-12-14 (C)：搜索结果与 query 的最低相关性，避免抓到无关词条。
+_WEBPAGE_MIN_RELEVANCE = 0.34
+_WEBPAGE_QUERY_STOP_TOKENS = {
+    "一下", "这个", "那个", "网页", "网站", "页面", "链接", "文章", "内容",
+    "帮我", "给我", "看看", "看下", "访问", "打开", "读一下", "总结",
+    "概括", "摘要", "抓取", "什么", "怎么", "如何", "的", "吧", "呢", "啊",
+}
+
+
+def _webpage_query_tokens(query):
+    """中文 2 字滑窗 + 英文/数字词，用于搜索结果相关性比对。"""
+    s = str(query or "").lower()
+    toks = set(re.findall(r"[a-z0-9]{2,}", s))
+    for seg in re.findall(r"[\u4e00-\u9fa5]{2,}", s):
+        if len(seg) == 2:
+            toks.add(seg)
+        else:
+            for i in range(len(seg) - 1):
+                toks.add(seg[i:i + 2])
+    return {t for t in toks if t not in _WEBPAGE_QUERY_STOP_TOKENS}
+
+
+def _webpage_result_relevance(query, result):
+    """0~1：query 片段在搜索结果 title/snippet 中的命中比例。"""
+    if not isinstance(result, dict):
+        return 0.0
+    toks = _webpage_query_tokens(query)
+    if not toks:
+        return 0.0
+    title = str((result or {}).get("title") or "").lower()
+    # 「叶（汉语汉字）_百度百科」里的「_百度百科」是站点名，不是内容；
+    # 不剥掉会让「访问百度」误判百科词条为高相关，抓到无关正文。
+    title = re.sub(r"[_\-—|｜·]\s*[^_\-—|｜·]{2,14}\s*$", "", title).strip()
+    text = title + " " + str((result or {}).get("snippet") or "").lower()
+    return sum(1 for t in toks if t in text) / len(toks)
 
 
 def _resolve_search_url(url):
@@ -2912,6 +2956,9 @@ def _webpage_query_from_text(text):
     t = re.sub(r"^@\S+\s*", "", t).strip()
     if not _WEBPAGE_REQUEST_RE.search(t):
         return ""
+    if _WEBPAGE_INTERNAL_INTENT_RE.search(t):
+        # 内部能力请求（画风总结/查发言/找文档/日程/构建…）交给 LLM 路由。
+        return ""
     t = _WEBPAGE_REQUEST_RE.sub(" ", t)
     t = re.sub(r"(网页|网站|页面|链接|这篇文章|这个网页|的内容|地址)$", "", t.strip())
     parts = [p for p in re.split(r"[\s，,。；;：:]+", t)
@@ -2935,6 +2982,16 @@ def handle_webpage_summary(event, content, at_ids, sender, msg_id=""):
         except Exception as exc:
             log("WARN", f"webpage search failed: {type(exc).__name__}: {exc}")
             return False
+        # owner 2026-12-14 (C)：百度百科等无关词条不得直接当目标网页抓取。
+        # 按 title/snippet 与 query 的重叠度过滤并重排，仍为空则走原有
+        # 「没找到对应网址」提示，不 fall through 成静默无回复。
+        scored = [(r, _webpage_result_relevance(query, r))
+                  for r in results if isinstance(r, dict)]
+        relevant = [(r, s) for r, s in scored if s >= _WEBPAGE_MIN_RELEVANCE]
+        if len(relevant) != len(results):
+            log("INFO", f"webpage search relevance filtered "
+                        f"{len(results)}->{len(relevant)} query='{query[:30]}'")
+        results = [r for r, _s in sorted(relevant, key=lambda x: -x[1])]
         candidates = [{
             "title": str(r.get("title") or ""),
             "url": str(r.get("url") or ""),
