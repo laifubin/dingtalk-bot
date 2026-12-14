@@ -2473,8 +2473,24 @@ RF_MAX = int(REPLY_FEEDBACK_CFG.get("max_items", 1000))
 RF_TOP_K = int(REPLY_FEEDBACK_CFG.get("context_top_k", 5))
 RF_DAYS = int(REPLY_FEEDBACK_CFG.get("context_days", 7))
 _RF_LOCK = threading.Lock()
-_REPLY_CTX = {}
-_FEEDBACK_SEND_ACTIVE = {"v": False}
+# owner 2026-12-14 (A)：群聊分发改为有界线程池并发处理，回复账本上下文
+# 必须按线程隔离，否则两个请求同时作答时 clear()/update() 会串台，
+# 反馈评分会挂到别人的 incoming_msg_id 上。
+_REPLY_CTX = threading.local()
+_FEEDBACK_SEND_ACTIVE = threading.local()
+
+
+def _reply_ctx():
+    """Current thread's reply ledger context (empty dict when unbound)."""
+    return getattr(_REPLY_CTX, "data", None) or {}
+
+
+def _feedback_send_active():
+    return bool(getattr(_FEEDBACK_SEND_ACTIVE, "value", False))
+
+
+def _set_feedback_send_active(value):
+    _FEEDBACK_SEND_ACTIVE.value = bool(value)
 
 # 分类优先级按命中次数排序；同分时取靠前者。
 _RF_CATEGORIES = (
@@ -2574,24 +2590,24 @@ def _rf_extra_advice(item):
 
 def set_reply_context(event):
     """Bind outgoing messages to the incoming event that caused them."""
-    _REPLY_CTX.clear()
-    _REPLY_CTX.update({
+    _REPLY_CTX.data = {
         "conversation_id": str((event or {}).get("conversation_id") or ""),
         "incoming_msg_id": str((event or {}).get("message_id") or ""),
         "incoming": str((event or {}).get("content") or "")[:300],
         "sender": str((event or {}).get("sender") or ""),
         "bot": _active_bot_name(),
         "ts": time.time(),
-    })
+    }
 
 
 def clear_reply_context():
-    _REPLY_CTX.clear()
+    _REPLY_CTX.data = {}
 
 
 def _rf_record_reply(text):
     """Record one bot reply; consecutive sends for the same event coalesce."""
-    if not RF_ENABLED or not _REPLY_CTX or _FEEDBACK_SEND_ACTIVE["v"]:
+    ctx = _reply_ctx()
+    if not RF_ENABLED or not ctx or _feedback_send_active():
         return
     content = str(text or "").strip()
     if not content:
@@ -2602,9 +2618,9 @@ def _rf_record_reply(text):
             items = _rf_load()
             last = items[-1] if items else None
             if (last and last.get("kind") == "reply"
-                    and last.get("incoming_msg_id") == _REPLY_CTX.get("incoming_msg_id")
-                    and last.get("conversation_id") == _REPLY_CTX.get("conversation_id")
-                    and last.get("bot") == _REPLY_CTX.get("bot")):
+                    and last.get("incoming_msg_id") == ctx.get("incoming_msg_id")
+                    and last.get("conversation_id") == ctx.get("conversation_id")
+                    and last.get("bot") == ctx.get("bot")):
                 merged = str(last.get("reply") or "") + "\n" + content
                 last["reply"] = merged[:1200]
                 last["ts"] = now
@@ -2613,11 +2629,11 @@ def _rf_record_reply(text):
                     "kind": "reply",
                     "ts": now,
                     "time": time.strftime("%Y-%m-%d %H:%M:%S"),
-                    "conversation_id": _REPLY_CTX.get("conversation_id") or "",
-                    "incoming_msg_id": _REPLY_CTX.get("incoming_msg_id") or "",
-                    "incoming": _REPLY_CTX.get("incoming") or "",
-                    "sender": _REPLY_CTX.get("sender") or "",
-                    "bot": _REPLY_CTX.get("bot") or "",
+                    "conversation_id": ctx.get("conversation_id") or "",
+                    "incoming_msg_id": ctx.get("incoming_msg_id") or "",
+                    "incoming": ctx.get("incoming") or "",
+                    "sender": ctx.get("sender") or "",
+                    "bot": ctx.get("bot") or "",
                     "reply": content[:1200],
                 })
             _rf_save(items)
@@ -2833,11 +2849,11 @@ def handle_feedback_event(event):
                     f"sender={(event or {}).get('sender')}")
         return False
     if re.match(r"^/反馈统计\s*$", content):
-        _FEEDBACK_SEND_ACTIVE["v"] = True
+        _set_feedback_send_active(True)
         try:
             send_webhook(feedback_stats_text(cid))
         finally:
-            _FEEDBACK_SEND_ACTIVE["v"] = False
+            _set_feedback_send_active(False)
         return True
     reason = parse_feedback(content)
     if reason is None:
@@ -2852,11 +2868,11 @@ def handle_feedback_event(event):
             "ack_template", "收到，已记下这次问题：{category}。下次我会{advice}"))
         ack = tpl.replace("{category}", entry["category_label"]).replace(
             "{advice}", entry["advice"])[:200]
-        _FEEDBACK_SEND_ACTIVE["v"] = True
+        _set_feedback_send_active(True)
         try:
             send_webhook(ack)
         finally:
-            _FEEDBACK_SEND_ACTIVE["v"] = False
+            _set_feedback_send_active(False)
     return True
 
 

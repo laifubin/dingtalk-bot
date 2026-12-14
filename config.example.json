@@ -350,6 +350,8 @@
   },
   "seen_cap": 500,
   "min_reply_interval_seconds": 1.0,
+  "reply_workers": 3,
+  "reply_queue_size": 12,
   "listener_idle_restart_seconds": 900,
   "recall_monitor": {
     "enabled": true,

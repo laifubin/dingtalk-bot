@@ -39,6 +39,7 @@ import signal
 import subprocess
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import bot as g
@@ -115,6 +116,17 @@ SYSTEM_PREFIXES = (
     "[图片消息]", "[语音通话]", "[语音消息]", "[视频消息]",
     "[文件]", "[聊天记录]", "[分享]", "[位置]", "[红包]",
 )
+
+# owner 2026-12-14 (A)：多人同时 @ 时并行作答。
+# 监听主循环仍单线程负责事件读取、去重与 seen 落盘（顺序敏感、状态必须串行），
+# 只把 dispatch 提交给有界线程池；BoundedSemaphore 提供有界队列，满了才回压，
+# 不会无界堆积任务。并发数刻意设小，避免同时打满模型链触发限流/冷却。
+REPLY_WORKERS = max(1, int(CFG.get("reply_workers", 3)))
+REPLY_QUEUE_SIZE = max(REPLY_WORKERS, int(CFG.get("reply_queue_size", 12)))
+_REPLY_SEM = threading.BoundedSemaphore(REPLY_QUEUE_SIZE)
+_REPLY_POOL = ThreadPoolExecutor(max_workers=REPLY_WORKERS,
+                                 thread_name_prefix="reply")
+_REPLY_GATE_LOCK = threading.Lock()
 
 _running = True
 _last_main_reply = 0.0
@@ -409,11 +421,15 @@ def handle_forward_command(event, content):
 def handle_main_bot(event, seen):
     """The @bot-a assistant (all intents: docs, recall, quotes, ...)."""
     global _last_main_reply
-    elapsed = time.time() - _last_main_reply
-    if elapsed < MAIN_MIN_INTERVAL:
-        time.sleep(MAIN_MIN_INTERVAL - elapsed)
+    # 并发版：只在「进入回答」时做最小间隔限流，且用锁避免多个线程同时
+    # 越过检查；不再用 sleep 卡住整个监听线程，也不再等上一条回答结束。
+    # 时间戳记在起点（发送时刻节流），语义从「完成→开始」改为「开始→开始」。
+    with _REPLY_GATE_LOCK:
+        elapsed = time.time() - _last_main_reply
+        if elapsed < MAIN_MIN_INTERVAL:
+            time.sleep(MAIN_MIN_INTERVAL - elapsed)
+        _last_main_reply = time.time()
     g.process_event(event, seen)
-    _last_main_reply = time.time()
 
 
 def handle_group_chat(event):
@@ -684,6 +700,32 @@ def dispatch(event, seen):
         g.reset_active_bot(prev)
 
 
+def _submit_dispatch(event, seen):
+    """Queue one dispatch on the bounded reply pool (never blocks on LLM).
+
+    ``seen`` is only passed through (no thread mutates it): dedup and
+    ``save_seen`` stay in the single-threaded listener loop above.
+    """
+    if not _REPLY_SEM.acquire():
+        log("WARN", f"reply queue full, drop msg={event.get('message_id')}")
+        return
+
+    def _run():
+        try:
+            dispatch(event, seen)
+        except Exception as exc:
+            log("ERROR", f"process event {event.get('message_id')} failed: "
+                         f"{type(exc).__name__}: {exc}")
+        finally:
+            _REPLY_SEM.release()
+
+    try:
+        _REPLY_POOL.submit(_run)
+    except Exception as exc:
+        _REPLY_SEM.release()
+        log("ERROR", f"dispatch submit failed: {type(exc).__name__}: {exc}")
+
+
 def _dispatch_inner(event, seen):
     """Route one de-duplicated group event to at most one identity."""
     content = (event.get("content") or "").strip()
@@ -871,6 +913,7 @@ def main():
         log("WARN", f"group listener exited after {uptime:.0f}s, restarting in {delay}s")
         time.sleep(delay)
 
+    _REPLY_POOL.shutdown(wait=False)
     log("INFO", "=== unified group services stopped ===")
 
 
@@ -1098,7 +1141,7 @@ def _listen_once(seen):
             seen[msg_id] = None          # ordered dict: newest at the tail
             save_seen(seen)
             try:
-                dispatch(event, seen)
+                _submit_dispatch(event, seen)
             except Exception as exc:
                 log("ERROR", f"process event {msg_id} failed: {type(exc).__name__}: {exc}")
     except Exception as exc:
