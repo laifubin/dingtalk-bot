@@ -5607,13 +5607,49 @@ def sample_style_messages(rows, limit=None, char_cap=None):
     return out
 
 
-def collect_style_samples(person, days):
-    """Fetch a member's REAL group messages; return (sampled_rows, total_found).
+_SAMPLE_SCOPE_POS = (
+    ("current_group", re.compile(
+        r"(?:(?<!别的)(?<!其他)(?<!其它)(?<!跨)群聊里"
+        r"|(?<!别的)(?<!其他)(?<!其它)(?<!跨)群里"
+        r"|本群|当前群|咱们群|这个群|此群|群内)")),
+    ("other_groups", re.compile(r"(其它群|其他群|别的群|其它群聊|其他群聊|别的群聊|跨群)")),
+    ("p2p", re.compile(r"(私聊|单聊|一对一)")),
+)
+_SAMPLE_SCOPE_NEG = (
+    ("other_groups", re.compile(r"不(?:要)?跨群|别跨群|不要(?:其它|其他|别的)群")),
+    ("p2p", re.compile(r"不(?:要)?(?:看|查)?私聊|别(?:看|查)?私聊|不要私聊|不私聊")),
+    ("current_group", re.compile(r"不(?:要)?(?:看|查)?(?:本群|群里)|别(?:看|查)?(?:本群|群里)")),
+)
+
+
+def _infer_style_sample_scopes(question):
+    """Explicit sample scopes requested by the question, or None when unspecified."""
+    text = str(question or "").strip()
+    if not text:
+        return None
+    found = [name for name, pat in _SAMPLE_SCOPE_POS if pat.search(text)]
+    if not found:
+        return None
+    for name, pat in _SAMPLE_SCOPE_NEG:
+        if pat.search(text):
+            found = [s for s in found if s != name]
+    if not found:
+        found = ["current_group"]
+    return [s for s in ("current_group", "other_groups", "p2p") if s in found]
+
+
+def collect_style_samples(person, days, question=""):
+    """Fetch a member's REAL chat messages; return (sampled_rows, total_found).
 
     Shared by run_style_eval (画风画像) and run_bot_naming (按画风取名) so both
     answers are grounded in the same real evidence instead of a prose promise.
+
+    An explicit scope qualifier in ``question`` (本群/群里、其它群、私聊)
+    limits the query to those scopes; otherwise the original two-stage
+    cross-source fallback is kept.
     """
     days = max(1, min(int(days or CFG["query"]["default_days"]), CFG["query"]["max_days"]))
+    explicit_scopes = _infer_style_sample_scopes(question) or []
     style_intent = {"type": "style_summary", "sender_query": person,
                     "keyword": "", "days": days}
     qcfg = CFG["query"]
@@ -5647,14 +5683,25 @@ def collect_style_samples(person, days):
             seen_ids.add(r.get("messageId") or id(r))
         results.extend(fresh)
 
-    # owner 2026-12-11：两阶段查询。先查本群；只有本群样本不足时才跨源。
-    # 跨源的 other_groups/p2p 并行执行（原来串行，实测 21s+48s 叠加到 70s），
-    # 总耗时从「各 scope 相加」降到「取最慢的一个」。
-    scope, rows, cnt, exc = fetch("current_group")
+    primary_scope = (
+        "current_group" if "current_group" in explicit_scopes
+        else (explicit_scopes[0] if explicit_scopes else "current_group")
+    )
+    pending_scopes = [s for s in explicit_scopes if s != primary_scope]
+
+    # 无显式限定词时保留 owner 2026-12-11 的两阶段查询：先本群，样本不足再跨源。
+    # 跨源的 other_groups/p2p 并行执行，总耗时从「各 scope 相加」降到最慢的一个。
+    scope, rows, cnt, exc = fetch(primary_scope)
     total += cnt
     absorb(scope, rows, cnt, exc)
-    need_cross = (len(results) < min_samples or qcfg.get("style_cross_always", False))
-    pending = cross_scopes if need_cross else []
+
+    if explicit_scopes:
+        pending = pending_scopes
+        log("INFO", f"style eval scope limited by question for '{person}': {explicit_scopes}")
+    else:
+        need_cross = (len(results) < min_samples or qcfg.get("style_cross_always", False))
+        pending = cross_scopes if need_cross else []
+
     if pending:
         if parallel_cross and len(pending) > 1:
             from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -5682,7 +5729,7 @@ def run_style_eval(person, days, question=""):
     style_summary branch and quoted execution so an "评价/分析" request always
     runs against real group messages instead of a prose promise.
     """
-    samples, total = collect_style_samples(person, days)
+    samples, total = collect_style_samples(person, days, question)
     if not samples:
         return "", total
     try:
@@ -5701,7 +5748,7 @@ def run_bot_naming(person, days, question=""):
     as run_style_eval, but a naming-specific prompt: the answer must be a NAME
     with a short reason, never the 关键词/依据/角色定位 profile format.
     """
-    samples, total = collect_style_samples(person, days)
+    samples, total = collect_style_samples(person, days, question)
     if not samples:
         return "", total
     try:
@@ -6968,13 +7015,18 @@ def normalize_doc_keyword(text):
     return re.sub(r"\s+", "", s)
 
 
-def query_files(intent):
+def query_files(intent, max_files=None):
     """Search files/docs for a query request.
 
     Uses the SAME source as send_doc (`drive +search-docs`) first, because
     `drive +search` misses full document names like "项目排期-2026-第二期-委外&采购"
     and used to fall back to a wrong partial match ("项目排期-2026-转换").
     Only falls back to `drive +search` when the doc search finds nothing.
+
+    max_files=None (default) returns EVERY deduplicated hit from the search API,
+    so a "find docs" answer lists all found documents instead of just the first
+    few.  Pass an int to cap the result for callers needing a short list.
+    The absolute upper bound is the API's `query.search_limit`.
     """
     keyword = (intent.get("keyword") or "").strip()
     if not keyword:
@@ -6986,14 +7038,18 @@ def query_files(intent):
     if norm_kw and norm_kw != keyword:
         candidates.append(norm_kw)
 
+    search_limit = str(int(CFG["query"].get("search_limit", 30)))
+
     def _search_docs(kw):
-        data = run_dws_json(["drive", "+search-docs", "--query", kw, "--limit", "30"])
+        data = run_dws_json(["drive", "+search-docs", "--query", kw,
+                             "--limit", search_limit])
         node = data.get("data", data)
         docs = node.get("docs") or []
         return docs, node.get("count", len(docs))
 
     def _search_files(kw):
-        data = run_dws_json(["drive", "+search", "--query", kw, "--limit", "30"])
+        data = run_dws_json(["drive", "+search", "--query", kw,
+                             "--limit", search_limit])
         node = data.get("data", data)
         files = node.get("files") or []
         return files, node.get("count", len(files))
@@ -7038,7 +7094,9 @@ def query_files(intent):
     log("INFO", f"query_files keyword={keyword} source={source} exact={len(exact)} total={total}")
     result = []
     seen_urls = set()
-    for f in rows[:CFG["query"]["max_files"] * 2]:
+    cap = int(max_files) if max_files else 0
+    scan_limit = cap * 2 if cap else len(rows)
+    for f in rows[:scan_limit]:
         nid = (f.get("nodeId") or "").strip()
         url = f.get("url") or (f"https://alidocs.dingtalk.com/i/nodes/{nid}" if nid else "")
         if url and url in seen_urls:
@@ -7052,7 +7110,7 @@ def query_files(intent):
             "node_id": nid,
             "url": url,
         })
-        if len(result) >= CFG["query"]["max_files"]:
+        if cap and len(result) >= cap:
             break
     return result, total
 
@@ -7357,7 +7415,8 @@ def summarize_query(question, results, total, kind, person="", days=30):
         system = (
             f"你是钉钉群「{_active_group_name()}」的机器人 {_active_bot_name()}。用户想了解某位群成员的「聊天画风/性格画像」。\n"
             "你会拿到从该成员近期真实消息里按时间均匀抽样出来的原文样本，每条带 evidence_id（E1/E2…）"
-            "和 source（来源：本群 / 其它群：群名 / 私聊）。本群样本优先，不足时可能补充其它群或私聊样本。\n"
+            "和 source（来源：本群 / 其它群：群名 / 私聊）。本群样本优先，不足时可能补充其它群或私聊样本；"
+            "用户明确限定「群里/本群」时只给本群样本，限定「私聊」时只给私聊样本，限定「其它群」时只给其它群样本。\n"
             "**严格按以下单人片段格式输出**（外层说明由程序负责，你只输出这个人）：\n"
             f"**{person}**\n"
             "• 关键词：3~5 个词概括性格特征（如 技术控、守秩序、话痨、气氛担当）\n"
@@ -7392,7 +7451,8 @@ def summarize_query(question, results, total, kind, person="", days=30):
         system = (
             f"你是钉钉群「{_active_group_name()}」的机器人 {_active_bot_name()}。用户要根据某位群成员的"
             "真实聊天画风，给机器人取一个名字。你会拿到该成员近期真实消息里按时间均匀抽样的原文样本，"
-            "每条带 evidence_id（E1/E2…）和 source（来源：本群 / 其它群：群名 / 私聊）。\n"
+            "每条带 evidence_id（E1/E2…）和 source（来源：本群 / 其它群：群名 / 私聊）。"
+            "用户限定范围时只使用对应来源的样本。\n"
             "**严格遵守以下输出格式**：\n"
             f"- 第 1 行：`**{person}风 · <名字>**`，名字 2~6 个字，是个好玩、适合当机器人叫的名字，"
             "既呼应此人的口头禅/习惯/群角色，又能直接拿来称呼机器人\n"
@@ -11082,8 +11142,9 @@ def _process_event_impl(event, seen):
                         for r in results if r.get("url")
                     ]
                     md_text = f"{mention} " + format_doc_links(link_rows, keyword)
-                    if total and len(results) < total:
-                        md_text += f"\n\n> 共命中 {total} 条，这里展示前 {len(results)} 条"
+                    if total and len(link_rows) < total:
+                        md_text += (f"\n\n> 共命中 {total} 条，本次已列出接口返回的 "
+                                    f"{len(link_rows)} 条；更多结果请缩小关键词再查")
                     send_webhook_markdown(
                         md_text, title=f"文档：{keyword[:40]}", at_user_ids=requester_at_ids
                     )
