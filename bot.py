@@ -2431,13 +2431,22 @@ def self_memory_stats():
     }
 
 
-def self_memory_forget(keyword=""):
-    """Delete memories whose text contains keyword (admin command)."""
+def self_memory_forget(keyword="", conversation_id=""):
+    """Delete memories whose text contains keyword (admin command).
+
+    When conversation_id is given, only memories belonging to that group are
+    removed; the /记忆 忘记 handler always passes the current cid so an admin
+    in one group cannot wipe another group's memories.  Memories without a
+    conversation_id are kept (older records have no group attribution).
+    """
     if not keyword:
         return 0
     with _SELF_MEMORY_LOCK:
         items = _self_memory_load()
-        kept = [i for i in items if keyword not in str(i.get("text") or "")]
+        kept = [i for i in items
+                if keyword not in str(i.get("text") or "")
+                or (conversation_id
+                    and str(i.get("conversation_id") or "") != conversation_id)]
         removed = len(items) - len(kept)
         if removed:
             _self_memory_save(kept)
@@ -10899,10 +10908,26 @@ def _process_event_impl(event, seen):
     if mem_cmd:
         mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
         sub = mem_cmd.group(1).strip()
-        if sub.startswith("忘记"):
+        forget_cmd = re.match(r"^忘记\s*(.*)$", sub)
+        if forget_cmd:
             if not is_query_allowed(event):
                 send_webhook(f"{mention} 删除记忆仅管理员可用～", at_user_ids=requester_at_ids)
                 return
+            keyword = forget_cmd.group(1).strip()
+            if not keyword:
+                send_webhook(f"{mention} 用法：/记忆 忘记 <关键词>，"
+                             "会删掉本群记忆里包含该关键词的条目～",
+                             at_user_ids=requester_at_ids)
+                return
+            # 只删当前群的记忆，避免一个群的管理员清掉另一个群的沉淀。
+            removed = self_memory_forget(keyword, _active_conversation_id())
+            if removed:
+                reply = f"{mention} 已忘记 {removed} 条包含「{keyword}」的本群记忆～"
+            else:
+                reply = f"{mention} 本群记忆里没有包含「{keyword}」的条目～"
+            send_webhook(reply, at_user_ids=requester_at_ids)
+            log("INFO", f"memory forget msg={msg_id} keyword={keyword} removed={removed}")
+            return
     log("INFO", f"mention detected msg={msg_id} sender={sender} content={content[:120]}")
     # owner 2026-12-03: 只有群成员 @ 才回复——机器人（助手A等）@
     # 过来的消息一律忽略，避免两个机器人互相触发、来回刷屏。
