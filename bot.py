@@ -5353,11 +5353,16 @@ def query_messages(intent, max_items=None, timeout=None):
     #   current_group = 只查当前群（--group 当前会话 cid）
     #   other_groups  = 其它群聊（--conversation-type group_chat，再本地排除当前群）
     #   p2p           = 私聊（--conversation-type p2p / single_chat）
-    #   all/默认      = 不限制（兼容旧行为，dws 默认搜所有可见会话）
-    scope = str(intent.get("scope") or "all").strip()
+    #   all           = 不限制（dws 默认搜所有可见会话）
+    # owner 2026-12-14：默认收敛为 current_group。普通问答/推断/资料查询的
+    # 提示词都写「本群…真实讨论」，若默认 all 会把其它群与私聊消息当成
+    # 本群样本注入，实测导致「群里有几个机器人」答出别群的 biubiubiu。
+    # 只有画风取样（collect_style_samples）显式传 all/other_groups/p2p。
+    scope = str(intent.get("scope") or "current_group").strip()
     current_cid = str(intent.get("conversation_id") or _active_conversation_id() or "").strip()
     if scope == "current_group" and current_cid:
         args += ["--group", current_cid]
+        log("INFO", f"query_messages scoped cid={current_cid[:12]}… scope={scope}")
     elif scope == "other_groups":
         args += ["--conversation-type", "group_chat"]
     elif scope in ("p2p", "single_chat", "private"):
@@ -9439,11 +9444,15 @@ def _chat_rag_context(question, days=None):
         return ""
     # 时间词感知窗口：『昨天』只查近 2 天、『上周』8 天（owner 2026-12-04）
     days = days or _chat_rag_days(question, int(qcfg.get("rag_days", 7)))
+    # owner 2026-12-14：注入 chat 提示词的样本必须只来自当前群。显式带上
+    # scope/conversation_id，与 query_messages 的默认收敛互为双保险。
+    rag_intent = {"scope": "current_group",
+                  "conversation_id": _active_conversation_id()}
 
     def _recent_msgs_block():
         """当天最近群消息：解析『它/这个/那个』指代对象的兜底上下文。"""
         try:
-            rows, total = query_messages({"keyword": "", "days": 1},
+            rows, total = query_messages({**rag_intent, "keyword": "", "days": 1},
                                          max_items=10)
         except Exception as exc:
             log("WARN", f"chat anaphora rag failed: {type(exc).__name__}")
@@ -9467,7 +9476,7 @@ def _chat_rag_context(question, days=None):
     best_rows, best_kw, best_total = [], "", 0
     for kw in kws[:2]:
         try:
-            rows, total = query_messages({"keyword": kw, "days": days},
+            rows, total = query_messages({**rag_intent, "keyword": kw, "days": days},
                                          max_items=8)
         except Exception as exc:
             log("WARN", f"chat rag query failed kw={kw}: {type(exc).__name__}")
