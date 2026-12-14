@@ -71,6 +71,9 @@ generated/
 code_reload_state.json
 code_reload.log
 
+# Local-only regression tests (kept on disk, never published)
+test_*.py
+
 # OS
 .DS_Store
 Thumbs.db

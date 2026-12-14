@@ -100,7 +100,7 @@ python -u unified_workers.py
 }
 ```
 
-不需要维护关键词表、veto 正则或优先级；`test_llm_capability_router.py` 用「提示词里没有的说法」验证同义改写仍能被模型选中。`intent_engine.py` 的 `register_custom` 只用于应急兜底能力，不再作为正常分支的首选配置方式。
+不需要维护关键词表、veto 正则或优先级；本地回归测试用「提示词里没有的说法」验证同义改写仍能被模型选中（测试文件仅在本机保留，不入库）。`intent_engine.py` 的 `register_custom` 只用于应急兜底能力，不再作为正常分支的首选配置方式。
 
 ## 安全
 
