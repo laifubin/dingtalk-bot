@@ -7084,12 +7084,18 @@ def query_files(intent, max_files=None):
                 if rows:
                     break
 
-    # Exact-name-first: prefer entries whose name contains the keyword.
+    # Exact-name-first: entries whose name contains the keyword rank first.
     # Applied AFTER degradation so the degraded word ranks exactly too
     # ("采购订单模板"→"采购订单" must rank 名为"采购订单"的文档 first).
-    exact = [d for d in rows if effective_kw and effective_kw in (d.get("name") or "")]
+    # NOTE: this is an ORDERING, not a filter.  Dropping non-exact hits here
+    # used to leave only the exact-name doc while the API reported 3 hits,
+    # which breaks the "list every found document" requirement.
+    def _is_exact(d):
+        return bool(effective_kw and effective_kw in (d.get("name") or ""))
+
+    exact = [d for d in rows if _is_exact(d)]
     if exact:
-        rows = exact
+        rows = exact + [d for d in rows if not _is_exact(d)]
 
     log("INFO", f"query_files keyword={keyword} source={source} exact={len(exact)} total={total}")
     result = []
