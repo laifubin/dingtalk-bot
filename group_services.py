@@ -32,6 +32,7 @@ Design notes / compatibility:
 """
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -873,6 +874,49 @@ def main():
     log("INFO", "=== unified group services stopped ===")
 
 
+def _spawn_line_reader(proc):
+    """Pump a blocking stdout pipe into a queue so the loop can time out.
+
+    ``proc.stdout.readline()`` blocks forever when dws stays alive but stops
+    pushing events (transport wedged). That made the idle-restart watchdog
+    unreachable and cost us a whole night of no replies.
+    """
+    lines = queue.Queue()
+
+    def pump():
+        try:
+            for line in proc.stdout:
+                lines.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put(None)  # EOF sentinel
+
+    threading.Thread(target=pump, daemon=True).start()
+    return lines
+
+
+def _read_listener_line(lines, timeout=1.0):
+    """Return a line, "" on timeout, or None when the pipe reached EOF."""
+    try:
+        return lines.get(timeout=timeout)
+    except queue.Empty:
+        return ""
+
+
+def _listener_stderr_alive():
+    """dws writes transport idle/connected events to stderr while connected.
+
+    A stale stderr means the event bus is wedged, not merely that the group is
+    quiet. Used together with the stdout idle timer to avoid restarting the
+    subscription every 15 minutes on a silent-but-healthy night.
+    """
+    try:
+        return (time.time() - os.path.getmtime(STDERR_PATH)) <= LISTENER_IDLE_RESTART
+    except OSError:
+        return True
+
+
 def _spawn_listener():
     cmd, kwargs = _dws_cmd([
         "event", "+listen-im",
@@ -941,22 +985,28 @@ def _handle_recall_event_async(event, mid):
 
 def _recall_listener_loop(cid):
     """Keep one group-scoped recall listener alive until shutdown."""
+    failures = 0
     while _running:
         proc, stderr_file, last_event_ts = None, None, time.time()
+        started = time.time()
         try:
             proc, stderr_file = _spawn_recall_listener(cid)
             log("INFO", f"recall listener started pid={proc.pid} cid={cid[:16]}")
+            lines = _spawn_line_reader(proc)
             while _running and proc.poll() is None:
-                line = proc.stdout.readline()
+                line = _read_listener_line(lines)
+                if line is None:
+                    break
                 if not line:
                     if proc.poll() is not None:
                         break
-                    if LISTENER_IDLE_RESTART > 0 and (
-                            time.time() - last_event_ts > LISTENER_IDLE_RESTART):
-                        log("WARN", f"recall listener idle for "
-                                    f"{int(time.time() - last_event_ts)}s, restarting")
+                    idle = time.time() - last_event_ts
+                    if (LISTENER_IDLE_RESTART > 0
+                            and idle > LISTENER_IDLE_RESTART
+                            and not _listener_stderr_alive()):
+                        log("WARN", f"recall listener idle for {int(idle)}s, "
+                                    f"event bus silent, restarting")
                         break
-                    time.sleep(0.2)
                     continue
                 event = parse_line(line)
                 if not event:
@@ -982,28 +1032,41 @@ def _recall_listener_loop(cid):
                     stderr_file.close()
                 except Exception:
                     pass
-        if _running:
-            time.sleep(3)
+        if not _running:
+            break
+        uptime = time.time() - started
+        # dws rejects rapid re-subscriptions with a personal-event cooldown;
+        # a fixed 3s retry keeps renewing it forever. Back off so the cooldown
+        # can actually expire (and to stop spawning dozens of dead listeners).
+        failures = 0 if uptime > 120 else failures + 1
+        delay = min(120, 3 * (2 ** min(failures, 6)))
+        log("WARN", f"recall listener exited after {uptime:.0f}s, "
+                    f"retry in {delay}s cid={cid[:16]}")
+        time.sleep(delay)
 
 
 def _listen_once(seen):
     proc, stderr_file = _spawn_listener()
     log("INFO", f"multi-group listener started pid={proc.pid} groups={len(GROUP_IDS)}")
+    lines = _spawn_line_reader(proc)
     last_event_ts = time.time()
     try:
         while _running and proc.poll() is None:
-            line = proc.stdout.readline()
+            line = _read_listener_line(lines)
+            if line is None:
+                break
             if not line:
                 if proc.poll() is not None:
                     break
                 # 进程活着但事件总线静默：重建，避免整夜无响应。
-                if LISTENER_IDLE_RESTART > 0 and (
-                        time.time() - last_event_ts > LISTENER_IDLE_RESTART):
-                    log("WARN", f"group listener idle for "
-                                f"{int(time.time() - last_event_ts)}s, "
-                                f"restarting to recover event bus")
+                # stderr 仍在写 transport 心跳时说明只是群里没消息，不重启。
+                idle = time.time() - last_event_ts
+                if (LISTENER_IDLE_RESTART > 0
+                        and idle > LISTENER_IDLE_RESTART
+                        and not _listener_stderr_alive()):
+                    log("WARN", f"group listener idle for {int(idle)}s, "
+                                f"event bus silent, restarting to recover event bus")
                     break
-                time.sleep(0.2)
                 continue
             event = parse_line(line)
             if not event:
