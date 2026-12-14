@@ -10741,7 +10741,20 @@ def _config_signature():
 _CFG_SIGNATURE = _config_signature()
 
 
+_CFG_RELOAD_LOCK = threading.Lock()
+
+
 def maybe_reload_config():
+    """Serialise config hot-reload (owner 2026-12-14, 方案 A).
+
+    Concurrent reply workers enter _process_event_impl at the same time;
+    without a lock one thread could CFG.clear() while another reads it.
+    """
+    with _CFG_RELOAD_LOCK:
+        return _maybe_reload_config_impl()
+
+
+def _maybe_reload_config_impl():
     """Hot-reload config.json in place when its mtime changes.
 
     owner 2026-12-04: Jenkins cookie 替换后忘记重启服务，导致 @bot-a
