@@ -783,7 +783,7 @@ def resolve_open_dingtalk_id(name):
 
 def send_images(image_urls, caption="", at_user_ids=None):
     """Send ALL images in ONE markdown message (no split, no extra messages)."""
-    urls = [u for u in (image_urls or []) if u]
+    urls = [_to_renderable_image_url(u) for u in (image_urls or []) if u]
     lines = [caption or "图来啦～"] + [f"![]({u})" for u in urls]
     text = "\n\n".join(lines)
     title = (caption or "图片").splitlines()[0] or "图片"
@@ -840,6 +840,29 @@ def _strip_wh(url):
     return re.sub(r"[?&]w=\d+", "", re.sub(r"&h=\d+", "", url))
 
 
+# DingTalk markdown renders jpeg/png/gif/bmp reliably; webp (and avif)
+# frequently ends up as the grey broken-image placeholder in the card even
+# though the URL returns HTTP 200 image/webp from Python.  2026-12-14: the
+# only "图来啦" that failed to display used a Baidu `f=WEBP` URL.
+_RENDERABLE_IMAGE_CTYPES = ("jpeg", "jpg", "png", "gif", "bmp")
+
+
+def _to_renderable_image_url(url):
+    """Rewrite a candidate URL so it serves a DingTalk-renderable format.
+
+    Baidu CDN: `...&f=WEBP?w=...` -> `...&f=JPEG?w=...` (server honours it).
+    Aliyun OSS: `...?x-oss-process=.../format,webp` -> drop `/format,webp`.
+    Other URLs are returned untouched.
+    """
+    s = str(url or "")
+    s = re.sub(r"([?&]f=)WEBP", r"\1JPEG", s, flags=re.I)
+    s = re.sub(r"/format,webp", "", s, flags=re.I)
+    s = re.sub(r"[?&]format,webp", "", s, flags=re.I)
+    if s.endswith("?"):
+        s = s[:-1]
+    return s
+
+
 def _is_proxy_image_url(url):
     """Proxy/wrapper URLs (e.g. nimg.ws.126.net/?url=<real>) often fail to
     render in DingTalk markdown even though a server-side fetch succeeds,
@@ -894,8 +917,16 @@ def _fetch_image_info(url, timeout=8):
         ctype = (r.headers.get("Content-Type") or "").lower()
         if "image/" not in ctype or "svg" in ctype:
             return False, None
+        # Server-side 200 does NOT mean the DingTalk client can render it.
+        # WebP/AVIF show up as a grey broken-image placeholder in markdown
+        # cards, so never let them into the sendable pool.
+        if not any(t in ctype for t in _RENDERABLE_IMAGE_CTYPES):
+            return False, None
         data = r.read(4 * 1024 * 1024)
         if len(data) < 32 or not _image_magic_ok(data[:2048]):
+            return False, None
+        # Guard against a lying Content-Type header.
+        if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
             return False, None
         try:
             clen = int(r.headers.get("Content-Length", "0"))
@@ -1047,9 +1078,10 @@ def search_images(keyword, count=1, max_try=20):
             continue
         log("INFO", f"image source {name} returned {len(candidates)} candidates")
         tried = 0
-        for url in candidates:
+        for raw_url in candidates:
             if len(pool) >= pool_cap or time.time() > deadline:
                 break
+            url = _to_renderable_image_url(raw_url)
             tried += 1
             if tried > max_try * 3:
                 break
@@ -1069,9 +1101,10 @@ def search_images(keyword, count=1, max_try=20):
         # Deep random pages can come back all-invalid; retry the front page once
         # so the user still gets an image instead of a "没找到" reply.
         try:
-            for url in _baidu_candidates(keyword, limit=30)[:max_try]:
+            for raw_url in _baidu_candidates(keyword, limit=30)[:max_try]:
                 if len(pool) >= pool_cap or time.time() > deadline + 10:
                     break
+                url = _to_renderable_image_url(raw_url)
                 ok, digest = _fetch_image_info(url)
                 if ok and digest not in seen_hash:
                     seen_hash.add(digest)
@@ -5057,7 +5090,7 @@ def handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
     count = extract_image_count(content or intent_words, intent)
 
     if re.match(r"^https?://", keyword, re.I):
-        urls = [keyword]
+        urls = [_to_renderable_image_url(keyword)]
         log("INFO", f"image request url={keyword[:120]} msg={msg_id}")
     else:
         log("INFO", f"image request msg={msg_id} keyword={keyword} count={count} searching web")
