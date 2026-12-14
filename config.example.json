@@ -446,7 +446,14 @@
     ],
     "default_job": "test.example_repo",
     "follow_interval_seconds": 10,
-    "follow_timeout_seconds": 1800
+    "follow_timeout_seconds": 1800,
+    "exclusive_retry": {
+      "enabled": true,
+      "poll_seconds": 15,
+      "wait_timeout_seconds": 1800,
+      "max_retries": 1,
+      "stable_checks": 2
+    }
   },
   "gitlab": {
     "enabled": true,

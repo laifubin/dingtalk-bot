@@ -10820,6 +10820,14 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
         if n:
             jenkins_start_follow(job_name, n, requester_at_ids, notify_names,
                                  notify_group, notify_message)
+        elif EXCLUSIVE_MARK in str(msg or "") and _LAST_EXCLUSIVE_CONFLICT:
+            # 触发阶段就被排它拦截：同样安排「等冲突任务结束再重触发」。
+            conflict = _LAST_EXCLUSIVE_CONFLICT
+            if (str(conflict.get("job") or "") == job_name
+                    and time.time() - float(conflict.get("ts") or 0) < 60):
+                jenkins_schedule_exclusive_retry(
+                    job_name, conflict, requester_at_ids, notify_names,
+                    notify_group, notify_message)
         log("INFO", f"jenkins trigger by {sender}: {msg}")
     elif action == "log":
         text = jenkins_log(number, job=job_name)
@@ -10832,21 +10840,24 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
             return
         dur = st.get("duration_ms", 0) // 1000
         result = str(st.get("result") or "")
-        md = [
-            f"# Jenkins {job_name} #{st['number']}",
-            "",
-            f"- **结果**：{result or '构建中'} | **耗时**：{dur} 秒",
-            f"- 链接：{st.get('url')}",
-        ]
         detail = ""
         if result.upper() in ("FAILURE", "UNSTABLE", "ABORTED"):
             # 失败时给出具体 Error（owner 2026-12-04）
             detail = jenkins_failure_detail(job_name, st["number"])
-            if detail:
-                md += ["", "## 失败原因（构建日志摘录）", "",
-                       "> " + "\n> ".join(detail.splitlines())]
-            else:
-                md += ["", "> 构建日志未能取到具体错误，请查看上面的链接。"]
+        # 排它冲突明确标注为错误类型，不再当成普通构建失败。
+        exclusive = EXCLUSIVE_MARK in (detail or "")
+        result_label = f"{result}（排它任务冲突）" if exclusive else result
+        md = [
+            f"# Jenkins {job_name} #{st['number']}",
+            "",
+            f"- **结果**：{result_label or '构建中'} | **耗时**：{dur} 秒",
+            f"- 链接：{st.get('url')}",
+        ]
+        if detail:
+            md += ["", "## 失败原因（构建日志摘录）", "",
+                   "> " + "\n> ".join(detail.splitlines())]
+        elif result.upper() in ("FAILURE", "UNSTABLE", "ABORTED"):
+            md += ["", "> 构建日志未能取到具体错误，请查看上面的链接。"]
         # 修复建议（owner 2026-12-04：只给日志不够，要告诉怎么修）
         fix = jenkins_fix_suggestion(detail, job_name, st.get("number"))
         if fix:
@@ -11678,6 +11689,8 @@ def _process_event_impl(event, seen):
 #      POST /job/<job>/build  （触发构建）
 # --------------------------------------------------------------------------
 JENKINS_STATE = os.path.join(BASE_DIR, JENKINS.get("state_file", "jenkins_state.json"))
+# 最近一次 POST /build 直接返回的排它冲突（供 trigger 分支安排等待重触发）
+_LAST_EXCLUSIVE_CONFLICT = None
 
 
 def _jenkins_request(path, method="GET", timeout=None):
@@ -11805,6 +11818,15 @@ def jenkins_trigger(job=None):
         resp = _jenkins_request(_jenkins_job_path(job) + "/build", method="POST")
     except Exception as exc:
         return None, f"触发构建失败：{type(exc).__name__}: {str(exc)[:120]}"
+    # Jenkins 也可能在 POST 阶段直接回排它提示（HTTP 200 但没真正入队）。
+    conflict = jenkins_exclusive_conflict(resp) if isinstance(resp, str) else None
+    if conflict:
+        global _LAST_EXCLUSIVE_CONFLICT
+        _LAST_EXCLUSIVE_CONFLICT = {"job": job, "ts": time.time(), **conflict}
+        jobs = conflict.get("running_jobs") or []
+        log("INFO", f"jenkins trigger exclusive blocked job={job} running={jobs}")
+        return None, ("触发构建失败：" + EXCLUSIVE_MARK
+                      + ("（正在执行：" + "、".join(jobs) + "）" if jobs else ""))
     if next_number:
         return next_number, f"已触发构建 #{next_number}"
     # Fallback only when the API didn't expose nextBuildNumber (older Jenkins).
@@ -11843,6 +11865,71 @@ _JENKINS_LOG_NOISE = (
     "The recommended git tool", "using credential", "Finished: FAILURE",
 )
 
+# --------------------------------------------------------------------------
+# 排它任务冲突（owner 2026-12-14）
+# Jenkins 的 exclusive_run_job.php 在构建开始时检查是否有其它任务正在执行，
+# 命中时打印「发现正在执行的任务 …」「当前为排它任务，请…再重试！」，
+# 随后 Execute shell 失败、Finished: FAILURE。这不是代码问题，必须明确记为
+# 错误，且可在冲突任务结束后自动重新触发构建。
+# --------------------------------------------------------------------------
+_JENKINS_EXCLUSIVE_RE = re.compile(
+    r"当前为排它任务|排它任务.*再重试|发现正在执行的任务", re.I)
+_JENKINS_EXCLUSIVE_RUNNING_RE = re.compile(
+    r"发现正在执行的任务\s+(?P<jobs>[^\r\n]+)", re.I)
+_JENKINS_SAFE_JOB_RE = re.compile(r"^[A-Za-z0-9_.\-]+$")
+EXCLUSIVE_MARK = "[排它任务冲突]"
+
+
+def jenkins_exclusive_conflict(text):
+    """Detect the exclusive-run guard in a console log.
+
+    Returns {"running_jobs": [...], "evidence": [...]} or None.  Job names
+    are sanitised so they can safely be used as read-only API path segments.
+    """
+    s = str(text or "")
+    if not _JENKINS_EXCLUSIVE_RE.search(s):
+        return None
+    lines = [re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", ln).strip()
+             for ln in s.splitlines()]
+    lines = [ln for ln in lines if ln]
+    evidence = [ln for ln in lines if _JENKINS_EXCLUSIVE_RE.search(ln)]
+    running = []
+    for ln in lines:
+        m = _JENKINS_EXCLUSIVE_RUNNING_RE.search(ln)
+        if not m:
+            continue
+        for name in re.split(r"[,，、\s]+", m.group("jobs") or ""):
+            name = name.strip()
+            if name and _JENKINS_SAFE_JOB_RE.match(name) and name not in running:
+                running.append(name)
+    return {"running_jobs": running, "evidence": evidence[:4]}
+
+
+def jenkins_exclusive_error_detail(conflict):
+    """Explicit, human-readable error record for an exclusive-run failure."""
+    if not conflict:
+        return ""
+    jobs = conflict.get("running_jobs") or []
+    out = [EXCLUSIVE_MARK + " 构建被排它任务拦截，非代码编译错误"]
+    if jobs:
+        out.append("冲突时正在执行的任务：" + "、".join(jobs))
+    for ln in (conflict.get("evidence") or []):
+        out.append(ln[:200])
+    out.append("结论：本次构建记为错误（FAILURE），需等待上述任务结束后重新触发")
+    return "\n".join(out)
+
+
+def jenkins_console_conflict(job, number):
+    """Read one build's console log and detect an exclusive-run conflict."""
+    try:
+        text = _jenkins_request(
+            f"{_jenkins_job_path(job)}/{int(number)}/consoleText")
+        return jenkins_exclusive_conflict(text)
+    except Exception as exc:
+        log("WARN", f"jenkins exclusive console check failed {job}#{number}: "
+                    f"{type(exc).__name__}: {exc}")
+        return None
+
 
 def jenkins_failure_detail(job=None, number=None, max_lines=12):
     """Return concise, concrete error lines from a failed build's console log.
@@ -11855,6 +11942,12 @@ def jenkins_failure_detail(job=None, number=None, max_lines=12):
             f"{_jenkins_job_path(job)}/{int(number)}/consoleText")
         if not isinstance(text, str):
             return ""
+        # 排它冲突优先：直接记为明确错误，不再走通用错误行提取。
+        conflict = jenkins_exclusive_conflict(text)
+        if conflict:
+            log("INFO", f"jenkins exclusive conflict job={job} #{number} "
+                        f"running={conflict['running_jobs']}")
+            return jenkins_exclusive_error_detail(conflict)
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         lines = [ln for ln in lines
                  if not any(n in ln for n in _JENKINS_LOG_NOISE)]
@@ -11904,6 +11997,11 @@ def jenkins_fix_suggestion(detail, job=None, number=None):
     jenkins-advisor Dify Workflow 优先；未配置/失败回退下面的确定性规则。
     """
     d = str(detail or "")
+    if EXCLUSIVE_MARK in d:
+        # 排它冲突是环境互斥，不是代码缺陷；跳过 Dify advisor 与通用规则。
+        return ("- **错误类型**：排它任务冲突（Jenkins exclusive_run_job 守卫），不是代码问题\n"
+                "- 无需改代码；等「正在执行的任务」结束后重新触发构建即可\n"
+                "- 开启排它重试时，机器人会在冲突任务完成后自动重新触发")
     if d:
         adv = dify_jenkins_advisor(d, job, number)
         if adv:
@@ -12106,10 +12204,23 @@ def jenkins_follow_build(job, number, requester_at_ids=None, notify_names=None,
                     if key in notified:
                         log("INFO", f"jenkins follow skip duplicate {job}#{number}")
                         return
+                    # 排它冲突：明确记为错误，并安排「等冲突任务结束后重触发」。
+                    conflict = None
+                    if result.upper() in ("FAILURE", "UNSTABLE", "ABORTED"):
+                        conflict = jenkins_console_conflict(job, number)
+                    if conflict:
+                        result_label = f"{result}（排它任务冲突）"
+                        log("INFO", f"jenkins exclusive error {job}#{number} "
+                                    f"running={conflict['running_jobs']}")
+                        jenkins_schedule_exclusive_retry(
+                            job, conflict, requester_at_ids, notify_names,
+                            notify_group, notify_message, source_bot)
+                    else:
+                        result_label = result
                     emoji = "✅" if result == "SUCCESS" else "❌"
                     msg = (f"{emoji} Jenkins 构建完成\n\n"
                            f"**任务**：{job} #{number}\n"
-                           f"**结果**：{result}\n"
+                           f"**结果**：{result_label}\n"
                            f"**耗时**：{int(detail.get('duration') or 0) // 1000} 秒\n"
                            f"**链接**：{detail.get('url') or ''}")
                     custom = str(notify_message or "").strip()
@@ -12189,6 +12300,218 @@ def jenkins_start_follow(job, number, requester_at_ids=None, notify_names=None,
                 + (f" custom_message={message[:20]}" if message else ""))
 
 
+# --------------------------------------------------------------------------
+# 排它冲突后的等待重触发（owner 2026-12-14）
+# 构建日志出现「当前为排它任务…再重试」时，轮询日志里列出的正在执行任务，
+# 全部结束后自动重新触发我们的白名单构建，并沿用原有通知参数。
+# --------------------------------------------------------------------------
+def _jenkins_exclusive_cfg():
+    cfg = JENKINS.get("exclusive_retry") or {}
+    if not isinstance(cfg, dict):
+        cfg = {}
+
+    def _int(key, default, lo, hi):
+        try:
+            return max(lo, min(hi, int(cfg.get(key, default))))
+        except (TypeError, ValueError):
+            return default
+
+    return {
+        "enabled": bool(cfg.get("enabled", True)),
+        "poll_seconds": _int("poll_seconds", 15, 5, 120),
+        "wait_timeout_seconds": _int("wait_timeout_seconds", 1800, 60, 7200),
+        "max_retries": _int("max_retries", 1, 0, 3),
+        "stable_checks": _int("stable_checks", 2, 1, 5),
+    }
+
+
+def _jenkins_exclusive_pending():
+    state = _jenkins_state()
+    out = state.get("exclusive_retries") or []
+    return [p for p in out if isinstance(p, dict)]
+
+
+def _jenkins_save_exclusive_pending(items):
+    state = _jenkins_state()
+    state["exclusive_retries"] = items
+    _jenkins_save_state(state)
+
+
+def jenkins_job_building(name):
+    """Read-only: is any build of this Jenkins job currently running?
+
+    Uses a direct API path (bypassing the user-facing whitelist) because the
+    exclusive guard reports blocking jobs such as test.purchase-server that
+    are outside our whitelist.  Only GET is used; never triggers a build.
+    Returns True / False / None (unknown).
+    """
+    name = str(name or "").strip()
+    if not _JENKINS_SAFE_JOB_RE.match(name):
+        return None
+    try:
+        data = _jenkins_request(
+            "/job/" + urllib.parse.quote(name, safe=".-_") +
+            "/api/json?tree=builds[building,number]")
+        builds = (data.get("builds") or []) if isinstance(data, dict) else []
+        return any(bool(b.get("building")) for b in builds if isinstance(b, dict))
+    except Exception as exc:
+        log("WARN", f"jenkins exclusive busy check failed {name}: "
+                    f"{type(exc).__name__}: {exc}")
+        return None
+
+
+def _jenkins_exclusive_notify(entry, msg):
+    """Send a retry notice from the originating bot context."""
+    source_bot = str(entry.get("source_bot") or "")
+    prev = set_active_bot(source_bot) if source_bot else None
+    try:
+        send_webhook(msg, at_user_ids=entry.get("requester_at_ids") or [])
+    except Exception as exc:
+        log("WARN", f"jenkins exclusive retry notify failed: "
+                    f"{type(exc).__name__}: {exc}")
+    finally:
+        if prev is not None:
+            reset_active_bot(prev)
+
+
+def jenkins_wait_exclusive_and_retry(entry):
+    """Wait until blocking jobs finish, then re-trigger our build once."""
+    cfg = _jenkins_exclusive_cfg()
+    job = str(entry.get("job") or "")
+    jobs = [str(x) for x in (entry.get("running_jobs") or [])
+            if str(x).strip() and _JENKINS_SAFE_JOB_RE.match(str(x))]
+    if not job or job not in _jenkins_jobs():
+        log("WARN", f"jenkins exclusive retry skipped, invalid job={job}")
+        return
+    deadline = time.time() + cfg["wait_timeout_seconds"]
+    stable, unknown = 0, {}
+    while _running and time.time() < deadline:
+        for _ in range(cfg["poll_seconds"]):
+            if not _running:
+                return
+            time.sleep(1)
+        states = []
+        for name in jobs:
+            s = jenkins_job_building(name)
+            if s is None:
+                unknown[name] = unknown.get(name, 0) + 1
+                # 连续查不到（权限/任务名不存在）时不无限卡住，视为已结束。
+                s = False if unknown[name] >= 3 else None
+            else:
+                unknown[name] = 0
+            states.append(s)
+        if any(s is True for s in states):
+            stable = 0
+            log("INFO", f"jenkins exclusive still waiting job={job} "
+                        f"busy={[n for n, s in zip(jobs, states) if s is True]}")
+            continue
+        if any(s is None for s in states):
+            stable = 0
+            continue
+        stable += 1
+        if stable >= cfg["stable_checks"]:
+            break
+    if not _running:
+        return
+    if time.time() >= deadline and stable < cfg["stable_checks"]:
+        log("WARN", f"jenkins exclusive wait timeout job={job} jobs={jobs}")
+        _jenkins_exclusive_notify(
+            entry, f"⏳ 排它任务等待超时（{cfg['wait_timeout_seconds']}s），"
+                   f"未自动重触发 {job}，请稍后手动重试")
+        return
+    # 稳定空闲 -> 重新触发（沿用原触发参数与通知设置）
+    source_bot = str(entry.get("source_bot") or "")
+    prev = set_active_bot(source_bot) if source_bot else None
+    try:
+        n, msg = jenkins_trigger(job)
+        if n:
+            jenkins_start_follow(job, n, entry.get("requester_at_ids") or [],
+                                 entry.get("notify_names") or [],
+                                 str(entry.get("notify_group") or ""),
+                                 str(entry.get("notify_message") or ""))
+            _jenkins_exclusive_notify(
+                entry, f"✅ 排它任务已结束，已自动重新触发 {job} 构建 #{n}，完成后会再通知群里")
+            log("INFO", f"jenkins exclusive auto-retry {job} #{n} after jobs={jobs}")
+        else:
+            _jenkins_exclusive_notify(
+                entry, f"⚠️ 排它任务已结束，但自动重触发 {job} 失败：{msg}")
+            log("WARN", f"jenkins exclusive auto-retry failed {job}: {msg}")
+    finally:
+        if prev is not None:
+            reset_active_bot(prev)
+    # 计一次重试，供下次冲突判断是否到上限
+    pending = _jenkins_exclusive_pending()
+    for p in pending:
+        if p.get("job") == job and p.get("ts") == entry.get("ts"):
+            p["retry_count"] = int(p.get("retry_count") or 0) + 1
+            p["ts"] = time.time()
+    _jenkins_save_exclusive_pending(pending)
+
+
+def jenkins_schedule_exclusive_retry(job, conflict, requester_at_ids=None,
+                                     notify_names=None, notify_group="",
+                                     notify_message="", source_bot=""):
+    """Register/refresh a wait-and-retry entry and start its daemon thread."""
+    cfg = _jenkins_exclusive_cfg()
+    if not cfg["enabled"]:
+        log("INFO", "jenkins exclusive retry disabled")
+        return None
+    job = str(job or "")
+    if job not in _jenkins_jobs():
+        return None
+    running_jobs = [str(x) for x in (conflict.get("running_jobs") or [])
+                    if str(x).strip() and _JENKINS_SAFE_JOB_RE.match(str(x))]
+    if not running_jobs:
+        running_jobs = [job]
+    pending = [p for p in _jenkins_exclusive_pending()
+               if not (p.get("job") == job
+                       and time.time() - float(p.get("ts") or 0)
+                       > cfg["wait_timeout_seconds"] * 2)]
+    existing = next((p for p in pending if p.get("job") == job), None)
+    retry_count = int(existing.get("retry_count") or 0) if existing else 0
+    if retry_count >= cfg["max_retries"]:
+        log("WARN", f"jenkins exclusive retry limit reached job={job} "
+                    f"retries={retry_count}")
+        return None
+    entry = {
+        "job": job, "running_jobs": running_jobs,
+        "retry_count": retry_count, "ts": time.time(),
+        "requester_at_ids": [str(x) for x in (requester_at_ids or [])],
+        "notify_names": [str(x) for x in (notify_names or [])],
+        "notify_group": str(notify_group or ""),
+        "notify_message": str(notify_message or ""),
+        "source_bot": str(source_bot or _active_bot_name()),
+    }
+    pending = [p for p in pending if p.get("job") != job] + [entry]
+    _jenkins_save_exclusive_pending(pending)
+    threading.Thread(target=jenkins_wait_exclusive_and_retry, args=(entry,),
+                     daemon=True, name=f"jenkins-exclusive-{job}").start()
+    log("INFO", f"jenkins exclusive retry scheduled job={job} "
+                f"waiting={running_jobs} retries={retry_count}")
+    return entry
+
+
+def jenkins_restore_exclusive_pending():
+    """Resume wait-and-retry threads after a restart (drop stale entries)."""
+    cfg = _jenkins_exclusive_cfg()
+    if not cfg["enabled"]:
+        return
+    all_items = _jenkins_exclusive_pending()
+    kept = []
+    for p in all_items:
+        if time.time() - float(p.get("ts") or 0) > cfg["wait_timeout_seconds"] * 2:
+            continue
+        if str(p.get("job") or "") not in _jenkins_jobs():
+            continue
+        kept.append(p)
+        threading.Thread(target=jenkins_wait_exclusive_and_retry, args=(p,),
+                         daemon=True,
+                         name=f"jenkins-exclusive-{p.get('job')}").start()
+    if len(kept) != len(all_items):
+        _jenkins_save_exclusive_pending(kept)
+    log("INFO", f"jenkins restore exclusive retries: kept={len(kept)}")
+
+
 def jenkins_restore_pending():
     """Resume only RECENT, still-relevant pending builds after a restart.
 
@@ -12234,6 +12557,7 @@ def jenkins_restore_pending():
     if len(kept) != len(pending):
         _jenkins_save_pending(kept)
     log("INFO", f"jenkins restore pending: kept={len(kept)} dropped={len(pending) - len(kept)}")
+    jenkins_restore_exclusive_pending()
 
 
 # --------------------------------------------------------------------------
