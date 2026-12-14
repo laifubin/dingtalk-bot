@@ -61,11 +61,12 @@
       ],
       "note": "能力路由专用链：优先快模型，失败按链降级；不填时回退 reference_model。"
     },
-    "max_tokens": 900,
+    "max_tokens": 1400,
     "temperature": 0.7,
     "classify_max_tokens": 1200,
     "summarize_max_tokens": 1200,
     "style_summarize_max_tokens": 900,
+    "truncated_cooldown_seconds": 0,
     "model_cooldown_seconds": 3600,
     "transient_cooldown_seconds": 30,
     "rate_limit_cooldown_seconds": 7200,
