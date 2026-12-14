@@ -10904,7 +10904,9 @@ def _process_event_impl(event, seen):
             if uid:
                 requester_at_ids = [uid]
     # 自我进化记忆管理命令（owner 2026-12-04）
-    mem_cmd = re.match(r"^/记忆\s*(.*)$", content.strip())
+    # /记忆 只在 @主机器人 时进入本函数，而 content 仍带「@biu++ 」前缀；
+    # 必须和其它斜杠指令一样先剥离 mention token，否则命令永远匹配不上。
+    mem_cmd = re.match(r"^/记忆\s*(.*)$", _strip_mentions(content).strip())
     if mem_cmd:
         mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
         sub = mem_cmd.group(1).strip()
