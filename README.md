@@ -158,6 +158,17 @@ python -u unified_workers.py
 - **路由边界**：`query.when_not_to_use` 明确排除 ERP 前端项目（ctmy_erp_vue）的组件/hook/源码/使用文档；`erp_doc.when_to_use` / `examples` 覆盖「支持吗 / 用法 / XX文档 / 找一下erp项目文档」。只改 spec、不动仲裁条数（新增仲裁条会稀释能力选择优先级）。A/B 实测 3 条边界问法从 `query` 改到 `erp_doc`，其余 5 条不变。
 - `test_erp_doc_all_llm.py` 覆盖 spec 边界、全分支接线与 LLM 失败兜底。
 
+### ERP 文档查询：未找到文档时改从源码分析
+
+「`DocPrintPreviewDialog.vue` 怎么用」这类问法，仓库里其实有组件源码和同目录的 `README.md` / `document-schema.ts`，但没有专门的 `.md` 使用文档。旧版 `usage` 只筛 `.md` 并按组件名走 `erp_doc_usage_candidates()`，够不着源码，于是短路成 `usage_empty`，LLM 只能给「非查证结果」的通用推测。
+
+- `erp_doc_search()` 在 `usage` 没有命中文档时不再直接判「没找到」，而是继续检索：文件名含技术词的 blob 作为**源命中项**，加上其同目录下的 `.md` / `.vue` / `.ts` / `.d.ts` 作为辅助文件，返回 `("code", kw, hits)`；源命中项打上 `primary` 标记。连源码也没有才落到 `usage_empty` → `erp_doc_llm_fallback()`。
+- `erp_doc_llm_lookup()` 支持 `kind="code"`：排序改为 `primary` 优先 → `.md` 次之 → 路径长度，查阅上限 4 份；`primary` 主源码单文件读到 20000 字（`defineExpose` / `open` 常在文件末尾），其它文件 6000 字、总证据 36000 字。回答头仍是 `**ERP 查证 · 已查阅仓库文件/源码 · 只读**`，不列路径。
+- 主分发 `handle_erp_doc_query()` 与引用动作分支 `exec_quoted_action()` 都把 `lookup_hits` **前置到 `if res:` 之前**：`code` 模式没有清单文本，若仍走原顺序会被 `if res` 短路掉、拿不到 LLM 查阅机会。
+- 端到端效果：该问法现在返回基于 test 分支真实源码的查证结果（`ref` 调 `open(rows)`、`v-bind="cfg"`、真实 props、`printed` 事件、内部打印/分页能力），不再是「非查证结果」推测。
+
+`test_erp_doc_code_lookup.py` 覆盖 `code` mode 声明、`primary` 标记与排序、上下文预算、主源码读取上限、lookup 前置接线、同目录文件命中、LLM 查证非推测与无源码回退。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

@@ -9122,18 +9122,18 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
             qkw = (act.get("keyword") or kw or act.get("question") or "").strip()
             qquestion = (act.get("question") or qkw).strip()
             res, mode = erp_doc_search(qkw, question=qquestion)
+            lookup_hits = mode[2] if (mode and len(mode) > 2) else None
+            if lookup_hits:
+                ans = erp_doc_llm_lookup(
+                    qquestion,
+                    (mode[1] if mode else "") or erp_doc_clean_keyword(qkw) or "相关技术词",
+                    lookup_hits, kind=(mode[0] if mode else "search"))
+                if ans:
+                    send_webhook_markdown(
+                        _quoted_md_note(f"{mention} {ans}", fallback_note),
+                        title="ERP 查证（已查阅仓库内容）", at_user_ids=at_ids)
+                    return True, "已只读查阅仓库文件作答"
             if res:
-                lookup_hits = mode[2] if (mode and len(mode) > 2) else None
-                if lookup_hits:
-                    ans = erp_doc_llm_lookup(
-                        qquestion,
-                        (mode[1] if mode else "") or erp_doc_clean_keyword(qkw) or "相关技术词",
-                        lookup_hits, kind=(mode[0] if mode else "search"))
-                    if ans:
-                        send_webhook_markdown(
-                            _quoted_md_note(f"{mention} {ans}", fallback_note),
-                            title="ERP 查证（已查阅仓库内容）", at_user_ids=at_ids)
-                        return True, "已只读查阅仓库文件作答"
                 send_webhook_markdown(
                     _quoted_md_note(f"{mention} {res}", fallback_note),
                     title="ERP文档查询", at_user_ids=at_ids)
@@ -13359,6 +13359,31 @@ def erp_doc_search(keyword, max_files=12, question=None):
         cands = erp_doc_usage_candidates(kw, tree)
         if cands:
             return None, ("usage", cands)
+        # 没有 .md 使用文档时不直接判「没找到」：继续从源码与同目录文件里
+        # 检索，交给 LLM 查阅后做分析总结（从文件代码中分析，而非凭空推测）。
+        low_kw = kw.lower()
+        src_hits = [t for t in tree
+                    if t.get("type") == "blob"
+                    and low_kw in str(t.get("path") or "").lower()]
+        if src_hits:
+            dirs = {str(t.get("path")).rsplit("/", 1)[0]
+                    for t in src_hits if "/" in str(t.get("path") or "")}
+            aux = [t for t in tree
+                   if t.get("type") == "blob"
+                   and str(t.get("path") or "").rsplit("/", 1)[0] in dirs
+                   and str(t.get("path") or "").lower().endswith(
+                       (".md", ".vue", ".ts", ".d.ts"))]
+            paths, seen = [], set()
+            for t in src_hits + aux:
+                p = str(t.get("path") or "").strip()
+                if p and p not in seen:
+                    seen.add(p)
+                    paths.append(p)
+            if paths:
+                primary = {str(t.get("path") or "").strip() for t in src_hits}
+                return None, ("code", kw,
+                              [{"path": p, "frag": "", "primary": p in primary}
+                               for p in paths[:8]])
         return None, ("usage_empty", kw)
     if not kw:
         # 泛查询（如『erp项目文档』）→ 文档清单模式
@@ -13674,18 +13699,29 @@ def erp_doc_llm_lookup(question, kw, hits, kind="search"):
             continue
         seen.add(p)
         cands.append({"path": p,
-                       "frag": str((h or {}).get("frag") or "").strip()[:300]})
-    cands.sort(key=lambda x: (0 if x["path"].lower().endswith(".md") else 1,
+                       "frag": str((h or {}).get("frag") or "").strip()[:300],
+                       "primary": bool((h or {}).get("primary"))})
+    # 源命中项（用户问的那个组件/文件）必须排最前，其次是使用文档，最后才是
+    # 同目录辅助文件；否则长文件名的源码会被短辅助文件挤出查阅范围。
+    cands.sort(key=lambda x: (0 if x["primary"] else 1,
+                             0 if x["path"].lower().endswith(".md") else 1,
                              len(x["path"])))
-    cands = cands[:3]
+    cands = cands[:4]
     if not cands:
         return None
-    # usage（问用法/使用文档）命中的是整份文档，给更大的上下文预算。
-    per_file, total = (9000, 18000) if kind == "usage" else (5000, 12000)
+    # usage / code（整份使用文档或源码+同目录文件）给更大的上下文预算。
+    if kind == "code":
+        per_file, total = 6000, 36000
+    elif kind == "usage":
+        per_file, total = 9000, 24000
+    else:
+        per_file, total = 6000, 16000
     blocks = []
     for c in cands:
+        # code 模式里用户问的那个源码文件要尽量读全（defineExpose/open 常在末尾）。
+        cap = 20000 if (kind == "code" and c["primary"]) else per_file
         try:
-            blocks.append(f"--- 文件 ---\n{_gitlab_raw_file(c['path'])[:per_file]}")
+            blocks.append(f"--- 文件 ---\n{_gitlab_raw_file(c['path'])[:cap]}")
         except Exception as exc:
             log("WARN", f"erp_doc lookup read failed: "
                         f"{type(exc).__name__}: {exc}")
@@ -13801,21 +13837,22 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
     question = question or content
     res, mode = erp_doc_search(content, question=question)
+    # 只要有命中项（含只命中源码、没有清单文本的 code 模式），一律先交给
+    # LLM 只读查阅真实内容后做分析总结，不返回路径清单。
+    lookup_hits = mode[2] if (mode and len(mode) > 2) else None
+    if lookup_hits:
+        ans = erp_doc_llm_lookup(
+            question,
+            (mode[1] if mode else "") or erp_doc_clean_keyword(content) or "相关技术词",
+            lookup_hits, kind=(mode[0] if mode else "search"))
+        if ans:
+            send_webhook_markdown(f"{mention} {ans}",
+                                  title="ERP 查证（已查阅仓库内容）",
+                                  at_user_ids=requester_at_ids)
+            log("INFO", f"erp_doc llm lookup msg={msg_id} "
+                        f"mode={mode[0] if mode else ''} len={len(ans)}")
+            return True
     if res:
-        # 命中文件/源码时不再把路径清单当答案：LLM 只读查阅真实内容后直接回答。
-        lookup_hits = mode[2] if (mode and len(mode) > 2) else None
-        if lookup_hits:
-            ans = erp_doc_llm_lookup(
-                question,
-                (mode[1] if mode else "") or erp_doc_clean_keyword(content) or "相关技术词",
-                lookup_hits, kind=(mode[0] if mode else "search"))
-            if ans:
-                send_webhook_markdown(f"{mention} {ans}",
-                                      title="ERP 查证（已查阅仓库内容）",
-                                      at_user_ids=requester_at_ids)
-                log("INFO", f"erp_doc llm lookup msg={msg_id} "
-                            f"mode={mode[0] if mode else ''} len={len(ans)}")
-                return True
         send_webhook_markdown(f"{mention} {res}", title=f"ERP文档：{(mode[1] or '')[:40] if mode else ''}",
                               at_user_ids=requester_at_ids)
         log("INFO", f"erp_doc replied msg={msg_id} mode={mode}")
