@@ -370,7 +370,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         ],
         "slots": {
             "game_kind": {"type": "string", "enum": ["idiom", "guess", "riddle", "status", "rules", "end"], "description": "idiom=成语接龙，guess=猜数字，riddle=脑筋急转弯抢答，status=查状态，rules=看规则，end=结束"},
-            "game_args": {"type": "string", "description": "仅成语接龙可填首个四字成语，且必须是内置成语词典收录的真成语（不是成语的四字词会被提示换一个）；猜数字绝不填答案（群消息会泄露答案，答案由机器人随机生成）；没有则留空"},
+            "game_args": {"type": "string", "description": "仅成语接龙可填首个四字成语，且必须是内置成语词典收录的真成语（不是成语的四字词会被提示换一个；接龙支持同字或同音字）；猜数字绝不填答案（群消息会泄露答案，答案由机器人随机生成）；没有则留空"},
         },
         "examples": [
             "我们来玩成语接龙吧 → game_kind=idiom",

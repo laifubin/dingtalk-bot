@@ -74,8 +74,10 @@ _GUESS_RE = re.compile(r"^(?:我猜\s*)?(\d{1,3})$")
 _CMD_RE = re.compile(r"^" + re.escape(COMMAND) + r"\s*(.*)$", re.I)
 _PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?~～…·]")
 
-# 内置成语词典：idioms.txt 每行一个四字成语（提取自开源 chinese-xinhua
-# 成语数据，保留纯四字汉字条目）。零 LLM 调用、O(1) 判定、可离线。
+# 内置成语词典：idioms.txt 每行「成语<TAB>拼音」，拼音是 4 个无声调音节
+# （空格分隔，如 yi xin yi yi）。提取自开源 chinese-xinhua 成语数据，
+# 保留纯四字汉字条目；声调符号/数字声调已归一化，用于同音字接龙判定。
+# 零 LLM 调用、O(1) 判定、可离线。
 IDIOM_DICT_PATH = os.path.join(BASE_DIR, "idioms.txt")
 _FALLBACK_IDIOMS = {
     "一心一意", "意气风发", "发扬光大", "大显身手", "手到擒来", "来日方长",
@@ -87,18 +89,37 @@ _FALLBACK_IDIOMS = {
 
 
 def _load_idiom_dict():
+    """Return (words, pinyin_map).  Lines without a TAB stay valid but have
+    no pinyin, so they degrade to same-character-only matching."""
+    words, pinyin = set(), {}
     try:
         with open(IDIOM_DICT_PATH, encoding="utf-8") as f:
-            return {ln.strip() for ln in f if ln.strip()}
+            for ln in f:
+                ln = ln.strip()
+                if not ln:
+                    continue
+                parts = ln.split("\t", 1)
+                w = parts[0].strip()
+                if w:
+                    words.add(w)
+                    if len(parts) > 1 and parts[1].strip():
+                        pinyin[w] = parts[1].strip()
     except Exception:
-        return set()
+        pass
+    return words, pinyin
 
 
-_IDIOM_VALID = _load_idiom_dict() | _FALLBACK_IDIOMS
+_words, _IDIOM_PINYIN = _load_idiom_dict()
+_IDIOM_VALID = _words | _FALLBACK_IDIOMS
 _IDIOM_BY_FIRST: Dict[str, List[str]] = {}
+_IDIOM_BY_FIRST_PY: Dict[str, List[str]] = {}
 for _w in _IDIOM_VALID:
     if len(_w) == 4:
         _IDIOM_BY_FIRST.setdefault(_w[0], []).append(_w)
+    _py = _IDIOM_PINYIN.get(_w) or ""
+    if _py:
+        _head = _py.split()[0]
+        _IDIOM_BY_FIRST_PY.setdefault(_head, []).append(_w)
 
 
 def _is_real_idiom(word: str) -> bool:
@@ -107,9 +128,34 @@ def _is_real_idiom(word: str) -> bool:
     return bool(_IDIOM_RE.match(w) and w in _IDIOM_VALID)
 
 
-def _idiom_can_continue(ch: str) -> bool:
-    """该字开头是否还有可接的成语（用于避免死局）。"""
-    return bool(_IDIOM_BY_FIRST.get(str(ch or "")))
+def _idiom_syllables(word: str) -> List[str]:
+    return (_IDIOM_PINYIN.get(str(word or "").strip()) or "").split()
+
+
+def _idiom_first_pinyin(word: str) -> str:
+    sy = _idiom_syllables(word)
+    return sy[0] if sy else ""
+
+
+def _idiom_last_pinyin(word: str) -> str:
+    sy = _idiom_syllables(word)
+    return sy[-1] if len(sy) == 4 else ""
+
+
+def _state_last_pinyin(item: Dict[str, Any]) -> str:
+    """末字读音从本局最后一个成语的拼音取，兼容未存读音的旧状态。"""
+    for w in reversed(list(item.get("used") or [])):
+        py = _idiom_last_pinyin(str(w))
+        if py:
+            return py
+    return ""
+
+
+def _idiom_can_continue(ch: str, py: str = "") -> bool:
+    """该字（或同音字）开头是否还有可接的成语（用于避免死局）。"""
+    if _IDIOM_BY_FIRST.get(str(ch or "")):
+        return True
+    return bool(py and _IDIOM_BY_FIRST_PY.get(py))
 
 
 def _mentions_other_target(content: str) -> bool:
@@ -187,16 +233,17 @@ _TTL_MIN = IDLE_TIMEOUT // 60
 RULES = {
     "idiom": (
         "【规则·成语接龙｜我当裁判】\n"
-        "- 目标：用上一个成语的**末字**（同字，不要求同音）接下一个**真成语**。\n"
+        "- 目标：用上一个成语的**末字**接下一个**真成语**，"
+        "**同字或同音字都算**（拼音相同、不计声调，按词库读音判定）。\n"
         f"- 参与：直接发四字成语即可，不用 @ 我；@ 我发纯四字成语也算接龙。"
-        f"我按内置成语词典（{len(_IDIOM_VALID)} 条）校验，"
+        f"我按内置成语词典（{len(_IDIOM_VALID)} 条，带拼音）校验，"
         "**不是成语的四字词语不算接上**，只提示换一个（不算犯规）。"
         "@ 其它机器人或群友不算游戏输入。\n"
-        "- 判定：首字不对或不是四个汉字 → 我判犯规并点名；"
+        "- 判定：首字既不同字也不同音、或不是四个汉字 → 我判犯规并点名；"
         "**本局说过的词不判犯规**，只提示换一个（继续接，不用发红包）。\n"
         "- 胜负：接上就继续；被判犯规或超时无人接上，按约定由对应的人"
-        "发红包或认错一句（我不代发、不代做）。若某个字在词典里没有可接的成语，"
-        "我直接宣布上一位获胜收摊，不让游戏卡死。\n"
+        "发红包或认错一句（我不代发、不代做）。若某个字（含同音字）在词典里"
+        "没有可接的成语，我直接宣布上一位获胜收摊，不让游戏卡死。\n"
         f"- 收摊：{COMMAND} 结束；{_TTL_MIN} 分钟没有有效接龙自动收摊，"
         "我宣布最后接上的人获胜。"
     ),
@@ -402,7 +449,7 @@ def _pick_riddle(cid: str, exclude: Optional[List[str]] = None) -> Dict[str, Any
 def _brief_status(item: Dict[str, Any]) -> str:
     kind = item.get("kind")
     if kind == "idiom":
-        return (f"当前要接「{item.get('last_char')}」开头的成语。"
+        return (f"当前要接「{item.get('last_char')}」或同音字开头的成语。"
                 if item.get("last_char") else "等待发起人起头。")
     if kind == "guess":
         return f"当前范围 {item.get('low')}~{item.get('high')}，已猜 {item.get('guesses')} 次。"
@@ -442,18 +489,19 @@ def start_game(cid: str, kind: str, host: str, host_id: str = "",
         if kind == "idiom":
             item.update({"phase": "wait_first", "last_char": "", "used": []})
             first = str(args or "").strip()
-            if _is_real_idiom(first) and _idiom_can_continue(first[-1]):
+            if (_is_real_idiom(first) and
+                    _idiom_can_continue(first[-1], _idiom_last_pinyin(first))):
                 item.update({"last_char": first[-1], "used": [first],
                              "phase": "answering", "start_idiom": first,
                              "last_player": str(host or "")})
                 detail = (f"\n首词「{first}」，下一位请接"
-                          f"「{first[-1]}」开头的成语～")
+                          f"「{first[-1]}」或同音字开头的成语～")
             elif first and not _is_real_idiom(first):
                 detail = (f"\n「{first}」不是词典收录的成语，"
                           f"请发起人 {_at(host)} 换个真成语起头～")
             elif first:
-                detail = (f"\n「{first}」末字「{first[-1]}」在词典里没有可接的成语，"
-                          f"换个首词吧（例如 一心一意）～")
+                detail = (f"\n「{first}」末字「{first[-1]}」及同音字在词典里"
+                          f"没有可接的成语，换个首词吧（例如 一心一意）～")
             else:
                 detail = f"\n请发起人 {_at(host)} 直接发一个四字成语起头～"
         elif kind == "guess":
@@ -560,32 +608,38 @@ def _on_idiom(cid: str, item: Dict[str, Any], clean: str,
             if not _is_real_idiom(word):
                 return (f"【成语接龙】{_at(sender)}「{word}」不是词典收录的成语，"
                         "换个真成语起头～（不算犯规）")
-            if not _idiom_can_continue(word[-1]):
+            if not _idiom_can_continue(word[-1], _idiom_last_pinyin(word)):
                 return (f"【成语接龙】{_at(sender)}「{word}」末字「{word[-1]}」"
-                        "在词典里没有可接的成语，换个首词吧～（不算犯规）")
+                        "及同音字在词典里没有可接的成语，换个首词吧～（不算犯规）")
             item.update({"last_char": word[-1], "used": [word],
                          "phase": "answering", "last_player": sender})
             _touch(cid, item)
             return (f"【成语接龙】首词「{word}」✅ 下一位请用"
-                    f"「{word[-1]}」开头的成语接上～")
+                    f"「{word[-1]}」或同音字开头的成语接上～")
         last = str(item.get("last_char") or "")
+        # owner 2026-12-15：同字或同音字（拼音相同、不计声调）都算接上。
+        # 末字读音从本局最后一个成语的拼音取，兼容旧状态、也避免多音字误判。
+        last_py = _state_last_pinyin(item)
+        first_py = _idiom_first_pinyin(word)
+        head_hint = f"「{last}」或同音字开头" if last else ""
         # owner 2026-12-15：只有词典收录的成语才算接上，任意四字词语不再
         # 判正确；与重复词一样只提示换一个，不算犯规、不改动状态。
         if not _is_real_idiom(word):
-            hint = (f"换一个「{last}」开头的真成语" if last
-                    else "换一个真成语")
+            hint = f"换一个{head_hint}的真成语" if head_hint else "换一个真成语"
             return (f"【裁判判定】🔁 {_at(sender)}「{word}」不是词典收录的成语，"
                     f"{hint}～（不算犯规，继续接，不用发红包）")
-        if last and word[0] != last:
+        same_head = (word[0] == last or bool(last_py and first_py == last_py))
+        if last and not same_head:
+            need = f"要用「{last}」或同音字（读 {last_py}）开头" if last_py \
+                else f"要用「{last}」开头"
             return (f"【裁判判定】{_at(sender)} ❌ 接龙失败："
-                    f"要用「{last}」开头。按规则请 {_at(sender)} "
+                    f"{need}。按规则请 {_at(sender)} "
                     f"发红包或认错一句～（我不代发）")
         used = list(item.get("used") or [])
         if word in used:
             # owner 2026-12-15：重复词只提示换一个，不算犯规、不惩罚、
             # 不结束本局，且不改动 last_char / used / turn / last_player。
-            hint = (f"换一个「{last}」开头的四字成语" if last
-                    else "换一个四字成语")
+            hint = f"换一个{head_hint}的成语" if head_hint else "换一个成语"
             return (f"【裁判判定】🔁 {_at(sender)}「{word}」这一局已经说过啦，"
                     f"{hint}～（不算犯规，继续接，不用发红包）")
         used.append(word)
@@ -600,14 +654,15 @@ def _on_idiom(cid: str, item: Dict[str, Any], clean: str,
             _save()
             return (f"【裁判判定】{_at(sender)} ✅「{word}」接上了！"
                     f"已经接满 {MAX_TURNS} 轮，**{_at(sender)} 获胜**，收摊～")
-        if not _idiom_can_continue(next_char):
-            # 末字没有可接成语：不让游戏卡死，直接宣布上一位获胜。
+        if not _idiom_can_continue(next_char, _idiom_last_pinyin(word)):
+            # 末字（含同音字）没有可接成语：不让游戏卡死，直接宣布获胜。
             _load().pop(str(cid), None)
             _save()
             return (f"【裁判判定】{_at(sender)} ✅「{word}」接上了！"
-                    f"不过「{next_char}」开头词典里没有成语了，"
+                    f"不过「{next_char}」及同音字开头词典里没有成语了，"
                     f"**{_at(sender)} 获胜**，本局收摊～")
-        return f"【裁判判定】{_at(sender)} ✅「{word}」接上了，轮到「{next_char}」开头～"
+        return (f"【裁判判定】{_at(sender)} ✅「{word}」接上了，"
+                f"轮到「{next_char}」或同音字开头～")
 
 
 def _on_guess(cid: str, item: Dict[str, Any], clean: str,
