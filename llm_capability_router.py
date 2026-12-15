@@ -59,6 +59,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "只是问公开网络信息",
             "只是问某个人的职位、部门、主管等个人信息",
             "只是让机器人读某份已知文档的内容",
+            "用户要查的是 ERP 前端项目（ctmy_erp_vue）里的组件、hook、方法、源码或使用文档"
+            "（如 VTable、usePage、OverflowTip、ColConfig、『找一下erp项目文档』）——这属于 erp_doc",
         ],
         "slots": {
             "kind": {"type": "string", "enum": ["message", "file"], "description": "查消息填 message，查文件填 file"},
@@ -226,14 +228,21 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "erp_doc",
-        "description": "只读查询 ERP 前端项目源码、组件说明、方法用法或文件路径。",
-        "when_to_use": ["用户问前端仓库里的源码、组件、方法、文档或路径"],
+        "description": "只读查询 ERP 前端项目（ctmy_erp_vue）源码、组件、hook、方法用法与参数、组件能力，以及该项目的使用文档/文档清单。回答一律基于仓库内容做 LLM 分析总结，不返回路径清单。",
+        "when_to_use": [
+            "用户问前端仓库里的源码、组件、hook、方法、文档、参数或路径",
+            "用户问某个前端组件/hook/方法怎么用、支持什么能力、有哪些参数"
+            "（如 VTable支持虚拟表格吗、usePage.open用法、OverflowTip文档）",
+            "用户要看 ERP 项目的文档清单（如『找一下erp项目文档』）",
+        ],
         "when_not_to_use": ["用户问后端、数据库、人、鱼或普通群聊内容", "用户要修改代码或执行写操作"],
         "slots": {
             "keyword": {"type": "string", "description": "前端技术词或文件路径"},
             "question": {"type": "string", "description": "用户想查什么"},
         },
-        "examples": ["vtable 组件怎么用", "采购订单页面源码在哪"],
+        "examples": ["vtable 组件怎么用", "采购订单页面源码在哪",
+                     "VTable支持虚拟表格吗", "usePage.open用法",
+                     "OverflowTip文档", "找一下erp项目文档"],
     },
     {
         "type": "dify_knowledge",

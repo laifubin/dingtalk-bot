@@ -152,6 +152,12 @@ python -u unified_workers.py
 
 `test_erp_doc_llm_lookup.py` 覆盖提示词约束、路径不泄漏、读取失败兜底、配置开关、`mode[2]` 接线与清单回退。
 
+### ERP 文档查询统一为 LLM 分析总结 + 路由边界
+
+- **全部走 LLM**：`usage` 模式不再返回整份文档全文（3 条刷屏），改为 `erp_doc_llm_lookup(..., kind="usage")` 只读查阅命中文档后针对问题做分析总结（usage 给 9000/18000 字上下文预算）；`read` 模式同样先走 LLM 查证，`erp_doc_analyze_md()` 的 .md 分支也 LLM 化（Dify → 本地强链 → 全文兜底），源码分析头不再带路径；完全无命中一律走 `erp_doc_llm_fallback()`（带「非查证结果」标注），不再有 `usage_like` 闸门。主分发与引用动作分支同步，LLM / 读文件失败才回退全文或原模板。
+- **路由边界**：`query.when_not_to_use` 明确排除 ERP 前端项目（ctmy_erp_vue）的组件/hook/源码/使用文档；`erp_doc.when_to_use` / `examples` 覆盖「支持吗 / 用法 / XX文档 / 找一下erp项目文档」。只改 spec、不动仲裁条数（新增仲裁条会稀释能力选择优先级）。A/B 实测 3 条边界问法从 `query` 改到 `erp_doc`，其余 5 条不变。
+- `test_erp_doc_all_llm.py` 覆盖 spec 边界、全分支接线与 LLM 失败兜底。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

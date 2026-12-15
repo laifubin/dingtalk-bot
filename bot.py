@@ -9141,6 +9141,14 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
             if mode and mode[0] == "usage":
                 paths = mode[1]
                 ukw = erp_doc_usage_kw(qkw) or "组件"
+                ans = erp_doc_llm_lookup(
+                    qquestion, ukw,
+                    [{"path": p, "frag": ""} for p in paths[:3]], kind="usage")
+                if ans:
+                    send_webhook_markdown(
+                        _quoted_md_note(f"{mention} {ans}", fallback_note),
+                        title=f"{ukw} 用法查证（已查阅仓库内容）", at_user_ids=at_ids)
+                    return True, "已只读查阅仓库文档并分析作答"
                 msgs = erp_doc_usage_messages(paths[0], ukw)
                 for i, msg in enumerate(msgs):
                     send_webhook_markdown(
@@ -9150,6 +9158,13 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
                         at_user_ids=(at_ids if i == 0 else None))
                 return True, "已只读返回使用文档全文"
             if mode and mode[0] == "read":
+                ans = erp_doc_llm_lookup(qquestion, mode[1].rsplit("/", 1)[-1],
+                                         [{"path": mode[1], "frag": ""}], kind="read")
+                if ans:
+                    send_webhook_markdown(
+                        _quoted_md_note(f"{mention} {ans}", fallback_note),
+                        title="ERP 查证（已查阅仓库内容）", at_user_ids=at_ids)
+                    return True, "已只读查阅仓库文件作答"
                 send_webhook_markdown(
                     _quoted_md_note(f"{mention} {erp_doc_analyze_md(mode[1], qkw)}",
                                     fallback_note),
@@ -9164,16 +9179,13 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
                         _quoted_md_note(f"{mention} {ans}", fallback_note),
                         title=f"{ukw} 用法分析（未查到文档）", at_user_ids=at_ids)
                     return True, "已用通用知识分析作答（非查证结果）"
-            usage_like = bool(_ERP_DOC_USAGE_RE.search(qquestion)) or bool(
-                re.search(r"怎么用|如何使用|如何用|怎么实现|如何实现|怎么调用|怎么配置|"
-                          r"用法|参数说明|示例", qquestion, re.I))
-            if usage_like:
-                ans = erp_doc_llm_fallback(qquestion, erp_doc_clean_keyword(qkw) or qkw)
-                if ans:
-                    send_webhook_markdown(
-                        _quoted_md_note(f"{mention} {ans}", fallback_note),
-                        title="ERP 用法分析（未命中）", at_user_ids=at_ids)
-                    return True, "已用通用知识分析作答（非查证结果）"
+            # ERP 文档查询一律走 LLM 分析总结，无命中也不例外。
+            ans = erp_doc_llm_fallback(qquestion, erp_doc_clean_keyword(qkw) or qkw)
+            if ans:
+                send_webhook_markdown(
+                    _quoted_md_note(f"{mention} {ans}", fallback_note),
+                    title="ERP 分析（未命中）", at_user_ids=at_ids)
+                return True, "已用通用知识分析作答（非查证结果）"
             return False, "ERP 项目里没搜到相关文件或代码"
 
         if typ == "read_doc":
@@ -13612,21 +13624,37 @@ def erp_doc_analyze_md(path, question, sender=""):
                 log("WARN", f"erp_doc analyze llm failed: "
                             f"{type(exc).__name__}: {exc}")
                 ans = None
-        head = f"**源码分析 · `{path}` @{ERP_DOC_REF} · 只读**\n\n"
+        head = "**源码分析 · 已查阅仓库文件 · 只读**\n\n"
         if ans:
             return head + _md_table_to_list(ans.strip()) + link
         # LLM 不可用：退回贴源码前 120 行
         return (head + "```\n" + "\n".join(text.splitlines()[:120]) + "\n```"
                 + "\n\n> 智能汇总暂不可用，以上为源码前 120 行" + link)
-    # 文档/配置文件：Dify 开启时先做带问题回答；未配置/失败保持原全文返回。
+    # 文档/配置文件：同样由 LLM 基于真实内容做分析总结（Dify → 本地强链 → 全文兜底）。
     md = erp_doc_read_md(path, max_lines=None)
     if question:
         ans = dify_knowledge_rag(
             "doc_qa", path, question, md[:30000],
             _active_bot_name(), _active_group_name())
+        if not ans:
+            try:
+                ans = llm_request(
+                    [{"role": "system", "content": (
+                        f"你是 {_active_bot_name()} 机器人，基于下面这份 ERP 前端项目的"
+                        "真实文档内容，回答群友问题并总结要点。只依据给出的内容，"
+                        "禁止编造不存在的参数或 API；不要列出文件路径；用钉钉 markdown，"
+                        "表格转成列表；总字数 400 字以内；不要以自己的名字或 @ 任何人开头。")},
+                     {"role": "user", "content":
+                      f"群友问题：{question}\n\n文档内容（可能截断）：\n{md[:16000]}"}],
+                    max_tokens=900, temperature=0.2,
+                    prefer_chain=STRONG_CHAIN or None)
+            except Exception as exc:
+                log("WARN", f"erp_doc doc analyze llm failed: "
+                            f"{type(exc).__name__}: {exc}")
+                ans = None
         if ans:
-            head = f"**文档问答 · `{path}` @{ERP_DOC_REF} · 只读**\n\n"
-            return head + _md_table_to_list(ans.strip()) + link
+            return ("**文档分析 · 已查阅仓库文档 · 只读**\n\n"
+                    + _md_table_to_list(str(ans).strip()) + link)
     return md
 
 
@@ -13652,16 +13680,18 @@ def erp_doc_llm_lookup(question, kw, hits, kind="search"):
     cands = cands[:3]
     if not cands:
         return None
+    # usage（问用法/使用文档）命中的是整份文档，给更大的上下文预算。
+    per_file, total = (9000, 18000) if kind == "usage" else (5000, 12000)
     blocks = []
     for c in cands:
         try:
-            blocks.append(f"--- 文件 ---\n{_gitlab_raw_file(c['path'])[:5000]}")
+            blocks.append(f"--- 文件 ---\n{_gitlab_raw_file(c['path'])[:per_file]}")
         except Exception as exc:
             log("WARN", f"erp_doc lookup read failed: "
                         f"{type(exc).__name__}: {exc}")
             if c["frag"]:
                 blocks.append(f"--- 文件 ---\n（全文读取失败，仅搜索片段）\n{c['frag']}")
-    evidence = "\n\n".join(blocks)[:12000].strip()
+    evidence = "\n\n".join(blocks)[:total].strip()
     if not evidence:
         return None
     q = re.sub(r"\s+", " ", str(question or kw or "").strip())[:400]
@@ -13791,10 +13821,20 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
         log("INFO", f"erp_doc replied msg={msg_id} mode={mode}")
         return True
     if mode and mode[0] == "usage":
-        # 使用文档模式：整份文档分多条消息完整输出（越详细越好）
-        # 必须走 markdown 通道，否则 #/** 等语法不会渲染（owner 反馈格式未美化）。
+        # 使用文档模式：LLM 只读查阅命中的文档后针对问题做分析总结（不返回路径/全文）。
         paths = mode[1]
         kw = erp_doc_usage_kw(content) or "组件"
+        ans = erp_doc_llm_lookup(
+            question, kw,
+            [{"path": p, "frag": ""} for p in paths[:3]], kind="usage")
+        if ans:
+            send_webhook_markdown(f"{mention} {ans}",
+                                  title=f"{kw} 用法查证（已查阅仓库内容）",
+                                  at_user_ids=requester_at_ids)
+            log("INFO", f"erp_doc usage lookup msg={msg_id} "
+                        f"file={paths[0]} len={len(ans)}")
+            return True
+        # LLM 不可用才退回整份文档全文（markdown 通道，保证 #/** 语法渲染）。
         msgs = erp_doc_usage_messages(paths[0], kw)
         for i, msg in enumerate(msgs):
             first = i == 0
@@ -13833,6 +13873,15 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
         log("INFO", f"erp_doc usage empty msg={msg_id} kw={kw}")
         return True
     if mode and mode[0] == "read":
+        ans = erp_doc_llm_lookup(question, mode[1].rsplit("/", 1)[-1],
+                                 [{"path": mode[1], "frag": ""}], kind="read")
+        if ans:
+            send_webhook_markdown(f"{mention} {ans}",
+                                  title="ERP 查证（已查阅仓库内容）",
+                                  at_user_ids=requester_at_ids)
+            log("INFO", f"erp_doc read lookup msg={msg_id} "
+                        f"file={mode[1]} len={len(ans)}")
+            return True
         md = erp_doc_analyze_md(mode[1], content, sender)
         send_webhook_markdown(f"{mention} {md}",
                               title=f"ERP源码：{mode[1].rsplit('/', 1)[-1]}",
@@ -13840,19 +13889,15 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
         log("INFO", f"erp_doc read msg={msg_id} file={mode[1]} len={len(md)}")
         return True
     kw = erp_doc_clean_keyword(content) or "相关技术词"
-    # 问「某个组件/功能怎么用」但仓库完全没命中时，不能只回模板：
-    # 用 LLM 基于通用前端/ERP 知识给出带「非查证结果」标注的分析推测。
-    usage_like = bool(_ERP_DOC_USAGE_RE.search(str(question or ""))) or bool(
-        re.search(r"怎么用|如何使用|如何用|怎么实现|如何实现|怎么调用|怎么配置|"
-                  r"用法|参数说明|示例", str(question or ""), re.I))
-    if usage_like:
-        ans = erp_doc_llm_fallback(question, kw)
-        if ans:
-            send_webhook_markdown(f"{mention} {ans}",
-                                  title="ERP 用法分析（未命中）",
-                                  at_user_ids=requester_at_ids)
-            log("INFO", f"erp_doc empty fallback msg={msg_id} kw={kw} len={len(ans)}")
-            return True
+    # ERP 文档查询一律走 LLM 分析总结：完全无命中时给出带「非查证结果」
+    # 标注的通用知识分析与仓库查证方向，LLM 不可用才回固定模板。
+    ans = erp_doc_llm_fallback(question, kw)
+    if ans:
+        send_webhook_markdown(f"{mention} {ans}",
+                              title="ERP 分析（未命中）",
+                              at_user_ids=requester_at_ids)
+        log("INFO", f"erp_doc empty fallback msg={msg_id} kw={kw} len={len(ans)}")
+        return True
     send_webhook_markdown(
         f"{mention} ERP 项目里没搜到「{kw}」相关的文件或代码，换个技术词试试"
         "（如：组件名、页面名、api 路径）。查询为只读，不会修改任何文件。",
