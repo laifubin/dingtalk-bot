@@ -755,6 +755,12 @@ def _dispatch_inner(event, seen):
         log("INFO", f"command help sent in group: {content[:40]}")
         return
 
+    # 0.3) 群聊游戏：命令、游戏内输入（含不 @ 机器人的「群里随便猜」）。
+    #      owner 2026-12-15：只在「当前群有活跃游戏 + 消息符合该游戏输入形态」
+    #      时消费事件；其它提问一律 fall through，绝不全群屏蔽。
+    if g.handle_game_message(event, content, sender):
+        return
+
     # 0.5) owner-only OA approval commands (list / approve / reject).
     if oa_appr.ENABLED and oa_appr.is_admin(sender, sender_id):
         try:

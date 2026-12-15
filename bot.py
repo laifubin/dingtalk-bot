@@ -43,6 +43,11 @@ try:
 except Exception:  # 指令清单缺失时只影响 command 能力，不影响其它能力
     _cmd_help = None
 
+try:
+    import game_mode as _game_mode
+except Exception:  # 游戏模块缺失时静默关闭游戏入口，不影响主链路
+    _game_mode = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 SEEN_PATH = os.path.join(BASE_DIR, "seen.json")
@@ -742,6 +747,22 @@ def send_webhook_markdown(text, title="", at_user_ids=None):
         result = _send_webhook_markdown_impl(text, title=title, at_user_ids=at_user_ids)
     _rf_record_reply(text)
     return result
+
+
+def handle_game_message(event, content, sender):
+    """Group-level game command / input gate.  True = consumed, skip normal chain.
+
+    Called from group_services._dispatch_inner BEFORE identity routing, so both
+    @-mentioned and plain group messages can reach the game state machine.
+    Any failure is non-fatal: the message falls through to the normal chain.
+    """
+    if not _game_mode:
+        return False
+    try:
+        return bool(_game_mode.handle_message(event, content, sender))
+    except Exception as exc:
+        log("WARN", f"game handler failed: {type(exc).__name__}: {exc}")
+        return False
 
 
 def send_webhook_at_all(content):
@@ -11379,6 +11400,34 @@ def _process_event_impl(event, seen):
                         "请用对应的斜杠指令再发一次～",
                         at_user_ids=requester_at_ids)
                     return
+            # 群聊游戏（owner 2026-12-15）：按群隔离的有状态状态机。
+            # 大白话开局由能力路由给出 type=game，斜杠命令与游戏内输入
+            # 则由 group_services 的 handle_game_message 形态闸门直接处理。
+            if intent.get("type") == "game":
+                mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
+                if not _game_mode:
+                    send_webhook(f"{mention} 游戏模块当前不可用～",
+                                 at_user_ids=requester_at_ids)
+                    return
+                cid = str(event.get("conversation_id") or "")
+                kind = str(intent.get("game_kind") or "").strip().lower()
+                if not kind:
+                    kind, _ = _game_mode.parse_game_intent(intent_words or content)
+                args = str(intent.get("game_args") or "").strip()
+                if kind == "status":
+                    text = _game_mode.status_text(cid)
+                elif kind == "rules":
+                    text = _game_mode.rules_text()
+                elif kind == "end":
+                    text = _game_mode.end_game(
+                        cid, sender, force=is_group_member_allowed(event))
+                else:
+                    text = _game_mode.start_game(
+                        cid, kind, sender,
+                        str(event.get("sender_open_dingtalk_id") or ""), args)
+                log("INFO", f"game capability msg={msg_id} kind={kind}")
+                send_webhook(f"{mention} {text}", at_user_ids=requester_at_ids)
+                return
             # P0 ERP 项目文档只读查询：技术词触发，全员可用，严禁修改。
             if intent.get("type") == "erp_doc" and handle_erp_doc_query(
                     event, intent.get("keyword") or content, sender, msg_id,

@@ -820,5 +820,15 @@
       "note": "检测 main 新提交后自动只重启 group/direct，让需求代码立即生效；新会话不自行启动服务。"
     },
     "note": "巡检器+需求扫描合并为独立进程 unified_workers.py，与群聊/私聊解耦；重启群聊/私聊不影响 worker。"
+  },
+  "game": {
+    "enabled": true,
+    "command": "/游戏",
+    "idle_timeout_seconds": 600,
+    "max_turns": 60,
+    "riddle_rounds": 5,
+    "riddle_seen_limit": 24,
+    "allow_non_mention_input": true,
+    "note": "群聊多人小游戏：成语接龙/猜数字/脑筋急转弯抢答。机器人出题并全权当裁判，答案不公开；开局发完整规则，同群已有游戏时禁止重复开局。脑筋急转弯从内置题库随机抽题，按群记住近期出过的 riddle_seen_limit 道题（默认 24，约 4~5 局）避免连续多局重题，耗尽后回收最旧一半，记录存于 game_riddle_seen.json。状态按 conversation_id 隔离存于 game_state.json；游戏期间只把符合玩法的输入交给状态机，其它提问照常走原链路，不做全群屏蔽。"
   }
 }

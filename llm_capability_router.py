@@ -356,6 +356,35 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "slots": {"at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名"}},
         "examples": ["帮忙 @ 一下张三和王五"],
     },
+    {
+        "type": "game",
+        "description": "在群里开一局多人小游戏、查看或结束当前游戏：成语接龙、猜数字、脑筋急转弯抢答。机器人出题并全权当裁判（判定、宣布胜负、计分），答案不公开；不代发红包。同一群已有游戏时不会重复开局。",
+        "when_to_use": [
+            "用户说要玩游戏、来一局、开一局，并点名玩法（成语接龙/猜数字/脑筋急转弯/抢答）",
+            "用户问当前游戏进度、游戏规则、要结束/收摊当前游戏",
+        ],
+        "when_not_to_use": [
+            "用户只是在正常提问、查资料或闲聊，即使话题里出现『游戏』二字（如游戏行业、游戏策划）",
+            "用户发的是游戏进行中的一次输入（一个数字、一个四字成语、一个抢答答案）——这些由 game_mode 的形态闸门直接处理，不经过能力路由",
+            "用户要的是逻辑推理题/真假话排序题，那是 inference",
+        ],
+        "slots": {
+            "game_kind": {"type": "string", "enum": ["idiom", "guess", "riddle", "status", "rules", "end"], "description": "idiom=成语接龙，guess=猜数字，riddle=脑筋急转弯抢答，status=查状态，rules=看规则，end=结束"},
+            "game_args": {"type": "string", "description": "仅成语接龙可填首个四字成语；猜数字绝不填答案（群消息会泄露答案，答案由机器人随机生成）；没有则留空"},
+        },
+        "examples": [
+            "我们来玩成语接龙吧 → game_kind=idiom",
+            "开一局猜数字 → game_kind=guess",
+            "来个脑筋急转弯抢答 → game_kind=riddle",
+            "现在游戏进行到哪了 → game_kind=status",
+            "游戏规则是什么 → game_kind=rules",
+            "不玩了，结束游戏 → game_kind=end",
+        ],
+        "counterexamples": [
+            "50 → 猜数字的一轮输入，不是 game 能力",
+            "今天天气怎么样 → 普通 chat 提问，游戏期间也不屏蔽",
+        ],
+    },
 ]
 
 TYPE_ALIASES = {

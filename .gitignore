@@ -32,6 +32,8 @@ req_delegate_state.json
 req_result_notify_state.json
 companion_state.json
 companion_seen.json
+game_state.json
+game_riddle_seen.json
 group_chat_seen.json
 direct_reply_persons.json
 jenkins_state.json
