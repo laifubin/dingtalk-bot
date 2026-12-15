@@ -9378,8 +9378,8 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
                 send_webhook(_quoted_md_note(f"{targets} {carry[:240]}", fallback_note),
                              at_user_ids=ids)
             else:
-                send_webhook(_quoted_md_note(f"{mention} 已帮你@：{targets}", fallback_note),
-                             at_user_ids=ids + at_ids)
+                # 纯 @：直接 @ 目标人，不回模板、不 @ 发起人。
+                send_webhook(_quoted_md_note(targets, fallback_note), at_user_ids=ids)
             return True, f"已@{len(ids)} 人"
 
         return False, f"未知动作类型 {typ}"
@@ -11700,10 +11700,10 @@ def _process_event_impl(event, seen):
                     log("INFO", f"@'ed {len(at_ids)} people with message for "
                                 f"{sender}: {carry[:60]}")
                 else:
-                    send_webhook(
-                        f"{self_mention} 已帮你@：{targets}",
-                        at_user_ids=at_ids + requester_at_ids,
-                    )
+                    # 纯 @ 请求：直接 @ 目标人，不回「已帮你@」模板，
+                    # 也不 @ 发起人（他刚 @ 过机器人，重复 @ 是噪音）。
+                    # 权限拒绝 / 没找到人仍走上面的错误提示分支。
+                    send_webhook(targets, at_user_ids=at_ids)
                     log("INFO", f"@'ed {len(at_ids)} people for {sender}: {at_ids}")
             elif intent.get("type") == "image":
                 handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
