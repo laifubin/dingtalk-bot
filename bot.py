@@ -4846,7 +4846,7 @@ INTENT_SYSTEM_PROMPT = (
     '或 {"type":"bot_naming","person":"要按其画风取名的人名","days":数字}\n'
     '或 {"type":"roast","topic":"要吐槽的话题或事","target":"被吐槽的人名或空"}\n'
     '或 {"type":"monthly_report","person":"人名或空","year":年份或0,"month":月份数字或0}\n'
-    '或 {"type":"at","at_names":["要@的人名"]}\n'
+    '或 {"type":"at","at_names":["要@的人名"],"message":"要转达给对方的话"}\n'
     "或 {\"type\":\"chat\"}\n"
     "【所有类型都必须额外输出 intent_words 与 confidence 字段】：confidence 是 0~1 的数字，"
     "表示你对意图判断的把握程度；上下文不足/指代无法消解/请求含糊时给 0.5 以下，明确请求给 0.8 以上。"
@@ -4908,7 +4908,8 @@ INTENT_SYSTEM_PROMPT = (
     "- 明确要求AI生成视频/文生视频/做一段视频/生成一段动画（如『文生视频：一只猫在窗台打盹』『AI生成一段海边日落视频』）→ type=video, prompt=去掉@机器人名和指令前缀后的完整画面描述（保留细节）\n"
     "- 只是要现成视频/发个视频链接→ type=chat（机器人不能搜索现成视频），不要判成 video\n"
     "- 请求 Jenkins 构建相关操作（如『触发一下前端测试构建』『查一下最新构建状态』『看看2875的日志』『Jenkins构建成功了吗』『重新构建一下』『dev构建 张三 请关注采购订单』）→ type=jenkins, action: 触发/重新构建=trigger、查状态/结果=status、看日志=log, number=用户提到的构建号（没提填0）, job=用户提到的任务：test.example_repo/test/测试 → test.example_repo，dev.example_repo/dev/开发 → dev.example_repo，没提填空字符串；只允许这两个任务，其他任务不要填；构建指令中人员后面的文字填 notify_message（没写填空字符串），人员填 notify_names 数组\n"
-    "- 让你去@某个人（如『@一下张三』『帮忙@李四和王五』）→ type=at, at_names=要@的人名数组（去掉@机器人自己）\n"
+    "- 让你去@某个人并带话（如『艾特陈潘说可以没用，别人有的我也必须要有』『帮我@李四说明天开会』）→ type=at, at_names=要@的人名数组（去掉@机器人自己）, message=「说/告诉/转告」后面的原话（保留标点、不改写、不总结；没有带话就填空字符串）\n"
+    "- 只是让你@某个人、没有带话（如『@一下张三』『帮忙@李四和王五』）→ type=at, at_names=要@的人名数组, message=''\n"
     "- 请求查询【某个人的个人信息/资料】（如『查一下张三的资料』『李四是哪个部门的』『王五是谁』『某人的工号/邮箱/主管是谁』『前端组有哪些人』）→ type=personal_info, person=人名或部门名（去掉指令词和疑问词）, question=用户具体想问的内容（没指定就填『个人信息』）\n"
     "- 问【公司/组织层面信息】（如『组织架构』『公司有哪些部门』『有哪些部门』『研发部下面有哪些子部门』『研发部的负责人是谁』『财务部有多少人』）→ type=personal_info, person=部门名（问整个公司的部门结构时 person 固定填『组织架构』）, question=用户想问的具体内容（没指定就填『个人信息』）\n"
     "- 问【口语化的归属/负责人】（如『XX归谁管』『谁负责XX』『XX的老板是谁』『XX上面是谁』『XX跟谁汇报』『我们老大是谁』）→ type=personal_info：问的是部门/业务就 person=部门名, question=谁负责；问的是人的主管就 person=人名, question=主管是谁；这类必须查组织通讯录，禁止编造\n"
@@ -5166,6 +5167,44 @@ def extract_at_names(content, intent=None):
         if len(out) >= (CFG.get("at") or {}).get("max_at_per_message", 5):
             break
     return out
+
+
+def extract_at_message(content, intent=None, names=None):
+    """Words to carry to an @-target, kept verbatim; '' for a plain @ request.
+
+    LLM slot first.  Fallback regex only fires when a 说/告诉/转告 verb is
+    present, so '@一下张三' / '帮忙@李四和王五' are never mistaken for a
+    carry-message request.
+    """
+    if isinstance(intent, dict):
+        raw = intent.get("message") or intent.get("at_message") or ""
+        text = str(raw).strip()
+        if text:
+            return text[:240]
+    s = _strip_mentions(content or "").strip()
+    if not s:
+        return ""
+    who = ""
+    for n in (names or []):
+        n = str(n).strip()
+        if n:
+            who = re.escape(n)
+            break
+    target = who or r"[^\s，,。：:]{1,12}"
+    verb = r"(?:说一声|说一下|告诉|转告|说)"
+    pats = (
+        # 艾特/@ 某人说…；帮忙@某人说明天开会
+        r"(?:艾特|帮忙\s*@|帮我\s*@|请\s*@|替我\s*@|@)\s*"
+        + target + r"\s*" + verb + r"\s*[：:,，]?\s*(.+?)\s*$",
+        # 告诉/转告/跟某人（说）…；没有 @/艾特 前缀时也能兜住
+        r"(?:告诉|转告|跟|对)\s*" + target
+        + r"\s*(?:说一声|说一下|说)?\s*[：:,，]?\s*(.+?)\s*$",
+    )
+    for pat in pats:
+        m = re.search(pat, s, re.I)
+        if m and m.group(1).strip():
+            return m.group(1).strip()[:240]
+    return ""
 
 
 def extract_image_count(content, intent=None):
@@ -9332,8 +9371,15 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
             ids = [u for u in (resolve_user_id_by_name(n) for n in names) if u]
             if not ids:
                 return False, "没找到要@的人"
-            text = f"{mention} 已帮你@：" + " ".join(at_mention(u, n) for u, n in zip(ids, names))
-            send_webhook(_quoted_md_note(text, fallback_note), at_user_ids=ids + at_ids)
+            targets = " ".join(at_mention(u, n) for u, n in zip(ids, names))
+            carry = str(act.get("message") or "").strip()
+            if carry:
+                # 带话：原话送给被@的人，不回模板、不@发起人。
+                send_webhook(_quoted_md_note(f"{targets} {carry[:240]}", fallback_note),
+                             at_user_ids=ids)
+            else:
+                send_webhook(_quoted_md_note(f"{mention} 已帮你@：{targets}", fallback_note),
+                             at_user_ids=ids + at_ids)
             return True, f"已@{len(ids)} 人"
 
         return False, f"未知动作类型 {typ}"
@@ -11646,11 +11692,19 @@ def _process_event_impl(event, seen):
                     )
                     return
                 targets = " ".join(at_mention(uid, nm) for uid, nm in shown)
-                send_webhook(
-                    f"{self_mention} 已帮你@：{targets}",
-                    at_user_ids=at_ids + requester_at_ids,
-                )
-                log("INFO", f"@'ed {len(at_ids)} people for {sender}: {at_ids}")
+                carry = extract_at_message(content, intent, names)
+                if carry:
+                    # 带话请求：把原话送到被 @ 的人，不再回「已帮你@」模板，
+                    # 也不 @ 发起人（他刚 @ 过机器人，重复 @ 是噪音）。
+                    send_webhook(f"{targets} {carry}", at_user_ids=at_ids)
+                    log("INFO", f"@'ed {len(at_ids)} people with message for "
+                                f"{sender}: {carry[:60]}")
+                else:
+                    send_webhook(
+                        f"{self_mention} 已帮你@：{targets}",
+                        at_user_ids=at_ids + requester_at_ids,
+                    )
+                    log("INFO", f"@'ed {len(at_ids)} people for {sender}: {at_ids}")
             elif intent.get("type") == "image":
                 handle_image_intent(intent, event, sender, requester_at_ids, msg_id,
                                     intent_words=intent_words, content=content)

@@ -350,11 +350,14 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "at",
-        "description": "让机器人在群里 @ 指定的人。",
-        "when_to_use": ["用户明确要求机器人 @ 某些人"],
+        "description": "让机器人在群里 @ 指定的人；支持『艾特某人说某句话』的带话请求，把原话转达给对方，不加总结、不改写。",
+        "when_to_use": ["用户明确要求机器人 @ 某些人", "用户让机器人艾特某人并转达一句话"],
         "when_not_to_use": ["用户只是向机器人提问", "用户问某人是谁"],
-        "slots": {"at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名"}},
-        "examples": ["帮忙 @ 一下张三和王五"],
+        "slots": {
+            "at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名"},
+            "message": {"type": "string", "description": "要转达给对方的话，取『说/告诉/转告』后面的原话并保留标点；只是 @ 人时填空字符串"},
+        },
+        "examples": ["帮忙 @ 一下张三和王五", "艾特陈潘说可以没用，别人有的我也必须要有 → at_names=[陈潘], message=可以没用，别人有的我也必须要有"],
     },
     {
         "type": "game",
