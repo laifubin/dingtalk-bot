@@ -195,7 +195,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "job": {"type": "string", "description": "任务名或别名；没有明确指定则留空"},
             "number": {"type": "integer", "description": "构建号，没有填 0"},
             "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建完成后要通知的人"},
-            "notify_message": {"type": "string", "description": "构建成功后要转达的话"},
+            "notify_message": {"type": "string", "description": "构建成功后要发给通知对象的内容。给了原话就原样保留；只说要通知/提醒就按语义写出内容；没有通知要求时留空"},
         },
         "examples": [
             "查一下前端测试构建状态",
@@ -308,7 +308,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "target_branches": {"type": "array", "items": {"type": "string"}, "description": "合并到的目标分支名数组"},
             "build_after": {"type": "string", "description": "是否合并后构建：yes/no"},
             "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建成功后要通知的人名"},
-            "notify_message": {"type": "string", "description": "构建成功后转达给这些人的话"},
+            "notify_message": {"type": "string", "description": "构建成功后要发给通知对象的内容。给了原话就原样保留；只说要通知/提醒就按语义写出内容；没有通知要求时留空"},
         },
         "examples": [
             "把 lfb-purchase 合并到 dev 和 test，然后构建，成功后告诉张三：都改好了",
@@ -350,14 +350,18 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "at",
-        "description": "让机器人在群里 @ 指定的人；支持『艾特某人说某句话』的带话请求，把原话转达给对方，不加总结、不改写。",
-        "when_to_use": ["用户明确要求机器人 @ 某些人", "用户让机器人艾特某人并转达一句话"],
+        "description": "让机器人在群里 @ 指定的人，并可同时向对方传达内容。内容由你按语义产出：用户给了原话就原样转达，用户要求夸奖/问候/感谢/提醒/调侃等就由你写出要发的话。",
+        "when_to_use": ["用户明确要求机器人 @ 某些人", "用户让机器人艾特某人并传达一句话或做一句话的互动"],
         "when_not_to_use": ["用户只是向机器人提问", "用户问某人是谁"],
         "slots": {
-            "at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名"},
-            "message": {"type": "string", "description": "要转达给对方的话，取『说/告诉/转告』后面的原话并保留标点；只是 @ 人时填空字符串"},
+            "at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名；没写名字但上下文能确定时也填"},
+            "message": {"type": "string", "description": "要发给对方的内容。原话转达就原样保留文字和标点；用户要求生成内容（夸一下、问好、感谢、提醒等）时直接写出要发的话；只是 @ 人且没有任何要传达的内容时才填空字符串"},
         },
-        "examples": ["帮忙 @ 一下张三和王五", "艾特陈潘说可以没用，别人有的我也必须要有 → at_names=[陈潘], message=可以没用，别人有的我也必须要有"],
+        "examples": [
+            "帮忙 @ 一下张三和王五 → at_names=[张三,王五], message=''",
+            "艾特陈潘说可以没用，别人有的我也必须要有 → at_names=[陈潘], message=可以没用，别人有的我也必须要有",
+            "艾特叶智强并夸一下他 → at_names=[叶智强], message=你写代码又快又稳，这次真的靠谱，赞！",
+        ],
     },
     {
         "type": "game",
@@ -465,6 +469,11 @@ class CapabilityRouter:
             "- 先看用户真正想完成什么；有多个能力都可能时，选更具体、能实际执行用户动作的那个，chat 只作兜底。\n"
             "- 能力里的 when_not_to_use 是硬边界，命中排除语义时不得选择该能力。\n"
             "- 输出字段只能使用所选能力 slots 中声明的字段，加上 type/confidence/intent_words；不要输出 Manifest 里没有的字段。\n"
+            "- 槽位按语义填充，不要做触发词匹配：描述里的举例只是帮助理解，用户换一种说法、没出现举例的词，只要语义上该填就必须填。\n"
+            "- 内容类槽位（message、notify_message、topic、prompt 等）由你根据意图直接产出最终内容："
+            "用户给了原话就原样保留文字和标点；用户要求你生成/创作/写出某段内容（夸奖、问候、感谢、提醒、调侃、文案等）"
+            "就按语义写出要发送的话填进槽位，不要填空、不要只写动作名、也不要留到执行层再生成。"
+            "只有该能力确实没有要传达的内容时才填空字符串。\n"
             "- intent_words 要把省略和指代补全成一句可直接执行的完整请求，保留关键对象和时间信息。\n"
             "- 若用户只是询问你的身份、模型或能力，选 chat，不要推断或调用工具。\n"
             "- 请求开头的 @名字通常只是呼叫/选中机器人，不代表要把任务转给别的机器人；不要仅因 @ 的名字不是本机器人就选 chat。只有明确『让/叫某个机器人去做』时才视为转派。\n"
