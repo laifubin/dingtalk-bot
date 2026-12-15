@@ -139,7 +139,8 @@ RULES = {
         "【规则·成语接龙｜我当裁判】\n"
         "- 目标：用上一个成语的**末字**（同字，不要求同音）接下一个四字成语。\n"
         "- 参与：直接发四个汉字即可，不用 @ 我；@ 我发纯四字成语也算接龙。\n"
-        "- 判定：首字不对、不是四个汉字、或用过的词 → 我判犯规并点名；"
+        "- 判定：首字不对或不是四个汉字 → 我判犯规并点名；"
+        "**本局说过的词不判犯规**，只提示换一个（继续接，不用发红包）。"
         "只做形态/首字/重复校验，**成语真实性由群友监督**。\n"
         "- 胜负：接上就继续；被判犯规或超时无人接上，按约定由对应的人"
         "发红包或认错一句（我不代发、不代做）。\n"
@@ -509,9 +510,12 @@ def _on_idiom(cid: str, item: Dict[str, Any], clean: str,
                     f"发红包或认错一句～（我不代发）")
         used = list(item.get("used") or [])
         if word in used:
-            return (f"【裁判判定】{_at(sender)} ❌ 接龙失败："
-                    f"「{word}」已经用过。按规则请 {_at(sender)} "
-                    f"发红包或认错一句～")
+            # owner 2026-12-15：重复词只提示换一个，不算犯规、不惩罚、
+            # 不结束本局，且不改动 last_char / used / turn / last_player。
+            hint = (f"换一个「{last}」开头的四字成语" if last
+                    else "换一个四字成语")
+            return (f"【裁判判定】🔁 {_at(sender)}「{word}」这一局已经说过啦，"
+                    f"{hint}～（不算犯规，继续接，不用发红包）")
         used.append(word)
         next_char = word[-1]
         item.update({"last_char": next_char, "used": used,
