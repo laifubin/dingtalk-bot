@@ -12,7 +12,8 @@
   * 开局即发完整规则（RULES），并同步进 /游戏 帮助 与 /帮助 游戏。
   * 防重复开局：同群已有活跃游戏（同玩法或不同玩法）一律拒绝覆盖。
   * 不做全群屏蔽：只有符合玩法形态的输入才进状态机，其它提问 fall
-    through 回原链路；@ 机器人的消息默认视为向机器人提问。
+    through 回原链路；@ 本机器人视为向机器人提问，@ 本机器人以外的对象
+    （其它机器人 / 群友）一律不进游戏引擎。
   * 状态按 conversation_id 隔离，idle TTL + 显式退出；并发 reply worker
     下用 RLock 串行化读写，原子落盘到 game_state.json。
   * 机器人不代发红包、不代做认错，只宣布「按规则由谁执行」。
@@ -72,6 +73,55 @@ _IDIOM_RE = re.compile(r"^[\u4e00-\u9fff]{4}$")
 _GUESS_RE = re.compile(r"^(?:我猜\s*)?(\d{1,3})$")
 _CMD_RE = re.compile(r"^" + re.escape(COMMAND) + r"\s*(.*)$", re.I)
 _PUNCT_RE = re.compile(r"[\s，。！？、；：,.!?~～…·]")
+
+# 内置成语词典：idioms.txt 每行一个四字成语（提取自开源 chinese-xinhua
+# 成语数据，保留纯四字汉字条目）。零 LLM 调用、O(1) 判定、可离线。
+IDIOM_DICT_PATH = os.path.join(BASE_DIR, "idioms.txt")
+_FALLBACK_IDIOMS = {
+    "一心一意", "意气风发", "发扬光大", "大显身手", "手到擒来", "来日方长",
+    "画龙点睛", "龙飞凤舞", "乱七八糟", "一心一德", "万事如意", "心想事成",
+    "开门见山", "山清水秀", "秀外慧中", "中流砥柱", "画蛇添足", "足智多谋",
+    "谋事在人", "人山人海", "海阔天空", "空前绝后", "后来居上", "上行下效",
+    "效犬马力", "力大无穷", "无穷无尽", "尽善尽美", "美中不足", "足不出户",
+}
+
+
+def _load_idiom_dict():
+    try:
+        with open(IDIOM_DICT_PATH, encoding="utf-8") as f:
+            return {ln.strip() for ln in f if ln.strip()}
+    except Exception:
+        return set()
+
+
+_IDIOM_VALID = _load_idiom_dict() | _FALLBACK_IDIOMS
+_IDIOM_BY_FIRST: Dict[str, List[str]] = {}
+for _w in _IDIOM_VALID:
+    if len(_w) == 4:
+        _IDIOM_BY_FIRST.setdefault(_w[0], []).append(_w)
+
+
+def _is_real_idiom(word: str) -> bool:
+    """只有词典收录的四字成语才算接上，任意四字词语不再判正确。"""
+    w = str(word or "").strip()
+    return bool(_IDIOM_RE.match(w) and w in _IDIOM_VALID)
+
+
+def _idiom_can_continue(ch: str) -> bool:
+    """该字开头是否还有可接的成语（用于避免死局）。"""
+    return bool(_IDIOM_BY_FIRST.get(str(ch or "")))
+
+
+def _mentions_other_target(content: str) -> bool:
+    """@ 本机器人以外的对象（其它机器人 / 群友）都不算游戏输入。
+
+    clean 已由 _strip_mentions() 剥掉本机器人 token；这里只要还残留 @，
+    就说明是「对某个具体对象说话」，不该被形态闸门吞成抢答 / 接龙 /
+    猜数，应交回原链路做 relay / 正常问答。刻意不猜机器人名：群里实测
+    出现过 @智能小助手2、@小bug、@Carter（邹京龙） 这类未登记在
+    relay.bots 里的对象，配置别名表覆盖不全，通用 @ 形态才稳。
+    """
+    return "@" in str(content or "")
 
 # 内置题库：稳定 id + 题目 + 标准答案（判对后才揭晓）+ 可接受答案关键词。
 # 关键词判定零延迟、零 LLM 成本，且标准答案不会在开局时泄露、不写进游戏状态。
@@ -137,13 +187,16 @@ _TTL_MIN = IDLE_TIMEOUT // 60
 RULES = {
     "idiom": (
         "【规则·成语接龙｜我当裁判】\n"
-        "- 目标：用上一个成语的**末字**（同字，不要求同音）接下一个四字成语。\n"
-        "- 参与：直接发四个汉字即可，不用 @ 我；@ 我发纯四字成语也算接龙。\n"
+        "- 目标：用上一个成语的**末字**（同字，不要求同音）接下一个**真成语**。\n"
+        f"- 参与：直接发四字成语即可，不用 @ 我；@ 我发纯四字成语也算接龙。"
+        f"我按内置成语词典（{len(_IDIOM_VALID)} 条）校验，"
+        "**不是成语的四字词语不算接上**，只提示换一个（不算犯规）。"
+        "@ 其它机器人或群友不算游戏输入。\n"
         "- 判定：首字不对或不是四个汉字 → 我判犯规并点名；"
-        "**本局说过的词不判犯规**，只提示换一个（继续接，不用发红包）。"
-        "只做形态/首字/重复校验，**成语真实性由群友监督**。\n"
+        "**本局说过的词不判犯规**，只提示换一个（继续接，不用发红包）。\n"
         "- 胜负：接上就继续；被判犯规或超时无人接上，按约定由对应的人"
-        "发红包或认错一句（我不代发、不代做）。\n"
+        "发红包或认错一句（我不代发、不代做）。若某个字在词典里没有可接的成语，"
+        "我直接宣布上一位获胜收摊，不让游戏卡死。\n"
         f"- 收摊：{COMMAND} 结束；{_TTL_MIN} 分钟没有有效接龙自动收摊，"
         "我宣布最后接上的人获胜。"
     ),
@@ -349,7 +402,7 @@ def _pick_riddle(cid: str, exclude: Optional[List[str]] = None) -> Dict[str, Any
 def _brief_status(item: Dict[str, Any]) -> str:
     kind = item.get("kind")
     if kind == "idiom":
-        return (f"当前要接「{item.get('last_char')}」开头的四字成语。"
+        return (f"当前要接「{item.get('last_char')}」开头的成语。"
                 if item.get("last_char") else "等待发起人起头。")
     if kind == "guess":
         return f"当前范围 {item.get('low')}~{item.get('high')}，已猜 {item.get('guesses')} 次。"
@@ -389,12 +442,18 @@ def start_game(cid: str, kind: str, host: str, host_id: str = "",
         if kind == "idiom":
             item.update({"phase": "wait_first", "last_char": "", "used": []})
             first = str(args or "").strip()
-            if _IDIOM_RE.match(first):
+            if _is_real_idiom(first) and _idiom_can_continue(first[-1]):
                 item.update({"last_char": first[-1], "used": [first],
                              "phase": "answering", "start_idiom": first,
                              "last_player": str(host or "")})
                 detail = (f"\n首词「{first}」，下一位请接"
-                          f"「{first[-1]}」开头的四字成语～")
+                          f"「{first[-1]}」开头的成语～")
+            elif first and not _is_real_idiom(first):
+                detail = (f"\n「{first}」不是词典收录的成语，"
+                          f"请发起人 {_at(host)} 换个真成语起头～")
+            elif first:
+                detail = (f"\n「{first}」末字「{first[-1]}」在词典里没有可接的成语，"
+                          f"换个首词吧（例如 一心一意）～")
             else:
                 detail = f"\n请发起人 {_at(host)} 直接发一个四字成语起头～"
         elif kind == "guess":
@@ -498,12 +557,25 @@ def _on_idiom(cid: str, item: Dict[str, Any], clean: str,
         if item.get("phase") == "wait_first":
             if sender != item.get("host"):
                 return f"等发起人 {_at(item['host'])} 先起头～"
+            if not _is_real_idiom(word):
+                return (f"【成语接龙】{_at(sender)}「{word}」不是词典收录的成语，"
+                        "换个真成语起头～（不算犯规）")
+            if not _idiom_can_continue(word[-1]):
+                return (f"【成语接龙】{_at(sender)}「{word}」末字「{word[-1]}」"
+                        "在词典里没有可接的成语，换个首词吧～（不算犯规）")
             item.update({"last_char": word[-1], "used": [word],
                          "phase": "answering", "last_player": sender})
             _touch(cid, item)
             return (f"【成语接龙】首词「{word}」✅ 下一位请用"
-                    f"「{word[-1]}」开头的四字成语接上～")
+                    f"「{word[-1]}」开头的成语接上～")
         last = str(item.get("last_char") or "")
+        # owner 2026-12-15：只有词典收录的成语才算接上，任意四字词语不再
+        # 判正确；与重复词一样只提示换一个，不算犯规、不改动状态。
+        if not _is_real_idiom(word):
+            hint = (f"换一个「{last}」开头的真成语" if last
+                    else "换一个真成语")
+            return (f"【裁判判定】🔁 {_at(sender)}「{word}」不是词典收录的成语，"
+                    f"{hint}～（不算犯规，继续接，不用发红包）")
         if last and word[0] != last:
             return (f"【裁判判定】{_at(sender)} ❌ 接龙失败："
                     f"要用「{last}」开头。按规则请 {_at(sender)} "
@@ -528,6 +600,13 @@ def _on_idiom(cid: str, item: Dict[str, Any], clean: str,
             _save()
             return (f"【裁判判定】{_at(sender)} ✅「{word}」接上了！"
                     f"已经接满 {MAX_TURNS} 轮，**{_at(sender)} 获胜**，收摊～")
+        if not _idiom_can_continue(next_char):
+            # 末字没有可接成语：不让游戏卡死，直接宣布上一位获胜。
+            _load().pop(str(cid), None)
+            _save()
+            return (f"【裁判判定】{_at(sender)} ✅「{word}」接上了！"
+                    f"不过「{next_char}」开头词典里没有成语了，"
+                    f"**{_at(sender)} 获胜**，本局收摊～")
         return f"【裁判判定】{_at(sender)} ✅「{word}」接上了，轮到「{next_char}」开头～"
 
 
@@ -636,6 +715,12 @@ def handle_message(event: Dict[str, Any], content: str,
     if expired:
         _send(_expiry_notice(expired))
         _log(f"expire notice cid={cid[:12]}… kind={expired.get('kind')}")
+
+    # owner 2026-12-15：@ 群里其它机器人 / 群友不算游戏输入，交回原链路
+    # 做 relay / 正常问答，避免被当抢答或接龙。已 @ 本机器人时检查剥离后
+    # 的文本，本机器人 token 不算「其它对象」。
+    if _mentions_other_target(clean if mentioned else (content or "")):
+        return False
 
     cmd = _CMD_RE.match(clean)
     if cmd:

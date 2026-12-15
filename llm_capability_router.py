@@ -365,12 +365,12 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         ],
         "when_not_to_use": [
             "用户只是在正常提问、查资料或闲聊，即使话题里出现『游戏』二字（如游戏行业、游戏策划）",
-            "用户发的是游戏进行中的一次输入（一个数字、一个四字成语、一个抢答答案）——这些由 game_mode 的形态闸门直接处理，不经过能力路由",
+            "用户发的是游戏进行中的一次输入（一个数字、一个四字成语、一个抢答答案）——这些由 game_mode 的形态闸门直接处理，不经过能力路由（成语按内置词典校验，@ 其它机器人/群友的消息不算游戏输入）",
             "用户要的是逻辑推理题/真假话排序题，那是 inference",
         ],
         "slots": {
             "game_kind": {"type": "string", "enum": ["idiom", "guess", "riddle", "status", "rules", "end"], "description": "idiom=成语接龙，guess=猜数字，riddle=脑筋急转弯抢答，status=查状态，rules=看规则，end=结束"},
-            "game_args": {"type": "string", "description": "仅成语接龙可填首个四字成语；猜数字绝不填答案（群消息会泄露答案，答案由机器人随机生成）；没有则留空"},
+            "game_args": {"type": "string", "description": "仅成语接龙可填首个四字成语，且必须是内置成语词典收录的真成语（不是成语的四字词会被提示换一个）；猜数字绝不填答案（群消息会泄露答案，答案由机器人随机生成）；没有则留空"},
         },
         "examples": [
             "我们来玩成语接龙吧 → game_kind=idiom",
