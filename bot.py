@@ -9123,6 +9123,17 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
             qquestion = (act.get("question") or qkw).strip()
             res, mode = erp_doc_search(qkw, question=qquestion)
             if res:
+                lookup_hits = mode[2] if (mode and len(mode) > 2) else None
+                if lookup_hits:
+                    ans = erp_doc_llm_lookup(
+                        qquestion,
+                        (mode[1] if mode else "") or erp_doc_clean_keyword(qkw) or "相关技术词",
+                        lookup_hits, kind=(mode[0] if mode else "search"))
+                    if ans:
+                        send_webhook_markdown(
+                            _quoted_md_note(f"{mention} {ans}", fallback_note),
+                            title="ERP 查证（已查阅仓库内容）", at_user_ids=at_ids)
+                        return True, "已只读查阅仓库文件作答"
                 send_webhook_markdown(
                     _quoted_md_note(f"{mention} {res}", fallback_note),
                     title="ERP文档查询", at_user_ids=at_ids)
@@ -13341,13 +13352,19 @@ def erp_doc_search(keyword, max_files=12, question=None):
         # 泛查询（如『erp项目文档』）→ 文档清单模式
         md = erp_doc_list_docs_md(tree)
         if md:
-            return md, ("docs", None)
+            docs = [{"path": str(t.get("path") or ""), "frag": ""} for t in tree
+                    if t.get("type") == "blob"
+                    and str(t.get("path") or "").lower().endswith(".md")][:15]
+            return md, ("docs", None, docs)
         return None, None
     if _ERP_DOC_GENERIC_RE.search(str(keyword or "")):
         # 『erp项目文档』这类泛称不是字面搜索词 → 文档清单模式
         md = erp_doc_list_docs_md(tree)
         if md:
-            return md, ("docs", None)
+            docs = [{"path": str(t.get("path") or ""), "frag": ""} for t in tree
+                    if t.get("type") == "blob"
+                    and str(t.get("path") or "").lower().endswith(".md")][:15]
+            return md, ("docs", None, docs)
     low = kw.lower()
     # 1) 文件名匹配（repository tree 本地过滤）
     name_hits = [t for t in tree
@@ -13400,7 +13417,26 @@ def erp_doc_search(keyword, max_files=12, question=None):
             lines.append(f"- `{path}`：{frag} — [查看]({ERP_DOC_LINK}{path})")
         lines.append("")
     lines.append("> 全部为只读查询，不会修改任何文件；要读某个文件内容请说『看erp文件 路径』")
-    return "\n".join(lines), ("search", kw)
+    # 命中项传给 erp_doc_llm_lookup 去「查阅」真实内容；清单只作 LLM 失败时的兜底。
+    hits, seen = [], set()
+    for t in name_hits:
+        p = str(t.get("path") or "").strip()
+        if p and p not in seen:
+            seen.add(p)
+            hits.append({"path": p, "frag": ""})
+    for c in code_hits:
+        p = str(c.get("path") or c.get("file_path") or "").strip()
+        snippet = str(c.get("data") or "").strip().splitlines()[:2]
+        frag = " / ".join(x.strip()[:80] for x in snippet if x.strip())
+        if p in seen:
+            for h in hits:
+                if h["path"] == p and not h["frag"]:
+                    h["frag"] = frag
+            continue
+        if p:
+            seen.add(p)
+            hits.append({"path": p, "frag": frag})
+    return "\n".join(lines), ("search", kw, hits)
 
 
 def erp_doc_read_md(path, max_lines=120, max_chars=5500, heading=None):
@@ -13594,6 +13630,81 @@ def erp_doc_analyze_md(path, question, sender=""):
     return md
 
 
+def erp_doc_llm_lookup(question, kw, hits, kind="search"):
+    """命中仓库文件/源码后，用 LLM 查阅真实内容直接回答，不返回路径清单。
+
+    只读：GET 仓库文件内容交给 LLM 做查证式回答。返回可直接发送的
+    markdown（不出现文件路径）；读文件/LLM 失败时返回 None，由调用方
+    回退到原有的清单模板，绝不静默。
+    """
+    if not GITLAB.get("erp_doc_llm_lookup", True):
+        return None
+    cands, seen = [], set()
+    for h in hits or []:
+        p = str((h or {}).get("path") or "").strip()
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        cands.append({"path": p,
+                       "frag": str((h or {}).get("frag") or "").strip()[:300]})
+    cands.sort(key=lambda x: (0 if x["path"].lower().endswith(".md") else 1,
+                             len(x["path"])))
+    cands = cands[:3]
+    if not cands:
+        return None
+    blocks = []
+    for c in cands:
+        try:
+            blocks.append(f"--- 文件 ---\n{_gitlab_raw_file(c['path'])[:5000]}")
+        except Exception as exc:
+            log("WARN", f"erp_doc lookup read failed: "
+                        f"{type(exc).__name__}: {exc}")
+            if c["frag"]:
+                blocks.append(f"--- 文件 ---\n（全文读取失败，仅搜索片段）\n{c['frag']}")
+    evidence = "\n\n".join(blocks)[:12000].strip()
+    if not evidence:
+        return None
+    q = re.sub(r"\s+", " ", str(question or kw or "").strip())[:400]
+    core = str(kw or "").strip()[:80]
+    system = (
+        f"你是 {_active_bot_name()} 机器人，帮群友解答 ERP 前端项目"
+        "（Vue 3 + TypeScript + Element Plus）里关于组件/功能的问题。\n"
+        f"你已经【只读查阅了仓库内 {len(cands)} 份文件/源码】，下面是这些文件的真实内容，"
+        "据此直接回答群友的问题，这属于仓库查证结果。\n"
+        "硬性要求：\n"
+        "1. 直接给结论（支不支持、怎么用、有哪些参数、实现要点、覆盖了哪些组件/主题等），"
+        "不要列文件路径、不要让用户自己去翻文件或给路径当答案；\n"
+        "2. 只依据下面给出的内容，禁止编造不存在的 props、函数、API 或结论；"
+        "内容里确实没提到就如实说「查阅到的文件里没写到」，可给合理的下一步查证方向；\n"
+        "3. 内容互相矛盾时指出矛盾，不要硬下结论；\n"
+        "4. 用钉钉 markdown，表格转成列表，不要把整体包进代码块；\n"
+        "5. 总字数 400 字以内（示例代码另计），不要以自己的名字开头，不要以 @ 任何人开头。\n"
+    )
+    user = (f"群友问题：{q}\n"
+            f"技术词：{core or '（无）'}\n"
+            f"查阅方式：{kind}\n\n"
+            f"查阅到的文件/源码内容（可能截断）：\n{evidence}")
+    try:
+        ans = llm_request(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": user}],
+            max_tokens=900, temperature=0.2,
+            prefer_chain=STRONG_CHAIN or None,
+        )
+    except Exception as exc:
+        log("WARN", f"erp_doc lookup llm failed: "
+                    f"{type(exc).__name__}: {exc}")
+        return None
+    ans = str(ans or "").strip()
+    if not ans:
+        return None
+    body = _md_table_to_list(ans)[:3000]
+    head = "**ERP 查证 · 已查阅仓库文件/源码 · 只读**\n\n"
+    tail = (f"\n\n> 已查阅仓库内 {len(cands)} 份文件/源码，以上为基于真实内容的回答；"
+            "查询为只读，不会修改任何文件。")
+    return head + body + tail
+
+
 def erp_doc_llm_fallback(question, kw, evidence=""):
     """仓库里没查到使用文档时，用 LLM 基于通用前端/ERP 知识给出分析。
 
@@ -13661,6 +13772,20 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
     question = question or content
     res, mode = erp_doc_search(content, question=question)
     if res:
+        # 命中文件/源码时不再把路径清单当答案：LLM 只读查阅真实内容后直接回答。
+        lookup_hits = mode[2] if (mode and len(mode) > 2) else None
+        if lookup_hits:
+            ans = erp_doc_llm_lookup(
+                question,
+                (mode[1] if mode else "") or erp_doc_clean_keyword(content) or "相关技术词",
+                lookup_hits, kind=(mode[0] if mode else "search"))
+            if ans:
+                send_webhook_markdown(f"{mention} {ans}",
+                                      title="ERP 查证（已查阅仓库内容）",
+                                      at_user_ids=requester_at_ids)
+                log("INFO", f"erp_doc llm lookup msg={msg_id} "
+                            f"mode={mode[0] if mode else ''} len={len(ans)}")
+                return True
         send_webhook_markdown(f"{mention} {res}", title=f"ERP文档：{(mode[1] or '')[:40] if mode else ''}",
                               at_user_ids=requester_at_ids)
         log("INFO", f"erp_doc replied msg={msg_id} mode={mode}")
@@ -13679,10 +13804,10 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
                 at_user_ids=(requester_at_ids if first else None),
             )
         if len(paths) > 1:
-            others = "\n".join(
-                f"- `{p}` — [查看]({ERP_DOC_LINK}{p})" for p in paths[1:5])
-            send_webhook_markdown(f"**其他相关文档：**\n{others}",
-                                  title=f"{kw} 其他相关文档")
+            # 不返回路径清单：主文档已给全文，其余只给数量提示。
+            send_webhook_markdown(
+                f"另有 {len(paths) - 1} 份相关文档，说组件/方法名我可以继续查阅～",
+                title=f"{kw} 其他相关文档")
         log("INFO", f"erp_doc usage msg={msg_id} file={paths[0]} parts={len(msgs)}")
         return True
     if mode and mode[0] == "usage_empty":

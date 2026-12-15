@@ -142,6 +142,16 @@ python -u unified_workers.py
 
 `test_erp_doc_llm_fallback.py` 覆盖提示词标注、LLM 失败回退、配置开关、意图识别、两条分支接线与泛化词过滤。
 
+### ERP 文档查询改版：命中后由 LLM 查阅，不返回路径
+
+群里问「`VTable支持虚拟表格吗`」这类**组件/功能能力问题**时，旧版 `search` 模式只回文件名/代码匹配清单（路径 + 链接），用户要的是答案而不是路径：
+
+- `erp_doc_search()` 的 `search` / `docs` 模式把命中项放进 `mode[2]`（`[{"path","frag"}]`）；`usage` 模式的「其他相关文档」也不再列路径，只给数量提示。
+- 新增 `erp_doc_llm_lookup(question, kw, hits, kind)`：**只读 GET 最多 3 份文件/源码**（`.md` 优先，全文读失败时用搜索片段兜底），把真实内容交给 `STRONG_CHAIN` 的 LLM 做查证式回答。提示词要求直接给结论、不列文件路径、禁止编造、内容矛盾要指出、不以 @ 开头；输出 `**ERP 查证 · 已查阅仓库文件/源码 · 只读**`，尾注只说查阅份数。
+- 主分发与引用动作分支都接入；LLM / 读文件失败或 `gitlab.erp_doc_llm_lookup=false` 时回退原清单模板，绝不静默。
+
+`test_erp_doc_llm_lookup.py` 覆盖提示词约束、路径不泄漏、读取失败兜底、配置开关、`mode[2]` 接线与清单回退。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。
