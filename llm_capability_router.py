@@ -194,7 +194,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "action": {"type": "string", "enum": ["status", "trigger", "log"], "description": "status=查状态，trigger=触发，log=日志"},
             "job": {"type": "string", "description": "任务名或别名；没有明确指定则留空"},
             "number": {"type": "integer", "description": "构建号，没有填 0"},
-            "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建完成后要通知的人"},
+            "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建完成后要通知的人名；群聊名放 notify_group，不要放这里"},
+            "notify_group": {"type": "string", "description": "构建成功后要通知的群聊名；通知对象是人或没有通知要求时留空"},
             "notify_message": {"type": "string", "description": "构建成功后要发给通知对象的内容。给了原话就原样保留；只说要通知/提醒就按语义写出内容；没有通知要求时留空"},
         },
         "examples": [
@@ -307,7 +308,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "source_branches": {"type": "array", "items": {"type": "string"}, "description": "要被合并出去的源分支名数组"},
             "target_branches": {"type": "array", "items": {"type": "string"}, "description": "合并到的目标分支名数组"},
             "build_after": {"type": "string", "description": "是否合并后构建：yes/no"},
-            "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建成功后要通知的人名"},
+            "notify_names": {"type": "array", "items": {"type": "string"}, "description": "构建成功后要通知的人名；群聊名放 notify_group，不要放这里"},
+            "notify_group": {"type": "string", "description": "构建成功后要通知的群聊名；通知对象是人或没有通知要求时留空"},
             "notify_message": {"type": "string", "description": "构建成功后要发给通知对象的内容。给了原话就原样保留；只说要通知/提醒就按语义写出内容；没有通知要求时留空"},
         },
         "examples": [
@@ -354,7 +356,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "when_to_use": ["用户明确要求机器人 @ 某些人", "用户让机器人艾特某人并传达一句话或做一句话的互动"],
         "when_not_to_use": ["用户只是向机器人提问", "用户问某人是谁"],
         "slots": {
-            "at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名；没写名字但上下文能确定时也填"},
+            "at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名；没写名字但上下文能确定时也填；要求 @全体/所有人/全员时留空（改用 at_all）"},
+            "at_all": {"type": "boolean", "description": "是否要 @ 全体成员：用户明确要求 @全体、所有人、全员、每个人、群里每个人时填 true；只 @ 某几个具体的人时填 false。填 true 时 at_names 留空"},
             "message": {"type": "string", "description": "要发给对方的内容。原话转达就原样保留文字和标点；用户要求生成内容（夸一下、问好、感谢、提醒等）时直接写出要发的话；只是 @ 人且没有任何要传达的内容时才填空字符串"},
         },
         "examples": [
@@ -473,7 +476,9 @@ class CapabilityRouter:
             "- 内容类槽位（message、notify_message、topic、prompt 等）由你根据意图直接产出最终内容："
             "用户给了原话就原样保留文字和标点；用户要求你生成/创作/写出某段内容（夸奖、问候、感谢、提醒、调侃、文案等）"
             "就按语义写出要发送的话填进槽位，不要填空、不要只写动作名、也不要留到执行层再生成。"
-            "只有该能力确实没有要传达的内容时才填空字符串。\n"
+            "只有该能力确实没有要传达的内容时才填空字符串。"
+            "槽位值要符合声明的类型和对象归属：布尔填 true/false、整数填数字、数组只放该槽位语义的对象"
+            "（人名数组不放群聊名，也不放「所有人」这类全体指称）。\n"
             "- intent_words 要把省略和指代补全成一句可直接执行的完整请求，保留关键对象和时间信息。\n"
             "- 若用户只是询问你的身份、模型或能力，选 chat，不要推断或调用工具。\n"
             "- 请求开头的 @名字通常只是呼叫/选中机器人，不代表要把任务转给别的机器人；不要仅因 @ 的名字不是本机器人就选 chat。只有明确『让/叫某个机器人去做』时才视为转派。\n"
@@ -633,6 +638,12 @@ class CapabilityRouter:
                 clean[key] = _as_int(value)
             elif schema.get("type") == "array":
                 clean[key] = _as_list(value)
+            elif schema.get("type") == "boolean":
+                if isinstance(value, bool):
+                    clean[key] = value
+                else:
+                    clean[key] = str(value).strip().lower() in (
+                        "true", "1", "yes", "y", "是", "对")
             else:
                 clean[key] = _normalise_text(value, 240)
 

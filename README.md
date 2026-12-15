@@ -116,6 +116,21 @@ python -u unified_workers.py
 
 不需要维护关键词表、veto 正则或优先级；本地回归测试用「提示词里没有的说法」验证同义改写仍能被模型选中（测试文件仅在本机保留，不入库）。`intent_engine.py` 的 `register_custom` 只用于应急兜底能力，不再作为正常分支的首选配置方式。
 
+### 槽位声明必须与执行层对齐
+
+能力路由的 `_normalise()` 只保留 `slots` 里声明的字段，声明里没有的字段一律丢弃。因此执行层从 `intent` 读取的每个 LLM 信号字段，都必须在对应能力的 `slots` 里声明，否则模型即便语义上填对也会被过滤，只能把对象塞进相邻槽位。
+
+曾出现两次这类漏槽位：
+
+- `wants_at_all()` 支持 LLM 的 `at_all` 布尔信号，但 `at` 能力没声明，模型把「所有人/全体成员」塞进 `at_names`。
+- `resolve_build_notify_targets()` 读 `notify_group`，但 `jenkins` / `branch_merge` 没声明，模型把「前端群/研发群」塞进 `notify_names`（人名数组）。
+
+修复采用通用化而非逐场景补丁：补齐 `at.at_all`（boolean）、`jenkins.notify_group`、`branch_merge.notify_group` 三个声明；`_normalise()` 增加 boolean 归一化（对接 `wants_at_all` 的 `is True`）；在 `build_messages()` 已有的「内容类槽位」填充规则末尾补一句类型/对象归属约束（布尔填 true/false、整数填数字、数组只放该槽位语义的对象，人名数组不放群聊名或「所有人」这类全体指称）。
+
+注意：该约束**不能新增为独立仲裁条目**。仲裁要求里多加一条会稀释「先看用户真正想完成什么」的优先级，实测会让「发张猫图」从稳定 `image` 漂到 `chat`（A/B：旧版 7/8 image，独立条目版本 1/8 image，收敛为填充规则补充句后 8/8 image）。`test_slot_declarations.py` 会断言系统提示词里仍只有一个仲裁块、且不含独立条目措辞。
+
+`test_slot_declarations.py` 会扫描 `_dispatch_one` 读取的字段与 `CAPABILITY_SPECS` 声明求差集，防止再次出现「执行层要、spec 没声明」的漏槽位。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。
