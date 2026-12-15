@@ -675,8 +675,49 @@ def _send_split_reply(content, send_one, at_user_ids=None):
     return True, result
 
 
+def _is_requester_at_token(token, uid, sender):
+    """True when an @ token points at the requester of the current reply."""
+    t = str(token or "").strip().lower()
+    uid = str(uid or "").strip().lstrip("@").lower()
+    sender = str(sender or "").strip().lstrip("@").lower()
+    if not t:
+        return False
+    if uid and t == uid:
+        return True
+    if sender and (t == sender or sender in t):
+        return True
+    return False
+
+
+def _strip_dup_requester_at(content, at_user_ids=None):
+    """Drop a SECOND consecutive @requester prefix copied by the LLM.
+
+    owner 2026-12-15: ``f"{mention} {answer}"`` already @-mentions the
+    requester, but chat RAG injects the bot's own earlier replies (which carry
+    the rendered ``@Felix（赖福彬）`` prefix), so the model sometimes starts its
+    answer with another @requester -> two pings.  Only strip when BOTH leading
+    tokens point at this requester; legitimate ``@其它机器人`` targets
+    (bot_calls / at / roast / 原话转发) must survive.
+    """
+    text = str(content or "")
+    if not at_user_ids or not text.startswith("@"):
+        return text
+    uid = str(at_user_ids[0] or "").strip()
+    sender = str(_reply_ctx().get("sender") or "")
+    m1 = re.match(r"^@([^\s@:：,，、;；]+)\s*", text)
+    if not m1 or not _is_requester_at_token(m1.group(1), uid, sender):
+        return text
+    rest = text[m1.end():]
+    m2 = re.match(r"^@([^\s@:：,，、;；]+)\s*", rest)
+    if not m2 or not _is_requester_at_token(m2.group(1), uid, sender):
+        return text
+    cleaned = text[:m1.end()] + rest[m2.end():]
+    return cleaned or text
+
+
 def send_webhook(content, at_user_ids=None):
     """Public sender: record the reply for later feedback attribution."""
+    content = _strip_dup_requester_at(content, at_user_ids)
     sent, result = _send_split_reply(
         content,
         lambda part, ids, i: _send_webhook_impl(part, at_user_ids=ids),
@@ -689,6 +730,7 @@ def send_webhook(content, at_user_ids=None):
 
 def send_webhook_markdown(text, title="", at_user_ids=None):
     """Public markdown sender: same feedback ledger hook as send_webhook."""
+    text = _strip_dup_requester_at(text, at_user_ids)
     sent, result = _send_split_reply(
         text,
         lambda part, ids, i: _send_webhook_markdown_impl(
@@ -9589,6 +9631,31 @@ def _chat_memory_context(sender):
               "除非用户明确换了话题。")
 
 
+# 钉钉把 at_user_ids 渲染成「@显示名（姓名）」后再归档；普通群友手打的 @
+# 一般不会带全角括号，用这个形态精确识别发送层加的前缀（owner 2026-12-15）。
+_RAG_RENDERED_AT_RE = re.compile(
+    r"^@[^\s@:：,，、;；]*[（(][^\s@）)]*[）)]\s*")
+
+
+def _clean_rag_sample(text, sender=""):
+    """Strip the @requester prefix the sender layer added to bot replies.
+
+    Chat RAG samples include the bot's own earlier answers, which start with a
+    rendered ``@Felix（赖福彬）`` mention.  Leaving it in teaches the model to
+    open every answer with an @, which then doubles with our own at_mention().
+    Only bot-authored rows are cleaned; human-typed @targets are preserved.
+    """
+    s = str(text or "").replace("\n", " ").strip()
+    if sender and not _is_bot_name(sender):
+        return s[:100]
+    for _ in range(2):          # 事故样本里曾连着两个渲染 @
+        m = _RAG_RENDERED_AT_RE.match(s)
+        if not m:
+            break
+        s = s[m.end():]
+    return s[:100]
+
+
 def _chat_rag_context(question, days=None):
     """轻量 RAG：检索群消息给 chat 回答提供真实依据（owner 2026-12-03 ①）。
 
@@ -9615,7 +9682,7 @@ def _chat_rag_context(question, days=None):
             return ""
         lines = []
         for r in (rows or [])[:8]:
-            text_ = (r.get("text") or "").replace("\n", " ").strip()[:100]
+            text_ = _clean_rag_sample(r.get("text"), r.get("sender"))
             if text_:
                 lines.append(f"- {r.get('time')}｜{r.get('sender')}｜{text_}")
         if not lines:
@@ -9644,7 +9711,7 @@ def _chat_rag_context(question, days=None):
         return _recent_msgs_block() if anaphora else ""
     lines = []
     for r in best_rows[:6]:
-        text_ = (r.get("text") or "").replace("\n", " ").strip()[:100]
+        text_ = _clean_rag_sample(r.get("text"), r.get("sender"))
         if text_:
             lines.append(f"- {r.get('time')}｜{r.get('sender')}｜{text_}")
     if not lines:
@@ -9759,7 +9826,8 @@ def ask_llm(question, sender):
         "禁止输出『正在查询/翻聊天记录中/（30秒后）/查到以下记录』这类模拟执行的叙述，"
         "禁止虚构人名（如王小明、张伟）或它们的数据；"
         "如果对方要的数据你现在拿不到，就直说『这个我需要真实查询才能回答』并请对方明确查询对象。"
-        "回复直接以内容开始，不要以『bot-a：』等自己的名字开头。"
+        "回复直接以内容开始，不要以『bot-a：』等自己的名字开头，"
+        "也不要以 @任何人 开头（@ 提问人由发送层统一加，你自己写会造成重复 @）。"
         "消息会以 markdown 渲染：可以用 **加粗**、- 列表 让要点更清晰，"
         "可用 # 标题分节，正常聊天语气，控制在 200 字以内；不要用代码块包裹整段。"
     )
