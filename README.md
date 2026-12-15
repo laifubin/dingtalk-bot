@@ -131,6 +131,17 @@ python -u unified_workers.py
 
 `test_slot_declarations.py` 会扫描 `_dispatch_one` 读取的字段与 `CAPABILITY_SPECS` 声明求差集，防止再次出现「执行层要、spec 没声明」的漏槽位。
 
+### ERP 文档查询：找不到文档时用 LLM 分析
+
+群里问「某个组件 / ERP 功能怎么用」但仓库里查不到文档时，不再只回固定模板：
+
+- 能力路由会把「怎么用」抽成纯技术词，导致使用文档模式根本不触发。现在 `erp_doc_search(keyword, question=...)` 用 `question`（原始问法）判断是否问用法，`keyword` 仍只用于搜索，疑问词不会进搜索。
+- `usage_empty`（问用法但无使用文档）与「完全无命中且原始问法是用法类」两个分支调用 `erp_doc_llm_fallback()`，走 `STRONG_CHAIN` 生成**带「分析推测、非查证结果」标注**的回答：给出 Vue3+TS 项目里这类组件/功能的常见用法、易错点和仓库查证线索，禁止把编造的路径、props、函数签名写成项目事实。引用消息的动作分支同样处理。
+- LLM 失败、空响应或 `gitlab.erp_doc_llm_fallback=false` 时回退到原来的「没找到」提示模板，绝不静默。
+- 顺带修掉 `erp_doc_usage_candidates()` 的泛化标识符误命中：`vue`/`erp`/`api`/`hooks` 等进黑名单且要求长度 ≥ 4，避免「`DocPrintPreviewDialog.vue` 怎么用」命中无关的 `Vue对接文档.md` 全文。
+
+`test_erp_doc_llm_fallback.py` 覆盖提示词标注、LLM 失败回退、配置开关、意图识别、两条分支接线与泛化词过滤。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

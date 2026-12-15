@@ -466,6 +466,7 @@
     "all_branches": true,
     "doc_ref": "test",
     "doc_query": true,
+    "erp_doc_llm_fallback": true,
     "max_pages": 12,
     "max_commits_for_llm": 300,
     "author_aliases": {

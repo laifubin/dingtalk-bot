@@ -9120,7 +9120,8 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
             if not is_group_member_allowed(event):
                 return False, "ERP 文档查询仅限群内使用"
             qkw = (act.get("keyword") or kw or act.get("question") or "").strip()
-            res, mode = erp_doc_search(qkw)
+            qquestion = (act.get("question") or qkw).strip()
+            res, mode = erp_doc_search(qkw, question=qquestion)
             if res:
                 send_webhook_markdown(
                     _quoted_md_note(f"{mention} {res}", fallback_note),
@@ -9144,6 +9145,24 @@ def exec_quoted_action(act, event, sender, at_ids, msg_id, fallback_note=""):
                     title=f"ERP源码：{mode[1].rsplit('/', 1)[-1]}",
                     at_user_ids=at_ids)
                 return True, "已只读读取并分析 ERP 项目文件"
+            if mode and mode[0] == "usage_empty":
+                ukw = str(mode[1] or "")[:40]
+                ans = erp_doc_llm_fallback(qquestion, ukw)
+                if ans:
+                    send_webhook_markdown(
+                        _quoted_md_note(f"{mention} {ans}", fallback_note),
+                        title=f"{ukw} 用法分析（未查到文档）", at_user_ids=at_ids)
+                    return True, "已用通用知识分析作答（非查证结果）"
+            usage_like = bool(_ERP_DOC_USAGE_RE.search(qquestion)) or bool(
+                re.search(r"怎么用|如何使用|如何用|怎么实现|如何实现|怎么调用|怎么配置|"
+                          r"用法|参数说明|示例", qquestion, re.I))
+            if usage_like:
+                ans = erp_doc_llm_fallback(qquestion, erp_doc_clean_keyword(qkw) or qkw)
+                if ans:
+                    send_webhook_markdown(
+                        _quoted_md_note(f"{mention} {ans}", fallback_note),
+                        title="ERP 用法分析（未命中）", at_user_ids=at_ids)
+                    return True, "已用通用知识分析作答（非查证结果）"
             return False, "ERP 项目里没搜到相关文件或代码"
 
         if typ == "read_doc":
@@ -11476,7 +11495,8 @@ def _process_event_impl(event, seen):
             # P0 ERP 项目文档只读查询：技术词触发，全员可用，严禁修改。
             if intent.get("type") == "erp_doc" and handle_erp_doc_query(
                     event, intent.get("keyword") or content, sender, msg_id,
-                    requester_at_ids):
+                    requester_at_ids,
+                    question=intent.get("question") or intent_words or content):
                 return
             # owner 2026-12-08：『有人叫你做什么』= 别人 @ 机器人下的指令，
             # 按时间统计归纳，不再走 query 的 sender_query（方向反）或公网兜底。
@@ -13210,9 +13230,17 @@ def erp_doc_usage_candidates(kw, tree, max_hits=6):
 
     # 依次尝试：整串 → 短语里的英文标识符（驼峰组件名）
     terms = [low]
+    # 泛化技术词（vue/erp/api/hooks…）不能当组件名去做模糊匹配，否则
+    # 「DocPrintPreviewDialog.vue 怎么用」会命中 Vue对接文档.md 这类无关文档。
+    _generic_idents = {"vue", "erp", "api", "src", "md", "ts", "js", "com",
+                       "cn", "http", "https", "html", "css", "json", "readme",
+                       "index", "utils", "hooks", "components", "views",
+                       "store", "test", "config", "common"}
     for ident in re.findall(r"[A-Za-z][A-Za-z0-9]{1,}", str(kw)):
-        if ident.lower() not in terms:
-            terms.append(ident.lower())
+        low_ident = ident.lower()
+        if (low_ident not in terms and low_ident not in _generic_idents
+                and len(ident) >= 4):
+            terms.append(low_ident)
     for term in terms:
         hits = _match(term)
         if hits:
@@ -13280,18 +13308,23 @@ def erp_doc_list_tree(max_pages=30, ttl_seconds=600):
     return out
 
 
-def erp_doc_search(keyword, max_files=12):
+def erp_doc_search(keyword, max_files=12, question=None):
     """Search project docs: filename match (tree) + code match (search API).
 
     Read-only: GET only.  Returns (md_fragment, mode) or (None, None).
-    mode: ("read", filepath) | ("docs", None) | ("search", kw).
+    mode: ("read", filepath) | ("usage", paths) | ("usage_empty", kw)
+          | ("docs", None) | ("search", kw).
+    `question` 是用户原始问法，只用于判断「是不是在问用法/使用文档」；
+    搜索关键词仍用 keyword（能力路由抽取的技术词），避免把疑问词带进搜索。
     """
     filepath = _ERP_DOC_FILEPATH_RE.search(str(keyword or ""))
     if filepath:
         return None, ("read", filepath.group(0))  # 读取具体文件
+    hint = str(question or keyword or "")
     kw = erp_doc_clean_keyword(keyword)
-    usage_ask = bool(_ERP_DOC_USAGE_RE.search(str(keyword or "")))
+    usage_ask = bool(_ERP_DOC_USAGE_RE.search(hint))
     if usage_ask and kw:
+        # 组件名仍从干净的技术词里取，不把疑问词/噪声带进候选匹配。
         kw = erp_doc_usage_kw(keyword) or kw
     try:
         tree = erp_doc_list_tree()
@@ -13561,14 +13594,72 @@ def erp_doc_analyze_md(path, question, sender=""):
     return md
 
 
-def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids):
+def erp_doc_llm_fallback(question, kw, evidence=""):
+    """仓库里没查到使用文档时，用 LLM 基于通用前端/ERP 知识给出分析。
+
+    明确标注「分析推测、非仓库查证结果」，禁止把推测写成项目实际实现。
+    返回可直接发送的 markdown；LLM 不可用或关闭时返回 None，由调用方
+    回退到原有的「没找到」提示模板，绝不静默。
+    """
+    if not GITLAB.get("erp_doc_llm_fallback", True):
+        return None
+    q = re.sub(r"\s+", " ", str(question or kw or "").strip())[:400]
+    core = str(kw or "").strip()[:80]
+    if not (q or core):
+        return None
+    system = (
+        f"你是 {_active_bot_name()} 机器人，帮群友解答 ERP 前端项目"
+        "（Vue 3 + TypeScript + Element Plus，含 VTable/VxeEditableTable 等自研组件）"
+        "里某个组件或功能的用法。\n"
+        "重要前提：机器人在该项目的仓库里【没有查到】这个组件/功能的使用文档或源码，"
+        "所以你的回答是【基于通用前端知识与项目技术栈习惯的分析推测，不是该项目的查证结果】。\n"
+        "硬性要求：\n"
+        "1. 开头一句话说明仓库里没有查到对应文档，以下是分析推测、非项目实际实现；\n"
+        "2. 不要编造具体的文件路径、props 名、函数签名、API 返回值并当作项目事实；"
+        "涉及这些时用「一般做法」「常见写法」「可能」等措辞，示例代码可放代码块；\n"
+        "3. 给出这类组件/功能在 Vue3+TS 项目里通常怎么用（引入方式、常见参数思路、"
+        "典型调用示例、易错点），以及怎么在仓库里进一步查证（可能的目录/文件名线索、"
+        "让用户给完整路径或说「找一下erp项目文档」看清单）；\n"
+        "4. 用钉钉 markdown，表格转成列表，不要把整体包进代码块；\n"
+        "5. 总字数 400 字以内（示例代码另计），不要以自己的名字开头，不要以 @ 任何人开头。\n"
+    )
+    user = (f"群友问题：{q}\n"
+            f"提取的技术词：{core or '（无）'}\n"
+            + (f"仓库里仅有的线索（文件名/代码片段，可能不完整）：\n{str(evidence)[:1200]}\n"
+               if evidence else "")
+            + "\n请按上述要求给出分析推测。")
+    try:
+        ans = llm_request(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": user}],
+            max_tokens=900, temperature=0.3,
+            prefer_chain=STRONG_CHAIN or None,
+        )
+    except Exception as exc:
+        log("WARN", f"erp_doc fallback llm failed: "
+                    f"{type(exc).__name__}: {exc}")
+        return None
+    ans = str(ans or "").strip()
+    if not ans:
+        return None
+    body = _md_table_to_list(ans)[:3000]
+    head = "**ERP 用法分析 · 未查到仓库文档（以下为分析推测，非查证结果）**\n\n"
+    tail = ("\n\n> 仓库未命中，以上为通用知识分析，请以项目实际源码为准；"
+            "给我完整路径可以说「看erp文件 路径」读源码，或说「找一下erp项目文档」看清单。"
+            "查询为只读，不会修改任何文件。")
+    return head + body + tail
+
+
+def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids,
+                         question=None):
     """Execute an erp_doc intent. Returns True when handled."""
     if not (GITLAB.get("enabled") and GITLAB.get("doc_query", True)):
         return False
     if not is_group_member_allowed(event):
         return False
     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
-    res, mode = erp_doc_search(content)
+    question = question or content
+    res, mode = erp_doc_search(content, question=question)
     if res:
         send_webhook_markdown(f"{mention} {res}", title=f"ERP文档：{(mode[1] or '')[:40] if mode else ''}",
                               at_user_ids=requester_at_ids)
@@ -13595,7 +13686,14 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids):
         log("INFO", f"erp_doc usage msg={msg_id} file={paths[0]} parts={len(msgs)}")
         return True
     if mode and mode[0] == "usage_empty":
-        kw = mode[1]
+        kw = str(mode[1] or "")[:40]
+        ans = erp_doc_llm_fallback(question, kw)
+        if ans:
+            send_webhook_markdown(f"{mention} {ans}",
+                                  title=f"{kw} 用法分析（未查到文档）",
+                                  at_user_ids=requester_at_ids)
+            log("INFO", f"erp_doc usage fallback msg={msg_id} kw={kw} len={len(ans)}")
+            return True
         send_webhook_markdown(
             f"{mention} ERP 项目里没找到「{kw}」的使用文档。建议：\n"
             "- 确认组件/方法名拼写（仓库里有文档的：vtable、vxe-table、"
@@ -13617,6 +13715,19 @@ def handle_erp_doc_query(event, content, sender, msg_id, requester_at_ids):
         log("INFO", f"erp_doc read msg={msg_id} file={mode[1]} len={len(md)}")
         return True
     kw = erp_doc_clean_keyword(content) or "相关技术词"
+    # 问「某个组件/功能怎么用」但仓库完全没命中时，不能只回模板：
+    # 用 LLM 基于通用前端/ERP 知识给出带「非查证结果」标注的分析推测。
+    usage_like = bool(_ERP_DOC_USAGE_RE.search(str(question or ""))) or bool(
+        re.search(r"怎么用|如何使用|如何用|怎么实现|如何实现|怎么调用|怎么配置|"
+                  r"用法|参数说明|示例", str(question or ""), re.I))
+    if usage_like:
+        ans = erp_doc_llm_fallback(question, kw)
+        if ans:
+            send_webhook_markdown(f"{mention} {ans}",
+                                  title="ERP 用法分析（未命中）",
+                                  at_user_ids=requester_at_ids)
+            log("INFO", f"erp_doc empty fallback msg={msg_id} kw={kw} len={len(ans)}")
+            return True
     send_webhook_markdown(
         f"{mention} ERP 项目里没搜到「{kw}」相关的文件或代码，换个技术词试试"
         "（如：组件名、页面名、api 路径）。查询为只读，不会修改任何文件。",
