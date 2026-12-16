@@ -201,6 +201,23 @@ python -u unified_workers.py
 
 `test_websearch_quality.py` 56 项 ALL PASS：打分排序、curl 兜底、关键词窗口、垃圾正文过滤、context 真实链接、分层预算与提示词、并发抓取、清洗词二次检索与时间闸门、竞彩模式不回退、查证失败兜底。
 
+### 功能子分支改由意图槽位驱动（两阶段一起做）
+
+「`@biu++ 总结一下今天群里的聊天内容`」被降级到公网搜索后暴露的架构问题：主分支已由 LLM 能力路由的 `intent["type"]` 决定，但**主分支内部的子分支仍靠正则命中原文**（`_summarizing`、`_is_tech_lookup`、`_is_odds_prediction`、菜单配图正则、`is_multi_question`、`_chat_rag_days` 等），等于同一个意图被切成两次判断、两套标准，换一种说法就误判。沿用既有成功模式（`query.kind`、`jenkins.action`、`game.game_kind`、`at.at_all`），把这些子决策显式化为槽位，由 LLM 在选能力时一并产出。
+
+- **新增 6 个槽位（22 能力 / 56 槽位，仲裁块仍只有 1 个）**：
+  - `query.response_mode`（enum `summary`/`list`）：归纳群聊要点 vs 查原始发言；描述里带「查一下上周群里关于合同的讨论是 list」这类反例。
+  - `websearch.answer_mode`（enum `tech`/`general`/`odds`）：替代 `_is_tech_lookup` + `_is_odds_prediction`，决定上下文预算、提示词与 700/1100/1800 tokens。
+  - `websearch.attach_images`（boolean）：替代 `菜单|价目|菜品|图片...` 正则决定是否配图。
+  - `chat.multi_question`、`websearch.multi_question`（boolean）：替代 `is_multi_question` 决定是否注入多问规则。
+  - `chat.rag_days`（integer）：RAG 检索窗口，模型填 0 时由时间词正则兜底。
+- **执行层**：新增 `_slot(intent, key, fallback=None)`，返回 `(value, source)`；`_dispatch_one` 的总结/配图/多问/chat 兜底、`websearch_answer(..., answer_mode=...)`、`ask_llm*`(透传 `intent`)、`_chat_rag_context(days=...)`、`message_query_web_fallback()` 全部**槽位优先**。`response_mode=summary` 直接跳过公网兜底（内部数据专属，公网无解），不再靠关键词猜。日志带 `src=slot|fallback`，便于观测填充率。
+- **正则保留为二道防线**：槽位缺失、开关关闭、或走 `fallback_to_local` 本地应急兜底链路（没有 LLM 槽位）时自动回退原正则判定，保证不中断服务；B 类安全/形态护栏（禁搜人、@全体、游戏输入形态、附件识别、引用消息）与 C 类纯文本处理（HTML 剥离、错误码分类、时间词值解析）一律不动。
+- **归一化**：`_normalise()` 的「字段语义修正」区只收敛「填了但非法」的 enum 值（`SUMMARY`→`summary`、乱填→`list`/`general`），**槽位缺失时保持留空**，否则二道防线永远不会被触发；多意图 `intents` 数组逐元素归一化自动生效。
+- **开关**：`llm_capability_router.slot_branches`（默认 true，可热重载关闭一键回退正则分支）。
+
+验收：30 条真实模型 A/B 探针 **主分支 30/30 零漂移**（22 能力抽样 + 换说法边界问法），槽位填充全对，此前误判的「查一下上周群里关于合同的讨论」由 `summary` 纠正为 `list`；`test_intent_slots_drive_branches.py` 53 项 ALL PASS（槽位声明、enum 收敛、槽位优先/开关回退、执行层接线、正则二道防线仍在、行为验证 general 槽位覆盖技术词正则）。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

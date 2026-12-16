@@ -103,7 +103,8 @@
     "min_confidence": 0.0,
     "retries": 1,
     "max_tokens": 1200,
-    "note": "功能分支由 LLM 依据能力清单自主选择；关键词/正则仅作为路由失败时的应急兜底。"
+    "slot_branches": true,
+    "note": "功能分支由 LLM 依据能力清单自主选择；关键词/正则仅作为路由失败时的应急兜底。slot_branches 开启后子分支由意图槽位决定，正则降为二道防线。"
   },
   "vision": {
     "model_chain": [

@@ -1533,18 +1533,28 @@ def _is_odds_prediction(question, keyword=""):
     return bool(_ODDS_PREDICT_RE.search(text))
 
 
-def websearch_answer(keyword, question, extra_rules=""):
+def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
     """Search web and use LLM to produce a formatted markdown answer.
 
     Quality pipeline (owner 2026-12-16): search-source curl fallback ->
     relevance/authority ranking -> parallel page fetch -> keyword-focused
     excerpt -> LLM with real URLs in context and strict no-fabrication rules.
+    answer_mode（意图槽位）决定 tech/general/odds 子分支；缺失时由正则兜底。
     extra_rules lets callers inject source-specific constraints.
     """
     from concurrent.futures import ThreadPoolExecutor
 
-    odds_mode = _is_odds_prediction(question, keyword)
-    tech_mode = _is_tech_lookup(question, keyword)
+    if answer_mode in ("tech", "general", "odds"):
+        odds_mode = answer_mode == "odds"
+        tech_mode = answer_mode == "tech"
+        mode_src = "slot"
+    else:
+        odds_mode = _is_odds_prediction(question, keyword)
+        tech_mode = _is_tech_lookup(question, keyword)
+        mode_src = "fallback"
+    log("INFO", f"websearch branch answer_mode="
+                f"{answer_mode or ('odds' if odds_mode else 'tech' if tech_mode else 'general')}"
+                f" src={mode_src}")
     want = int(WEB_SEARCH_CFG.get("max_results", 6) or 6)
     if odds_mode:
         want = max(want, 8)
@@ -4397,6 +4407,27 @@ def llm_route_intent(text, mode="@", context=""):
     if router is None:
         raise RuntimeError("capability router disabled")
     return router.route(text, mode=mode, context=context)
+
+
+def _slot_branches_enabled():
+    """功能子分支是否由 LLM 意图槽位决定（可热重载关闭以回退正则）。"""
+    return bool(CAPABILITY_ROUTER_CFG.get("slot_branches", True))
+
+
+def _slot(intent, key, fallback=None, default=None):
+    """读 LLM 意图槽位；槽位缺失或开关关闭时用正则二道防线兜底。
+
+    返回 (value, source)，source ∈ {"slot", "fallback", "default"}。
+    正常链路（route_source=llm_capability）优先槽位；本地应急兜底链路
+    没有 LLM 槽位，自动回退到原有的正则判定，保证不中断服务。
+    """
+    if _slot_branches_enabled() and isinstance(intent, dict):
+        val = intent.get(key)
+        if val is not None and val != "":
+            return val, "slot"
+    if fallback is not None:
+        return fallback(), "fallback"
+    return default, "default"
 
 
 def is_bot_sender(sender, sender_id=""):
@@ -7874,6 +7905,12 @@ def message_query_web_fallback(question, intent, sender, msg_id="", extra_rules=
     """
     if not CFG.get("query", {}).get("message_web_fallback", True):
         return None
+    # 归纳/总结群聊消息是内部数据专属，公网无解：由意图槽位直接跳过，
+    # 不再靠关键词猜（owner 2026-12-16 槽位驱动改造）。
+    if str(intent.get("response_mode") or "").strip().lower() == "summary":
+        log("INFO", f"query message 0-hit -> skip web fallback "
+                    f"(summary slot) msg={msg_id}")
+        return None
     # owner 2026-12-08：问机器人自身组织内历史的问题公网无解，跳过兜底。
     if _is_internal_bot_history_query(question, intent):
         log("INFO", f"query message 0-hit -> skip web fallback "
@@ -8485,7 +8522,7 @@ def handle_recall_command(content, event, at_ids, sender, msg_id):
     return text, is_md
 
 
-def ask_llm_with_context(question, sender, quoted_text, quoted_sender=None):
+def ask_llm_with_context(question, sender, quoted_text, quoted_sender=None, intent=None):
     """Answer a question that references an earlier group message."""
     if is_model_question(question):
         return model_self_answer("group")
@@ -8497,7 +8534,9 @@ def ask_llm_with_context(question, sender, quoted_text, quoted_sender=None):
         + BOT_PRINCIPLES
         + (BOT_ANALOGY_PROMPT if analogy else "")
         + (BOT_MULTI_QUESTION_RULE
-           if is_multi_question(f"{question} {quoted_text}") else "")
+           if _slot(intent, "multi_question",
+                    fallback=lambda: is_multi_question(f"{question} {quoted_text}"))[0]
+           else "")
         + BOT_ALIAS_RULE
         + BOT_CAPABILITIES
         + f"当前实际调用的 AI 模型：{current_model_name()}。\n"
@@ -8522,7 +8561,7 @@ def ask_llm_with_context(question, sender, quoted_text, quoted_sender=None):
         f"{sender} 引用上面这条消息，对你说：{question}\n\n"
         "请结合引用内容和这个问题作答。"
     )
-    rag = _chat_rag_context(question)
+    rag = _chat_rag_context(question, days=_slot(intent, "rag_days")[0])
     if rag:
         system_prompt += rag
     messages = [
@@ -10146,7 +10185,7 @@ def _logic_puzzle_answer(question):
     return "\n".join(lines)
 
 
-def ask_llm(question, sender):
+def ask_llm(question, sender, intent=None):
     if is_model_question(question):
         return model_self_answer("group")
     # 真假话排序题：确定性穷举，不走 LLM 自由推理（会编造答案）
@@ -10162,7 +10201,9 @@ def ask_llm(question, sender):
         + BOT_PRINCIPLES
         + (BOT_ANALOGY_PROMPT if analogy else "")
         + (BOT_INFERENCE_PROMPT if inference else "")
-        + (BOT_MULTI_QUESTION_RULE if is_multi_question(question) else "")
+        + (BOT_MULTI_QUESTION_RULE
+           if _slot(intent, "multi_question",
+                    fallback=lambda: is_multi_question(question))[0] else "")
         + BOT_ALIAS_RULE
         + BOT_CAPABILITIES
         + f"当前实际调用的 AI 模型：{current_model_name()}。\n"
@@ -10179,7 +10220,7 @@ def ask_llm(question, sender):
         "可用 # 标题分节，正常聊天语气，控制在 200 字以内；不要用代码块包裹整段。"
     )
     mem = _chat_memory_context(sender)
-    rag = _chat_rag_context(question)
+    rag = _chat_rag_context(question, days=_slot(intent, "rag_days")[0])
     if mem and (_chat_is_followup(question) or _chat_has_anaphora(question)):
         # owner 2026-12-04 自检修复：上一轮话题明确 + 追问/指代时，
         # 群消息里的闲聊会带偏指代消解（实测把『它』误判成机器人自己），
@@ -11659,7 +11700,9 @@ def _process_event_impl(event, seen):
                 if quoted_text:
                     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
                     user_question = intent_words or (extract_media_question(content) or content)
-                    answer = ask_llm_with_context(user_question, sender, quoted_text, quoted_sender)
+                    answer = ask_llm_with_context(
+                        user_question, sender, quoted_text, quoted_sender,
+                        intent=intent)
                     send_webhook(f"{mention} {answer}", at_user_ids=requester_at_ids)
                     log("INFO", f"quoted reply msg={msg_id}: {answer[:160]}")
                     return
@@ -11841,10 +11884,15 @@ def _process_event_impl(event, seen):
                     )
                     log("INFO", f"query file replied msg={msg_id}: {len(link_rows)} links")
                     return
-                # 总结类问题取更多样本（默认 20 条对『总结今天发言』偏少）
-                _summarizing = bool(re.search(
-                    r"总结|归纳|概括|小结|梳理|要点|重点|并总|汇总",
-                    f"{intent.get('intent_words') or ''} {content}"))
+                # 总结类问题取更多样本（默认 20 条对『总结今天发言』偏少）；
+                # 归纳/列表由意图槽位决定，槽位缺失时正则兜底。
+                response_mode, _rm_src = _slot(
+                    intent, "response_mode",
+                    fallback=lambda: "summary" if re.search(
+                        r"总结|归纳|概括|小结|梳理|要点|重点|并总|汇总",
+                        f"{intent.get('intent_words') or ''} {content}") else "list")
+                _summarizing = response_mode == "summary"
+                log("INFO", f"query response_mode={response_mode} src={_rm_src}")
                 results, total = query_messages(
                     intent, max_items=60 if _summarizing else None)
                 # 组织内消息 0 命中 -> 网上查阅兜底（owner 2026-12-03）。
@@ -12264,14 +12312,22 @@ def _process_event_impl(event, seen):
                         send_webhook(f"{mention} {md}", at_user_ids=requester_at_ids)
                         return
                 log("INFO", f"websearch request msg={msg_id} keyword={keyword}")
+                answer_mode, _am_src = _slot(intent, "answer_mode")
+                multi_q, _mq_src = _slot(
+                    intent, "multi_question",
+                    fallback=lambda: is_multi_question(content))
+                log("INFO", f"websearch slots msg={msg_id} "
+                            f"answer_mode={answer_mode or '-'}({_am_src}) "
+                            f"multi_question={multi_q}({_mq_src})")
                 answer = websearch_answer(
                     keyword, content,
-                    extra_rules=(BOT_MULTI_QUESTION_RULE
-                                 if is_multi_question(content) else ""))
+                    answer_mode=answer_mode,
+                    extra_rules=(BOT_MULTI_QUESTION_RULE if multi_q else ""))
                 if not answer:
                     # 公开技术/框架问题：查证失败时给带「非查证结果」标注的
                     # 通用知识分析，而不是干巴巴一句「换个关键词」。
-                    if _is_tech_lookup(content, keyword):
+                    if answer_mode == "tech" or (
+                            answer_mode is None and _is_tech_lookup(content, keyword)):
                         fallback = websearch_llm_fallback(content, keyword)
                         if fallback:
                             send_webhook_markdown(
@@ -12289,7 +12345,12 @@ def _process_event_impl(event, seen):
                 md_text = f"{mention} {answer}"
                 # Menu / photo queries: attach 1-2 real images (SERP text often
                 # can't carry the actual menu photos a browser would show).
-                if re.search(r"菜单|价目|菜品|图片|照片|长什么样|外观", keyword):
+                attach_images, _ai_src = _slot(
+                    intent, "attach_images",
+                    fallback=lambda: bool(re.search(
+                        r"菜单|价目|菜品|图片|照片|长什么样|外观", keyword)))
+                log("INFO", f"websearch attach_images={attach_images} src={_ai_src}")
+                if attach_images:
                     try:
                         img_urls = search_images(keyword, count=2)
                         if img_urls:
@@ -12312,7 +12373,7 @@ def _process_event_impl(event, seen):
                         at_ids=requester_at_ids, msg_id=msg_id,
                     )
                 else:
-                    answer = ask_llm(intent_words or content, sender)
+                    answer = ask_llm(intent_words or content, sender, intent=intent)
                 if not answer:
                     raise RuntimeError("empty LLM answer")
                 mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)

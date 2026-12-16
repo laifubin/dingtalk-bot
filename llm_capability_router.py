@@ -36,7 +36,10 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户问的是需要查证才能回答的公开事实、法规条文或实时数据，不要因为句式像提问就选 chat",
             "用户问公开框架/库的技术文档、官方 API 用法或通用技术知识（如 Vue ref、Element Plus 组件、TS 特性区别）——这属于 websearch",
         ],
-        "slots": {},
+        "slots": {
+            "multi_question": {"type": "boolean", "description": "一句话里含多个独立问题/诉求、需要逐条回答时填 true；只有一个诉求填 false"},
+            "rag_days": {"type": "integer", "description": "检索本群历史消息作为回答依据的时间窗口天数；没提时间词或不需要检索填 0"},
+        },
         "examples": [
             "你怎么看最近的价格战",
             "你是什么模型",
@@ -68,6 +71,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "keyword": {"type": "string", "description": "核心搜索词"},
             "sender_query": {"type": "string", "description": "要查其发言的人，没有则留空"},
             "days": {"type": "integer", "description": "查询时间范围天数，没有则填 0"},
+            "response_mode": {"type": "string", "enum": ["summary", "list"],
+                "description": "要求把群聊消息归纳/概括/总结出要点填 summary；只是查原始发言、找某关键词消息、问谁说过什么填 list（如『查一下上周群里关于合同的讨论』是 list）"},
         },
         "examples": [
             "查一下上周群里关于合同的讨论",
@@ -283,7 +288,13 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户问需要根据群聊线索推断的事",
             "用户把我们的/内部的报价、数据、方案和网上公开信息做对比，此时不能只做外部搜索",
         ],
-        "slots": {"keyword": {"type": "string", "description": "搜索关键词"}},
+        "slots": {
+            "keyword": {"type": "string", "description": "搜索关键词"},
+            "answer_mode": {"type": "string", "enum": ["tech", "general", "odds"],
+                "description": "公开技术文档/API/通用技术知识填 tech；竞彩/比分/赔率/赛事预测填 odds；其它公开信息（天气、菜单、路线、新闻、法规）填 general"},
+            "attach_images": {"type": "boolean", "description": "要菜单/价目/菜品/外观图片等需要配图的内容填 true，否则 false"},
+            "multi_question": {"type": "boolean", "description": "一句话里含多个独立问题/诉求、需要逐条回答时填 true；只有一个诉求填 false"},
+        },
         "examples": [
             "上海今天天气怎么样",
             "帮我搜一下79号渔船的菜单",
@@ -673,6 +684,10 @@ class CapabilityRouter:
         if routed_type == "query":
             kind = str(clean.get("kind") or "message").lower()
             clean["kind"] = kind if kind in ("message", "file") else "message"
+            # 只收敛「填了但非法」的值；槽位缺失时留空，交给执行层的正则二道防线。
+            if "response_mode" in clean:
+                mode = str(clean["response_mode"]).strip().lower()
+                clean["response_mode"] = mode if mode in ("summary", "list") else "list"
         if routed_type == "jenkins":
             action = str(clean.get("action") or "status").lower()
             zh_action = {"触发": "trigger", "重新构建": "trigger", "构建": "trigger",
@@ -683,6 +698,9 @@ class CapabilityRouter:
             job = str(clean.get("job") or "").strip().lower()
             job_alias = {"测试": "test", "开发": "dev"}
             clean["job"] = job_alias.get(job, job)
+        if routed_type == "websearch" and "answer_mode" in clean:
+            mode = str(clean["answer_mode"]).strip().lower()
+            clean["answer_mode"] = mode if mode in ("tech", "general", "odds") else "general"
 
         # @ 里的人名不应该是机器人自己；过滤后保持数组类型。
         if routed_type == "at" and clean.get("at_names"):
