@@ -34,6 +34,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户明确要求触发构建、生成图片、发图、@人等动作",
             "用户要求根据真实聊天线索推断某件事",
             "用户问的是需要查证才能回答的公开事实、法规条文或实时数据，不要因为句式像提问就选 chat",
+            "用户问公开框架/库的技术文档、官方 API 用法或通用技术知识（如 Vue ref、Element Plus 组件、TS 特性区别）——这属于 websearch",
         ],
         "slots": {},
         "examples": [
@@ -228,14 +229,20 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "erp_doc",
-        "description": "只读查询 ERP 前端项目（ctmy_erp_vue）源码、组件、hook、方法用法与参数、组件能力，以及该项目的使用文档/文档清单。回答一律基于仓库内容做 LLM 分析总结，不返回路径清单。",
+        "description": "只读查询 ERP 前端项目（ctmy_erp_vue）源码、组件、hook、方法用法与参数、组件能力，以及该项目的使用文档/文档清单。回答一律基于仓库内容做 LLM 分析总结，不返回路径清单。仅限该项目仓库内的内容，不覆盖 Vue、Element Plus 等第三方框架/库的官方技术文档与 API。",
         "when_to_use": [
-            "用户问前端仓库里的源码、组件、hook、方法、文档、参数或路径",
-            "用户问某个前端组件/hook/方法怎么用、支持什么能力、有哪些参数"
+            "用户问 ERP 前端仓库（ctmy_erp_vue）里的源码、组件、hook、方法、文档、参数或路径",
+            "用户问该项目自研组件/hook/方法怎么用、支持什么能力、有哪些参数"
             "（如 VTable支持虚拟表格吗、usePage.open用法、OverflowTip文档）",
             "用户要看 ERP 项目的文档清单（如『找一下erp项目文档』）",
         ],
-        "when_not_to_use": ["用户问后端、数据库、人、鱼或普通群聊内容", "用户要修改代码或执行写操作"],
+        "when_not_to_use": [
+            "用户问后端、数据库、人、鱼或普通群聊内容",
+            "用户要修改代码或执行写操作",
+            "用户问的是 Vue、Element Plus、TypeScript 等第三方框架/库的公开技术文档、"
+            "官方 API 用法或通用技术知识（如 vue技术文档ref的用法、Vue 官方文档 ref 怎么用、"
+            "Element Plus el-table 文档、vue3 ref 和 reactive 的区别）——这属于 websearch",
+        ],
         "slots": {
             "keyword": {"type": "string", "description": "前端技术词或文件路径"},
             "question": {"type": "string", "description": "用户想查什么"},
@@ -262,11 +269,13 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "websearch",
-        "description": "搜索完全没有内部指向的公开信息，例如天气、菜单、路线、新闻、通用知识、公开法规条文。",
+        "description": "搜索完全没有内部指向的公开信息，例如天气、菜单、路线、新闻、通用知识、公开法规条文，以及 Vue/Element Plus/TypeScript 等第三方框架或库的官方技术文档、API 用法与通用技术知识。",
         "when_to_use": [
             "用户要查店、菜单、天气、新闻、路线、价格或公开的通用知识",
             "用户说打探/打听某家店、某类服务、某个公开价格，本质上是在问公开信息",
             "用户问公开的法律法规、政策条文、国家标准、行业规范具体怎么规定，需要查证后回答，而不是凭印象闲聊",
+            "用户问公开框架/库的官方技术文档或 API 用法（如 Vue ref、Element Plus 组件、TypeScript 特性）",
+            "用户问通用前端/技术知识或概念区别（如 ref 和 reactive 的区别、虚拟 DOM 原理），需要查证后回答，不要凭印象闲聊",
         ],
         "when_not_to_use": [
             "问题带有内部指向，例如我们公司、部门、同事、项目或内部资料",
@@ -280,6 +289,10 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "帮我搜一下79号渔船的菜单",
             "打探下那家刚开的小馆子什么菜值得点",
             "劳动法对试用期是怎么规定的",
+            "vue技术文档ref的用法",
+            "Vue 官方文档里 ref 怎么用",
+            "Element Plus el-table 文档",
+            "vue3 ref 和 reactive 的区别",
         ],
     },
     {

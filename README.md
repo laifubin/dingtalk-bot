@@ -169,6 +169,20 @@ python -u unified_workers.py
 
 `test_erp_doc_code_lookup.py` 覆盖 `code` mode 声明、`primary` 标记与排序、上下文预算、主源码读取上限、lookup 前置接线、同目录文件命中、LLM 查证非推测与无源码回退。
 
+### ERP 仓库文档 vs 网上公开技术文档：路由边界
+
+「`vue技术文档ref的用法`」问的是 Vue 官方 API，不是 ERP 仓库内容，但旧版会判成 `erp_doc`（实测 0.85~0.92），随后拿 `ref` 这种极泛的词去 ctmy_erp_vue 仓库里搜一堆无关文件；`Element Plus el-table 文档` 也在 `erp_doc` / `websearch` 之间摇摆。根因全在 `CAPABILITY_SPECS` 的描述：`erp_doc.when_to_use` 第二条「某个前端组件/hook/方法怎么用」没限定 ERP 项目自研，`when_not_to_use` 也没排除第三方框架文档，而 `websearch.when_to_use` 只写了通用知识/法规，抢不过「技术文档」「用法」字眼。
+
+仍然**只改 spec、不动仲裁条数**（新增独立仲裁条会稀释「先看用户真正想完成什么」）：
+
+- `erp_doc`：`description` 追加「仅限该项目仓库内的内容，不覆盖 Vue、Element Plus 等第三方框架/库的官方技术文档与 API」；`when_to_use` 前两条加「ERP 前端仓库（ctmy_erp_vue）」「该项目自研」；`when_not_to_use` 追加「Vue、Element Plus、TypeScript 等第三方框架/库的公开技术文档、官方 API 用法或通用技术知识 —— 这属于 websearch」。
+- `websearch`：`description` / `when_to_use` 覆盖公开框架官方技术文档、API 用法与通用技术概念区别，`examples` 补 4 条；`chat.when_not_to_use` 同步写明这类问题属于 websearch（通用技术问答也走联网查证，不凭印象闲聊）。
+- `query.when_not_to_use` 原有的「ERP 前端项目 → erp_doc」边界保持不变。
+
+真实模型 A/B（`xiaomi/mimo-v2.6-flash-mopd`，12 条）：改后 `vue技术文档ref的用法`、`Vue 官方文档里 ref 怎么用`、`Element Plus el-table 文档`、`vue3 ref 和 reactive 的区别`、`虚拟 DOM 原理是什么` 全部 → `websearch`；4 条 ERP 基线仍 `erp_doc`；`查一下项目排期文档`→query、`发张猫图`→image、`研发部的负责人是谁`→personal_info 均无副作用。
+
+`test_erp_doc_web_boundary.py` 覆盖 spec 边界措辞、examples、chat 排除、仲裁块数量不变，以及执行层数据源差异（`erp_doc` 走 GitLab 只读、`websearch` 走公网抓取）。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。
