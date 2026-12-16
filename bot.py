@@ -1241,9 +1241,10 @@ def _bing_web_results(keyword, count=5):
         f"https://cn.bing.com/search?q={urllib.parse.quote(keyword)}"
         f"&mkt=zh-CN&count={count}"
     )
-    req = urllib.request.Request(url, headers=_BROWSER_HEADERS)
-    data = _web_open(req, timeout=15).read().decode("utf-8", "ignore")
+    data = _web_get_html(url, timeout=8)
     results = []
+    if not data:
+        return results
     blocks = re.findall(r'<li class="b_algo".*?(?=<li class="b_algo"|</ol>)', data, re.S)
     for block in blocks[:count]:
         title_m = re.search(
@@ -1270,18 +1271,21 @@ def _baidu_web_results(keyword, count=5):
     Baidu rotates container class names (result c-container / result-molecule),
     but organic results always carry the title in an <h3>.
     """
-    _web_open(
-        urllib.request.Request("https://www.baidu.com/", headers=_BROWSER_HEADERS),
-        timeout=10,
-    ).read()
+    try:
+        _web_open(
+            urllib.request.Request("https://www.baidu.com/", headers=_BROWSER_HEADERS),
+            timeout=10,
+        ).read()
+    except Exception as exc:
+        log("WARN", f"baidu cookie warmup failed: {type(exc).__name__}")
     url = (
         f"https://www.baidu.com/s?wd={urllib.parse.quote(keyword)}"
         f"&rn={count}&ie=utf-8"
     )
-    data = _web_open(
-        urllib.request.Request(url, headers=_BROWSER_HEADERS), timeout=15
-    ).read(1000000).decode("utf-8", "ignore")
+    data = _web_get_html(url, timeout=8)
     results = []
+    if not data:
+        return results
     positions = [m.start() for m in re.finditer(r"<h3", data)]
     for i, pos in enumerate(positions):
         end = positions[i + 1] if i + 1 < len(positions) else min(pos + 30000, len(data))
@@ -1305,30 +1309,158 @@ def _baidu_web_results(keyword, count=5):
     return results
 
 
+WEB_SEARCH_CFG = CFG.get("web_search") or {}
+
+# 搜索结果质量：官方文档域名加权、跳转页/聚合站降权。
+_DOC_AUTHORITY_DOMAINS = (
+    "vuejs.org", "element-plus.org", "developer.mozilla.org",
+    "typescriptlang.org", "nodejs.org", "react.dev", "vitejs.dev",
+    "github.com", "npmjs.com", "python.org", "w3.org", "gov.cn",
+)
+_SEARCH_JUNK_RE = re.compile(
+    r"baidu\.com/link\?|zhidao\.baidu\.com|wenku\.baidu\.com|"
+    r"baidu\.com/s\?|douyin\.com|/ad/|advertisement", re.I)
+_SEARCH_STOP_TERMS = {
+    "技术文档", "官方文档", "使用文档", "怎么用", "如何使用", "用法", "是什么",
+    "怎么回事", "区别", "原理", "教程", "查一下", "帮我", "请问", "一下",
+    "文档", "怎么", "如何", "什么", "官网", "查询", "资料", "相关", "介绍",
+    "the", "and", "for", "with", "how", "what", "use", "using", "doc", "docs",
+}
+
+
+def _search_core_terms(keyword):
+    """抽中英文技术词，用于搜索结果相关性打分与正文关键词窗口定位。"""
+    text = str(keyword or "").lower()
+    terms = set(re.findall(r"[a-z][a-z0-9.+#_-]{2,}", text))
+    for seg in re.findall(r"[\u4e00-\u9fff]{2,}", text):
+        if len(seg) <= 4:
+            terms.add(seg)
+        else:
+            terms.update(seg[i:i + 4] for i in range(0, len(seg) - 3))
+    terms = {t for t in terms if t not in _SEARCH_STOP_TERMS and len(t) >= 2}
+    return sorted(terms, key=len, reverse=True)[:12]
+
+
+def _search_result_score(r, terms):
+    """相关性 + 权威性打分；纯本地计算，不增加网络请求。"""
+    title = str(r.get("title") or "")
+    snippet = str(r.get("snippet") or "")
+    url = str(r.get("url") or "")
+    text = (title + " " + snippet).lower()
+    score = 2 * sum(1 for t in terms if t in text)
+    score += sum(1 for t in terms if t in title.lower())
+    if any(d in url.lower() for d in _DOC_AUTHORITY_DOMAINS):
+        score += 6
+    if _SEARCH_JUNK_RE.search(url):
+        score -= 5
+    if len(snippet) >= 120:
+        score += 1
+    elif len(snippet) < 30:
+        score -= 1
+    return score
+
+
+def _web_get_html(url, timeout=8, max_bytes=1000000, headers=None):
+    """GET 搜索页：urllib 优先，被代理/SSL 抖动拦截时回退 curl。"""
+    req = urllib.request.Request(url, headers=headers or _BROWSER_HEADERS)
+    try:
+        return _web_open(req, timeout=timeout).read(max_bytes).decode("utf-8", "ignore")
+    except Exception as exc:
+        log("WARN", f"web get urllib failed "
+                    f"({type(exc).__name__}: {str(exc)[:60]}), try curl")
+    raw = _curl_page_text(url, max_bytes=max_bytes, timeout=timeout)
+    return raw.decode("utf-8", "ignore") if raw else ""
+
+
+_JUNK_PAGE_RE = re.compile(
+    r"window\.onload=|setTimeout\(|function\s+lu\(|var\s+qo|document\.location|"
+    r"location\.replace|<script|请点击|跳转中|正在跳转", re.I)
+
+
+def _is_junk_page_text(text):
+    """百度 link?url= 中转页是混淆 JS，不是可读正文，不要塞进 LLM 上下文。"""
+    t = str(text or "").strip()
+    if len(t) < 120:
+        return True
+    return bool(_JUNK_PAGE_RE.search(t[:1500]))
+
+
+def _focus_excerpt(text, terms, cap=1200):
+    """优先截取包含核心词的正文窗口，避免导航栏/广告占满上下文。"""
+    text = re.sub(r"\s+", " ", str(text or "")).strip()
+    if len(text) <= cap:
+        return text
+    low = text.lower()
+    best = 0
+    for t in terms:
+        p = low.find(t)
+        if p >= 0:
+            best = p
+            break
+    # 回退量必须小于窗口，否则关键词会被截在窗口之外。
+    start = max(0, best - min(200, cap // 3))
+    return ("…" if start else "") + text[start:start + cap]
+
+
+def _is_tech_lookup(question, keyword=""):
+    """技术文档/API/通用技术知识类问法，给更宽的上下文与输出预算。"""
+    text = f"{question or ''} {keyword or ''}"
+    return bool(re.search(
+        r"(?:vue|react|element\s*plus|typescript|javascript|node|python|git|"
+        r"vite|webpack|css|html|api|sdk|hook|组件|参数|函数|方法|框架|"
+        r"官方文档|技术文档|响应式|虚拟\s*dom|npm|docker|linux|依赖|配置)",
+        text, re.I))
+
+
+def _search_fallback_keyword(keyword, question=""):
+    """去掉口语疑问词，抽一个更短的关键词用于无结果时的二次检索。"""
+    text = re.sub(
+        r"(?:技术文档|官方文档|使用文档|怎么看|怎么用|如何使用|用法|是什么|"
+        r"怎么回事|区别|原理|教程|请|帮我|查一下|一下|的|吗|呢)",
+        " ", f"{keyword or ''} {question or ''}")
+    parts, seen = [], set()
+    for p in re.split(r"[\s,，。？?、]+", text):
+        p = p.strip()
+        if p and p not in seen:
+            seen.add(p)
+            parts.append(p)
+    return " ".join(parts[:4])[:60]
+
+
 def search_web(keyword, count=6):
     """Search web merging Baidu-first + Bing results (dedupe by URL).
 
     Both engines occasionally flake (rate limit / layout change); merging
     them keeps results flowing, and one retry round covers transient blanks.
+    Results are ranked by relevance/authority before being handed to the LLM.
     """
     merged = []
     seen_urls = set()
 
     def collect(sources):
-        for source in sources:
-            try:
-                for r in source(keyword, count):
-                    u = (r.get("url") or "").strip()
-                    if u and u not in seen_urls:
-                        seen_urls.add(u)
-                        merged.append(r)
-            except Exception as exc:
-                log("WARN", f"web search source failed: {type(exc).__name__}: {str(exc)[:80]}")
+        # 两个引擎并发请求：一轮耗时取较慢的那个，而不是两源之和。
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=len(sources)) as pool:
+            futures = [(source, pool.submit(source, keyword, count))
+                       for source in sources]
+            for source, fut in futures:
+                try:
+                    for r in fut.result(timeout=20):
+                        u = (r.get("url") or "").strip()
+                        if u and u not in seen_urls:
+                            seen_urls.add(u)
+                            merged.append(r)
+                except Exception as exc:
+                    log("WARN", f"web search source failed: "
+                                f"{type(exc).__name__}: {str(exc)[:80]}")
 
     collect((_baidu_web_results, _bing_web_results))
-    if not merged:
-        time.sleep(2)
+    if len(merged) < 3:
+        time.sleep(1)
         collect((_baidu_web_results, _bing_web_results))
+    if WEB_SEARCH_CFG.get("quality_rank", True):
+        terms = _search_core_terms(keyword)
+        merged.sort(key=lambda r: _search_result_score(r, terms), reverse=True)
     return merged[:count]
 
 
@@ -1404,23 +1536,71 @@ def _is_odds_prediction(question, keyword=""):
 def websearch_answer(keyword, question, extra_rules=""):
     """Search web and use LLM to produce a formatted markdown answer.
 
-    extra_rules lets callers (e.g. person lookup) inject source-specific
-    constraints without duplicating the search/fetch/format pipeline.
+    Quality pipeline (owner 2026-12-16): search-source curl fallback ->
+    relevance/authority ranking -> parallel page fetch -> keyword-focused
+    excerpt -> LLM with real URLs in context and strict no-fabrication rules.
+    extra_rules lets callers inject source-specific constraints.
     """
+    from concurrent.futures import ThreadPoolExecutor
+
     odds_mode = _is_odds_prediction(question, keyword)
-    results = search_web(keyword, count=8 if odds_mode else 6)
+    tech_mode = _is_tech_lookup(question, keyword)
+    want = int(WEB_SEARCH_CFG.get("max_results", 6) or 6)
+    if odds_mode:
+        want = max(want, 8)
+    t_start = time.time()
+    results = search_web(keyword, count=want)
+    if not results:
+        alt = _search_fallback_keyword(keyword, question)
+        try:
+            budget = float(WEB_SEARCH_CFG.get("search_budget_seconds", 35))
+        except (TypeError, ValueError):
+            budget = 35.0
+        if alt and alt != keyword and time.time() - t_start < budget:
+            log("INFO", f"websearch retry with cleaned keyword={alt}")
+            results = search_web(alt, count=want)
+        else:
+            log("INFO", "websearch retry skipped (no alt keyword or time budget)")
     if not results:
         return None
+    terms = _search_core_terms(keyword or question)
+    source_n = int(WEB_SEARCH_CFG.get("fetch_sources", 4) or 4)
+    if odds_mode:
+        source_n = max(source_n, 6)
+    excerpt_n = 2500 if odds_mode else (1600 if tech_mode else 1200)
+    picked = results[:source_n]
+
+    def grab(r):
+        try:
+            return fetch_page_text(r["url"], max_chars=excerpt_n * 2)
+        except Exception as exc:
+            log("WARN", f"websearch fetch failed: "
+                        f"{type(exc).__name__}: {str(exc)[:80]}")
+            return ""
+
+    workers = max(1, int(WEB_SEARCH_CFG.get("fetch_workers", 4) or 4))
+    with ThreadPoolExecutor(max_workers=min(workers, len(picked))) as pool:
+        pages = list(pool.map(grab, picked))
+
     context_parts = []
-    source_n = 6 if odds_mode else 4
-    excerpt_n = 2500 if odds_mode else 1200
-    for i, r in enumerate(results[:source_n], 1):
-        page_text = fetch_page_text(r["url"])
-        combined = f"[来源{i}] 标题: {r['title']}\n摘要: {r['snippet']}"
-        if page_text:
-            combined += f"\n正文摘录: {page_text[:excerpt_n]}"
+    for i, (r, page_text) in enumerate(zip(picked, pages), 1):
+        combined = (f"[来源{i}] 标题: {r.get('title') or ''}\n"
+                    f"链接: {r.get('url') or ''}\n"
+                    f"摘要: {r.get('snippet') or ''}")
+        excerpt = ("" if _is_junk_page_text(page_text)
+                   else _focus_excerpt(page_text, terms, excerpt_n))
+        if excerpt:
+            combined += f"\n正文摘录: {excerpt}"
         context_parts.append(combined)
+    if all(_is_junk_page_text(p) for p in pages):
+        log("INFO", "websearch all page fetches were junk redirects, "
+                    "answering from snippets only")
     context = "\n\n---\n\n".join(context_parts)
+    link_rule = (
+        "- 来源链接必须【逐字复制】下面搜索结果里 `链接:` 字段的完整 URL，"
+        "严禁编造、截断成网站首页、改写成别的域名或写『链接不确定』；"
+        "没有对应链接就不要写这条来源\n"
+    )
     if odds_mode:
         system = (
             f"你是 {_active_bot_name()} 机器人，正在根据多个竞彩/体育网站（如新浪竞彩、"
@@ -1435,11 +1615,11 @@ def websearch_answer(keyword, question, extra_rules=""):
             "## 伤停与阵容\n- 双方主要伤停/停赛球员（查不到就写未查到）\n"
             "## 预测依据与比分倾向\n- 结合赔率、战绩、主客场、伤停给出预测依据；"
             "给出 1~2 个比分倾向并说明概率判断，强调仅供参考、不构成投注建议\n"
-            "> 来源：[标题](URL)（列 2~3 条最有用的，**URL 必须逐字复制搜索结果里的真实链接，"
-            "严禁编造或用 example.com 等占位链接**）\n"
+            "> 来源：[标题](URL)（列 2~3 条最有用的）\n"
             "\n"
             "事实约束：只使用搜索结果真实出现的信息；不同来源数据冲突时分别标注来源；"
             "不要改写队名、赔率数字和时间；不要输出『根据搜索结果』这类开场白。\n"
+            + link_rule
             + (extra_rules or "")
         )
         answer = llm_request(
@@ -1453,23 +1633,40 @@ def websearch_answer(keyword, question, extra_rules=""):
         )
         return answer
 
+    if tech_mode:
+        tech_rules = (
+            "- 技术类问题必须给出具体 API/参数/使用步骤与易错点，必要时给一段简短"
+            "示例代码（用 ``` 代码块，只包代码本身）\n"
+            "- 区分「搜索结果里明确写到的」与「你据此推断的」，后者要标注\n"
+            "- 整体控制在 500 字以内（示例代码另计），输出钉钉 Markdown："
+            "用 # / ## 标题分节、**加粗** 关键词、- 列表分点美化\n"
+        )
+        max_tokens = int(WEB_SEARCH_CFG.get("tech_max_tokens", 1100) or 1100)
+    else:
+        tech_rules = (
+            "- 整体控制在 300 字以内，输出钉钉 Markdown：用 # / ## 标题分节、"
+            "**加粗** 关键词、- 列表分点美化；不要用代码块包裹整段\n"
+        )
+        max_tokens = 700
+
     system = (
         f"你是 {_active_bot_name()} 机器人，正在根据网上搜索结果回答群里的问题。\n"
         "请基于搜索结果如实回答，不要编造；如果搜索结果不足以回答核心问题，直说不够并给出建议。\n"
         "\n"
         "事实约束（重要）：\n"
-        "- 只使用搜索结果里真实出现的信息，禁止改写店名、地名、数字；不确定就标注『不确定』\n"
-        "- 如果某条结果说的是名字相近但不同的店（例如『79号 海宴』≠『79号渔船』），"
-        "不要把它的信息当成用户问的那家店；要么忽略，要么明确说明这是另一家店\n"
-        "- 摘要里出现的具体菜名、价格、数量是搜索页自带的信息，优先引用\n"
-        "\n"
-        "输出格式要求（钉钉 Markdown 渲染）：\n"
+        "- 只使用搜索结果里真实出现的信息，禁止改写名称、地名、数字；不确定就标注『不确定』\n"
+        "- 名字相近但不是同一个对象的结果（如『79号 海宴』≠『79号渔船』）不要混用，"
+        "要么忽略，要么明确说明是另一个对象\n"
+        "- 摘要里出现的具体菜名、价格、数量、参数、版本是搜索页自带的信息，优先引用\n"
+        "- 不同来源说法冲突时分别标注来源，不要硬下结论\n"
+        + link_rule
+        + "\n输出格式要求（钉钉 Markdown 渲染）：\n"
         "- 先给一段简短结论或直接回答（1-2 句）\n"
         "- 然后用 `**小标题**` 分点呈现关键信息，每点不超过 2 行\n"
-        "- 如果有菜单/价格/列表类信息，用 `- 项目：说明` 的列表呈现\n"
+        "- 如果有菜单/价格/参数/列表类信息，用 `- 项目：说明` 的列表呈现\n"
         "- 结尾附上最有用的来源标题和链接，格式：`> 来源：[标题](URL)`，最多 2 条\n"
-        "- 整体控制在 300 字以内，输出钉钉 Markdown：用 # / ## 标题分节、**加粗** 关键词、- 列表分点美化；不要用代码块包裹整段\n"
-        "- 不要输出『根据搜索结果』这类开场白，直接给内容\n"
+        + tech_rules
+        + "- 不要输出『根据搜索结果』这类开场白，直接给内容\n"
         + (extra_rules or "")
     )
     answer = llm_request(
@@ -1477,11 +1674,53 @@ def websearch_answer(keyword, question, extra_rules=""):
             {"role": "system", "content": system},
             {"role": "user", "content": f"用户问题: {question}\n\n搜索结果:\n{context}"},
         ],
-        max_tokens=700,
+        max_tokens=max_tokens,
         temperature=0.3,
         prefer_chain=STRONG_CHAIN or None,
     )
     return answer
+
+
+def websearch_llm_fallback(question, keyword):
+    """联网搜索完全失败时对技术类问法给带「非查证结果」标注的通用知识分析。
+
+    只用于公开技术/框架问题；天气、菜单、价格这类必须查证的问题不兜底，
+    避免把模型记忆当成事实。绝不输出来源链接或编造版本号/API 签名。
+    """
+    if not WEB_SEARCH_CFG.get("llm_fallback", True):
+        return None
+    q = re.sub(r"\s+", " ", str(question or keyword or "").strip())[:400]
+    core = str(keyword or "").strip()[:80]
+    system = (
+        f"你是 {_active_bot_name()} 机器人，帮群友解答一个公开技术/框架问题。\n"
+        "重要前提：这次【联网搜索没有拿到任何可用结果】，所以你的回答是"
+        "【基于通用技术知识的分析推测，不是查证结果】。\n"
+        "硬性要求：\n"
+        "1. 必须明确说明这是未查证的分析推测，不要写成已确认的事实；\n"
+        "2. 给这类问题的常见做法、关键概念、易错点与下一步查证方向，"
+        "能给示意代码就给一段短的，但不要编造具体版本号、来源链接或官方文档原文；\n"
+        "3. 禁止输出任何 `> 来源：[标题](URL)`，也不要写『链接不确定』；\n"
+        "4. 钉钉 Markdown：用 **小标题** / - 列表分点，总字数 400 字以内，"
+        "不要以自己的名字开头，不要以 @ 任何人开头。\n"
+    )
+    try:
+        ans = llm_request(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": f"群友问题：{q}\n技术词：{core or '（无）'}"}],
+            max_tokens=900, temperature=0.2,
+            prefer_chain=STRONG_CHAIN or None,
+        )
+    except Exception as exc:
+        log("WARN", f"websearch llm fallback failed: "
+                    f"{type(exc).__name__}: {str(exc)[:80]}")
+        return None
+    ans = str(ans or "").strip()
+    if not ans:
+        return None
+    head = "**技术分析 · 联网查证失败（以下为分析推测，非查证结果）**\n\n"
+    tail = ("\n\n> 本次没有查到可用的联网结果，以上为通用知识分析；"
+            "网络恢复后可以再说一次让我重新查证。")
+    return head + _md_table_to_list(ans)[:3000] + tail
 
 
 # ---------------------------------------------------------------------------
@@ -12030,6 +12269,18 @@ def _process_event_impl(event, seen):
                     extra_rules=(BOT_MULTI_QUESTION_RULE
                                  if is_multi_question(content) else ""))
                 if not answer:
+                    # 公开技术/框架问题：查证失败时给带「非查证结果」标注的
+                    # 通用知识分析，而不是干巴巴一句「换个关键词」。
+                    if _is_tech_lookup(content, keyword):
+                        fallback = websearch_llm_fallback(content, keyword)
+                        if fallback:
+                            send_webhook_markdown(
+                                f"{mention} {fallback}",
+                                title="技术分析（联网查证失败）",
+                                at_user_ids=requester_at_ids,
+                            )
+                            log("INFO", f"websearch llm fallback msg={msg_id}")
+                            return
                     send_webhook(
                         f"{mention} 搜索没找到相关内容，换个关键词再试试？",
                         at_user_ids=requester_at_ids,

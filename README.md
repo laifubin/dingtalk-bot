@@ -183,6 +183,24 @@ python -u unified_workers.py
 
 `test_erp_doc_web_boundary.py` 覆盖 spec 边界措辞、examples、chat 排除、仲裁块数量不变，以及执行层数据源差异（`erp_doc` 走 GitLab 只读、`websearch` 走公网抓取）。
 
+### websearch 能力加强：搜索内容结果质量
+
+改版前真实端到端 `vue技术文档ref的用法` 暴露的问题：来源写成 `[Vue 2 中 ref 的使用指南_CSDN博客](https://blog.csdn.net/)（链接不确定，原文未给出完整 URL）`——**context 里压根没有把 URL 传给 LLM**，模型只能编造首页地址；搜索源（Baidu + Bing）靠 urllib + cookiejar，代理/SSL 抖动时整轮 30s 空结果；结果不排序、正文死取开头 1200 字、4 个网页串行抓取、无结果直接回「换个关键词」。
+
+- **可用性**：新增 `_web_get_html()` 统一「urllib 优先 + curl 兜底」（复用 `web_fetch.curl_fallback`），搜索源与 `fetch_page_text` 同源；`search_web()` 两个引擎用线程池**并发**请求，一轮耗时取较慢者而非相加；结果少于 3 条时补一轮；搜索超时 8s。
+- **结果质量**：`_search_result_score()` 纯本地按「核心词命中（标题加权）+ 官方文档域名 +6 + 百度 `link?url=` 跳转/聚合站 −5 + 摘要长度」排序，不增加任何网络请求。`_search_core_terms()` 抽中英文技术词并过滤「技术文档/怎么用/用法」等口语词。
+- **正文质量**：`ThreadPoolExecutor` 并发抓取前 4 份；`_focus_excerpt()` 优先截包含核心词的窗口（不再死取开头）；`_is_junk_page_text()` 识别百度中转页的混淆 JS（`window.onload=setTimeout` 等）并丢弃，避免污染上下文，此时只靠摘要作答。
+- **回答质量**：context 每条都带 `链接: {真实URL}`；`link_rule` 要求「来源链接必须逐字复制 `链接:` 字段，严禁编造、截断成首页、改写域名或写『链接不确定』」，普通模式与竞彩模式共用。`_is_tech_lookup()` 识别技术文档/API/通用技术问法，给 1600 字正文窗口、500 字输出、示例代码与「查证/推断」区分、1100 tokens；其它场景保持 1200/300 字/700 tokens。菜单/店名防混淆条款压缩成一条通用「名字相近但不是同一对象」约束。
+- **无结果兜底**：`_search_fallback_keyword()` 去掉口语疑问词并去重后二次检索（如 `vue技术文档ref的用法` → `vue ref`），受 `web_search.search_budget_seconds`（默认 35s）总闸门约束，避免网络抖动时越等越久。
+
+- **查证失败兜底**：`websearch_llm_fallback()` 只对 `_is_tech_lookup()` 为真的公开技术问题生效，输出「**技术分析 · 联网查证失败（以下为分析推测，非查证结果）**」，给常见做法/易错点/示意代码/查证方向，严禁输出来源链接或编造版本号；天气、菜单、价格这类必须查证的问题仍回原提示。开关 `web_search.llm_fallback`。
+
+`config.json` / `config.example.json` 新增 `web_search` 段：`quality_rank`、`fetch_workers`、`fetch_sources`、`max_results`、`tech_max_tokens`、`search_budget_seconds`、`llm_fallback`；竞彩模式仍强制至少 8 条结果 / 6 份来源 / 1800 tokens，不被配置削弱。
+
+真实端到端对比：改版前 30.3s 且链接编造；改版后 14.7s，来源逐字复制真实链接，回答含 `ref()` 创建/读写、模板自动解包、Vue2 模板 ref 对比、完整示例代码与易错点。
+
+`test_websearch_quality.py` 56 项 ALL PASS：打分排序、curl 兜底、关键词窗口、垃圾正文过滤、context 真实链接、分层预算与提示词、并发抓取、清洗词二次检索与时间闸门、竞彩模式不回退、查证失败兜底。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

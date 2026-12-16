@@ -566,6 +566,16 @@
     "curl_fallback": true,
     "note": "抓取网页时 urllib 被拦截或返回空内容，自动回退 curl -L --compressed（owner 2026-12-05）"
   },
+  "web_search": {
+    "quality_rank": true,
+    "fetch_workers": 4,
+    "fetch_sources": 4,
+    "max_results": 6,
+    "tech_max_tokens": 1100,
+    "search_budget_seconds": 35,
+    "llm_fallback": true,
+    "note": "搜索结果按相关性/权威域名排序、并发抓取、正文关键词窗口截取、上下文带真实链接并禁止编造（owner 2026-12-16）"
+  },
   "dify": {
     "enabled": true,
     "base_url": "https://api.dify.ai/v1",
