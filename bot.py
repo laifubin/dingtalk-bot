@@ -7164,12 +7164,58 @@ _PERSON_LEAD_NOISE_RE = re.compile(
 )
 
 
+# owner 2026-12-16：『我的部门有哪些人』这类第一人称部门指代必须先解析成
+# 提问人的真实部门名（如 前端组），否则会被 clean_person_name 把「的」当噪声
+# 去掉→「我 部门」→拆成 ['我','部门'] 两个伪人名，组织查不到后落进公网，
+# 搜出百度百科「我」「部门」词条。只在明确是部门/团队指代时命中，不碰人名。
+_MY_DEPT_RE = re.compile(
+    r"^(?:我的|我所在|我所在的|我们|咱们|咱|本|所在)"
+    r"(?:部门|组|团队|公司|事业部|小组)"
+    r"(?:有哪些人|有哪些同事|有什么人|都有谁|的人员|的成员|的同事|的人|的)?$",
+    re.I,
+)
+
+
+def resolve_my_department(event, msg_id=""):
+    """Resolve the sender's own department name, e.g. '前端组', or ''."""
+    sender = str((event or {}).get("sender") or "")
+    if not sender or is_bot_sender(sender):
+        return ""
+    try:
+        kind, payload = lookup_org_person(sender, "")
+    except Exception as exc:
+        log("WARN", f"resolve my department failed: {type(exc).__name__}: {exc}")
+        return ""
+    if kind != "person":
+        return ""
+    full = str(payload.get("dept") or "").strip()
+    if not full:
+        return ""
+    # 部门完整路径形如 公司-中心-开发组-前端组；取最末段即本人所在部门。
+    dept = full.split("-")[-1].strip()
+    if dept:
+        log("INFO", f"my department resolved msg={msg_id} sender={sender} dept={dept}")
+    return dept
+
+
 def extract_person_list(intent, event=None):
     """Return an ordered, de-duplicated list of person/dept names.
 
     Trusts the classifier's `persons` array when present; otherwise splits a
     single `person` string on Chinese conjunctions as a safety net.
+    First-person department references ('我的部门') resolve to the sender's
+    real department name before any splitting.
     """
+    # A 方案：第一人称部门指代优先整体解析，避免拆成 ['我','部门']。
+    if event is not None:
+        candidate = str(intent.get("person") or "").strip()
+        if not candidate and isinstance(intent.get("persons"), list):
+            first = intent.get("persons")
+            candidate = str(first[0]).strip() if first else ""
+        if _MY_DEPT_RE.match(candidate):
+            dept = resolve_my_department(event)
+            if dept:
+                return [dept]
     raw = intent.get("persons")
     names = []
     if isinstance(raw, list) and raw:
