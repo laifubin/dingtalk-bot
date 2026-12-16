@@ -1874,17 +1874,18 @@ def describe_image(local_path, question="请详细描述这张图片的内容"):
             continue
         attempted = True
         try:
+            url, api_key, upstream_model, _provider = _llm_endpoint(model)
             payload = {
-                "model": model,
+                "model": upstream_model,
                 "messages": [{"role": "user", "content": user_content}],
                 "max_tokens": int(cfg.get("max_tokens", 1500)),
                 "temperature": float(cfg.get("temperature", 0.2)),
             }
             req = urllib.request.Request(
-                CFG["llm"]["url"],
+                url,
                 data=json.dumps(payload).encode("utf-8"),
                 headers={
-                    "Authorization": f"Bearer {CFG['llm']['api_key']}",
+                    "Authorization": f"Bearer {api_key}",
                     "Content-Type": "application/json",
                 },
             )
@@ -1914,15 +1915,16 @@ def describe_image(local_path, question="请详细描述这张图片的内容"):
         model = models[-1]
         _VISION_FAILED_UNTIL.pop(model, None)
         try:
+            url, api_key, upstream_model, _provider = _llm_endpoint(model)
             payload = {
-                "model": model,
+                "model": upstream_model,
                 "messages": [{"role": "user", "content": user_content}],
                 "max_tokens": int(cfg.get("max_tokens", 1500)),
                 "temperature": float(cfg.get("temperature", 0.2)),
             }
             req = urllib.request.Request(
-                CFG["llm"]["url"], data=json.dumps(payload).encode("utf-8"),
-                headers={"Authorization": f"Bearer {CFG['llm']['api_key']}",
+                url, data=json.dumps(payload).encode("utf-8"),
+                headers={"Authorization": f"Bearer {api_key}",
                          "Content-Type": "application/json"},
             )
             resp = json.loads(urllib.request.urlopen(
@@ -3374,7 +3376,7 @@ def handle_webpage_summary(event, content, at_ids, sender, msg_id=""):
                 [{"role": "system", "content": system},
                  {"role": "user", "content":
                   f"用户要求：{question}\n\n网页正文摘录：\n{page_text}"}],
-                max_tokens=CFG["llm"].get("summary_max_tokens", 800),
+                max_tokens=CFG["llm"].get("summarize_max_tokens", 1200),
                 prefer_chain=STRONG_CHAIN or None,
             )
         except Exception as exc:
@@ -3919,27 +3921,47 @@ def _llm_usage_note(data):
     }
 
 
+def _llm_endpoint(model):
+    """Resolve a model name to (url, api_key, upstream_model, provider).
+
+    A model may carry a ``provider:`` prefix (e.g. ``deepseek:deepseek-chat``)
+    to select another OpenAI-compatible vendor declared in ``llm.providers``.
+    Unprefixed names keep using the legacy single endpoint, so existing
+    configs need no migration.
+    """
+    name = str(model or "").strip()
+    provider, sep, upstream = name.partition(":")
+    providers = CFG["llm"].get("providers") or {}
+    if sep and provider in providers:
+        cfg = providers.get(provider) or {}
+        return (cfg.get("url") or CFG["llm"]["url"],
+                cfg.get("api_key") or CFG["llm"]["api_key"],
+                upstream, provider)
+    return CFG["llm"]["url"], CFG["llm"]["api_key"], name, "default"
+
+
 def _llm_once(model, messages, max_tokens, temperature):
     """Single LLM call with one model; raises on any failure or empty content."""
+    url, api_key, upstream_model, _provider = _llm_endpoint(model)
     payload = {
-        "model": model,
+        "model": upstream_model,
         "messages": messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
     req = urllib.request.Request(
-        CFG["llm"]["url"],
+        url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
-            "Authorization": "Bearer " + CFG["llm"]["api_key"],
+            "Authorization": "Bearer " + api_key,
         },
     )
     timeout = CFG["llm"].get("request_timeout_seconds", 25)
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     actual = data.get("model")
-    if actual and actual != model:
+    if actual and actual != upstream_model:
         log("INFO", f"llm routed {model} -> {actual}")
     choice = data["choices"][0]
     finish = str(choice.get("finish_reason") or "").strip().lower()
@@ -7965,7 +7987,7 @@ def summarize_query(question, results, total, kind, person="", days=30):
         return llm_request(
             [{"role": "system", "content": system},
              {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
-            max_tokens=CFG["llm"].get("summary_max_tokens", 800),
+            max_tokens=CFG["llm"].get("summarize_max_tokens", 1200),
             temperature=0.4,
             prefer_chain=STRONG_CHAIN or None,
         )

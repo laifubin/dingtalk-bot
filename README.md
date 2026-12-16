@@ -218,6 +218,18 @@ python -u unified_workers.py
 
 验收：30 条真实模型 A/B 探针 **主分支 30/30 零漂移**（22 能力抽样 + 换说法边界问法），槽位填充全对，此前误判的「查一下上周群里关于合同的讨论」由 `summary` 纠正为 `list`；`test_intent_slots_drive_branches.py` 53 项 ALL PASS（槽位声明、enum 收敛、槽位优先/开关回退、执行层接线、正则二道防线仍在、行为验证 general 槽位覆盖技术词正则）。
 
+### 多供应商 LLM 端点（DeepSeek 官方）
+
+背景：OpenRouter Key 总额度耗尽（`Key limit exceeded (total limit)`，`$3.00 of $3.00 used; does not reset`），链上 4 个模型全部 403；唯一可用的 `:free` 模型是 reasoning 模型，路由器 1200 / 总结 800 的预算被思考吃光，`finish_reason=length` → 截断降级 → `all LLM models failed` → 群里回「处理时出错了（RuntimeError）」。
+
+- **语法**：模型名支持 `provider:model` 前缀，如 `deepseek:deepseek-chat`。`_llm_endpoint(model)` 解析后返回 `(url, api_key, upstream_model, provider)`；**不带前缀的名字完全走原 `llm.url` / `llm.api_key`，旧配置零迁移**。含冒号的免费模型名（如 `baidu/ernie-5.5-flash-preview:free`）不会误判为前缀。未知前缀自动回退默认端点。
+- **配置**：`llm.providers` 下声明 `openrouter`（只写 url，key 复用顶层 `llm.api_key`）与 `deepseek`（独立 url + api_key + models）。`_llm_once()` 与 `describe_image()` 两处直连（正常循环 + 全冷却强制兜底）统一走供应商解析，视觉链保持原样。
+- **链路优先级**：`model_chain`、`strong_chain`、`intent_model`、`reference_model`、`router_model` 五条链均为「**OpenRouter 高质量免费模型 → DeepSeek 官方**」：首选 `nvidia/nemotron-3-ultra-550b-a55b:free`（550B MoE，复杂路由任务 reasoning 仅 112~152 tokens / 8~11s，不截断），次选 `deepseek:deepseek-chat`（官方，非 reasoning，1~2s）。`vision.model_chain` 不动。
+  - 实测排除了其它免费候选：`gemma-4-31b/26b:free`、`z-ai/glm-5.3:free` 当前 429 限流；`nemotron-3.5-lightning:free`、`meta/muse-ember-1.1:free`、`~recursive/flint-latest:free`、`openrouter/free`、`liquid/lfm-3-1.7b:free` 在 1200 预算的路由任务下 reasoning 溢出（`finish_reason=length`），只会白等 6~38s 再降级 DeepSeek，故不放在 DeepSeek 之前。
+  - `config.example.json` 同步但密钥留空。
+- **顺带修复**：配置写的是 `summarize_max_tokens: 1200`，`bot.py:3377/7968` 却读 `summary_max_tokens`（默认 800），导致归纳预算 1200 从未生效，已改为读 `summarize_max_tokens`。
+- **验证**：`test_llm_multi_provider.py` 20 项 ALL PASS（前缀解析、冒号模型名、未知前缀回退、五条链顺序、模板脱敏、键名漂移）。真实端到端复测：此前失败的「把今天群里聊的东西捋一捋，提炼下主要观点」→ `query` + `response_mode=summary src=slot`（2.5s）；此前被应急正则误判成 `style_summary` 的「足彩竞彩…比赛分析预测」→ `websearch` + `answer_mode=odds src=slot`（1.7s）。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

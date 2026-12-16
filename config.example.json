@@ -19,15 +19,29 @@
   "secret": "",
   "llm": {
     "url": "https://openrouter.ai/api/v1/chat/completions",
+    "providers": {
+      "openrouter": {
+        "url": "https://openrouter.ai/api/v1/chat/completions"
+      },
+      "deepseek": {
+        "url": "https://api.deepseek.com/v1/chat/completions",
+        "api_key": "",
+        "models": ["deepseek-chat", "deepseek-reasoner"]
+      }
+    },
     "api_key": "",
     "model": "baidu/ernie-5.5-flash-preview:free",
     "strong_chain": [
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "deepseek:deepseek-chat",
       "xiaomi/mimo-v2.6-flash-mopd",
       "google/gemma-3-27b-it",
       "liquid/lfm-3-1.7b:free",
       "deepseek/deepseek-chat"
     ],
     "model_chain": [
+      "nvidia/nemotron-3-ultra-550b-a55b:free",
+      "deepseek:deepseek-chat",
       "liquid/lfm-3-1.7b:free",
       "xiaomi/mimo-v2.6-flash-mopd",
       "google/gemma-3-27b-it",
@@ -37,6 +51,8 @@
     "intent_model": {
       "enabled": true,
       "model_chain": [
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "deepseek:deepseek-chat",
         "deepseek/deepseek-chat",
         "xiaomi/mimo-v2.6-flash-mopd",
         "google/gemma-3-27b-it"
@@ -46,6 +62,8 @@
     "reference_model": {
       "enabled": true,
       "model_chain": [
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "deepseek:deepseek-chat",
         "xiaomi/mimo-v2.6-flash-mopd",
         "google/gemma-3-27b-it",
         "deepseek/deepseek-chat"
@@ -55,6 +73,8 @@
     "router_model": {
       "enabled": true,
       "model_chain": [
+        "nvidia/nemotron-3-ultra-550b-a55b:free",
+        "deepseek:deepseek-chat",
         "xiaomi/mimo-v2.6-flash-mopd",
         "google/gemma-3-27b-it",
         "deepseek/deepseek-chat"
