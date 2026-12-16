@@ -260,6 +260,15 @@ python -u unified_workers.py
   - 日志 `websearch context: results=N picked=M excerpt_n=… sub_queries=K` 便于核对实际样本数。
 - **验证**：`test_websearch_sample_quality.py` 16 项 ALL PASS；网络正常窗口的端到端实测显示产业规模/产值/企业数/政策/前景均查到、来源 3 条（该次从「产业不确定」提升到完整回答）。搜索源 403/429/超时属外部抖动，链内已有 urllib+curl 兜底与短词重试。
 
+### 画风回答：整体 + 个人两层模板（2026-12-16）
+
+「总结群里的画风」的界定：泛指（没指定人）时取最近 30 天本群活跃真人（排除机器人和发起人），输出**两层**——
+
+1. **群整体画风**：`summarize_group_style()` 把多位活跃成员样本合并采样，LLM 归纳 2~3 句群体氛围，每句带真实例证 `[E编号]`，150 字内；
+2. **逐个成员画像**：每人一段（关键词/依据/角色定位），并追加「• 与群整体对比」一行点出相对群共性的差异；Dify 链路靠 payload 传 `group_vibe`，LLM 链路靠 system，Python 侧还有缺失时的保守兜底行。
+
+开头标注范围「基于最近 N 天本群 M 位活跃成员的真实发言（已排除机器人与发起人）」。指定具体人时保持原来的单人画像不变。`test_group_style_two_layer.py` 11 项 ALL PASS。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。
