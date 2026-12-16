@@ -1533,6 +1533,46 @@ def _is_odds_prediction(question, keyword=""):
     return bool(_ODDS_PREDICT_RE.search(text))
 
 
+# owner 2026-12-16：多问题一句话（如「常住人口和支柱产业是什么，橘红规模
+# 和前景」）把关键词摊薄，单个子问题只剩 1 条证据。拆出并列子问的检索词，
+# 让每个子问都能拿到独立来源，再合并去重排序进上下文。
+_WEB_SUBQ_SPLIT_RE = re.compile(r"以及|并且|同时|另外|还有|，|。|;|；|、")
+_WEB_SUBQ_NOISE_RE = re.compile(
+    r"^(?:请|帮我|麻烦|问一下|查一下|查询|搜一下|告诉我|说说|我想知道|请问|"
+    r"是什么|有哪些|怎么样|多少|为什么|目前|现在|未来的|的)+"
+)
+
+
+def _multi_question_search_terms(question, main_keyword="", limit=4):
+    """Return extra search queries for sub-questions, excluding the main one."""
+    text = str(question or "")
+    text = re.sub(r"^@\S+\s*", "", text).strip()
+    if not text:
+        return []
+    parts = [p.strip() for p in _WEB_SUBQ_SPLIT_RE.split(text) if p.strip()]
+    # 没有并列连接词时就是单问题，不拆（整句当子问会退化成重复搜索）。
+    if len(parts) < 2:
+        return []
+    terms = []
+    main = str(main_keyword or "")
+    for p in parts:
+        q = _WEB_SUBQ_NOISE_RE.sub("", p).strip()
+        # 去掉修饰性时间/程度词，保留有区分度的核心短语：
+        # 「化州橘红目前的产业规模和未来的发展前景」→「化州橘红 产业规模 发展前景」
+        q = re.sub(r"(目前|现在|未来|当前|如今|现有的?|今后的?|的|是什么|是什么样)", " ", q)
+        q = re.sub(r"\s+", " ", q).strip()
+        # 至少 2 个有区分度的词（如「化州市 常住人口」），单个泛词
+        # （「发展前景」「支柱产业」）搜不出东西，只会白等。
+        if len(_search_core_terms(q)) < 2 or len(q) < 6 or len(q) > 60:
+            continue
+        if q in terms or q == main:
+            continue
+        terms.append(q)
+        if len(terms) >= limit:
+            break
+    return terms
+
+
 def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
     """Search web and use LLM to produce a formatted markdown answer.
 
@@ -1560,25 +1600,94 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
         want = max(want, 8)
     t_start = time.time()
     results = search_web(keyword, count=want)
+    # 多问题补充检索：每个并列子问各搜一轮，结果合并去重后统一排序，
+    # 避免整串关键词把每个子问题的证据摊薄（化州人口/产业/橘红案例）。
+    sub_terms = _multi_question_search_terms(question, keyword, limit=2) if not odds_mode else []
+    if sub_terms:
+        # 子问补搜用独立的小预算（默认 10s），避免主搜索慢时把补搜全挤掉；
+        # 总时间仍受 search_budget_seconds 上限约束。
+        try:
+            sub_budget = float(WEB_SEARCH_CFG.get("sub_query_budget_seconds", 10))
+        except (TypeError, ValueError):
+            sub_budget = 10.0
+        sub_start = time.time()
+        seen = {(r.get("url") or "").strip() for r in results}
+        for sub in sub_terms:
+            if time.time() - sub_start >= sub_budget:
+                log("INFO", f"websearch sub-query skipped by sub budget at '{sub[:20]}'")
+                break
+            try:
+                extra = search_web(sub, count=max(3, want // 2))
+            except Exception as exc:
+                log("WARN", f"websearch sub-query failed '{sub[:20]}': {type(exc).__name__}")
+                continue
+            added = 0
+            for r in extra:
+                u = (r.get("url") or "").strip()
+                if u and u not in seen:
+                    seen.add(u)
+                    results.append(r)
+                    added += 1
+            log("INFO", f"websearch sub-query '{sub[:24]}' +{added} results")
     if not results:
-        alt = _search_fallback_keyword(keyword, question)
+        # 主关键词（长串）无结果时，优先用更短的子问词重试：短词在搜索源
+        # 抖动/严格匹配时更容易命中，也更贴合用户真正想问的点。
+        retry_terms = list(sub_terms) + [_search_fallback_keyword(keyword, question)]
         try:
             budget = float(WEB_SEARCH_CFG.get("search_budget_seconds", 35))
         except (TypeError, ValueError):
             budget = 35.0
-        if alt and alt != keyword and time.time() - t_start < budget:
-            log("INFO", f"websearch retry with cleaned keyword={alt}")
-            results = search_web(alt, count=want)
-        else:
-            log("INFO", "websearch retry skipped (no alt keyword or time budget)")
+        for alt in retry_terms:
+            alt = str(alt or "").strip()
+            if not alt or alt == keyword or time.time() - t_start >= budget:
+                continue
+            log("INFO", f"websearch retry with shorter keyword={alt}")
+            try:
+                results = search_web(alt, count=want)
+            except Exception as exc:
+                log("WARN", f"websearch retry failed: {type(exc).__name__}")
+                results = []
+            if results:
+                break
     if not results:
         return None
+    # 补充检索后重新按相关性排序，保证不同子问题的优质来源都有机会进前 N。
+    if WEB_SEARCH_CFG.get("quality_rank", True) and len(results) > want:
+        ranking_terms = _search_core_terms(keyword or question)
+        results.sort(key=lambda r: _search_result_score(r, ranking_terms), reverse=True)
     terms = _search_core_terms(keyword or question)
     source_n = int(WEB_SEARCH_CFG.get("fetch_sources", 4) or 4)
     if odds_mode:
         source_n = max(source_n, 6)
-    excerpt_n = 2500 if odds_mode else (1600 if tech_mode else 1200)
+    excerpt_n = 2500 if odds_mode else (1600 if tech_mode else (1800 if sub_terms else 1200))
     picked = results[:source_n]
+    # 子问题覆盖保障：整串关键词排序容易让某一子问（如常住人口）全军覆没。
+    # 每个子问的核心词若在前 source_n 无代表结果，用其余结果里最匹配的一条补位。
+    if sub_terms and len(results) > source_n:
+        picked_urls = {(r.get("url") or "").strip() for r in picked}
+        for sub in sub_terms:
+            sub_terms_core = _search_core_terms(sub)
+            if not sub_terms_core:
+                continue
+            covered = any(any(t in f"{r.get('title') or ''} {r.get('snippet') or ''}"
+                              for t in sub_terms_core[:2]) for r in picked)
+            if covered:
+                continue
+            best, best_score = None, -1
+            for r in results:
+                if (r.get("url") or "").strip() in picked_urls:
+                    continue
+                text = f"{r.get('title') or ''} {r.get('snippet') or ''}".lower()
+                sc = sum(text.count(t.lower()) for t in sub_terms_core[:3])
+                if sc > best_score:
+                    best, best_score = r, sc
+            if best and best_score > 0:
+                picked.append(best)
+                picked_urls.add((best.get("url") or "").strip())
+                log("INFO", f"websearch sub-query coverage added for "
+                            f"'{sub[:20]}': {(best.get('title') or '')[:40]}")
+    log("INFO", f"websearch context: results={len(results)} picked={len(picked)} "
+                f"excerpt_n={excerpt_n} sub_queries={len(sub_terms)}")
 
     def grab(r):
         try:
@@ -1653,11 +1762,13 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
         )
         max_tokens = int(WEB_SEARCH_CFG.get("tech_max_tokens", 1100) or 1100)
     else:
+        _char_cap = 700 if sub_terms else 500
         tech_rules = (
-            "- 整体控制在 300 字以内，输出钉钉 Markdown：用 # / ## 标题分节、"
-            "**加粗** 关键词、- 列表分点美化；不要用代码块包裹整段\n"
+            f"- 整体控制在 {_char_cap} 字以内，输出钉钉 Markdown："
+            "用 # / ## 标题分节、**加粗** 关键词、- 列表分点美化；"
+            "不要用代码块包裹整段\n"
         )
-        max_tokens = 700
+        max_tokens = 1200 if sub_terms else 900
 
     system = (
         f"你是 {_active_bot_name()} 机器人，正在根据网上搜索结果回答群里的问题。\n"
@@ -1674,7 +1785,7 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
         "- 先给一段简短结论或直接回答（1-2 句）\n"
         "- 然后用 `**小标题**` 分点呈现关键信息，每点不超过 2 行\n"
         "- 如果有菜单/价格/参数/列表类信息，用 `- 项目：说明` 的列表呈现\n"
-        "- 结尾附上最有用的来源标题和链接，格式：`> 来源：[标题](URL)`，最多 2 条\n"
+        "- 结尾附上最有用的来源标题和链接，格式：`> 来源：[标题](URL)`，最多 3 条\n"
         + tech_rules
         + "- 不要输出『根据搜索结果』这类开场白，直接给内容\n"
         + (extra_rules or "")

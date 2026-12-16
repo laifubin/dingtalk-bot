@@ -249,6 +249,17 @@ python -u unified_workers.py
 - 修复：入口规范化「的」；复合职位先查完整 title（产品经理），再拆「部门限定 + 职位根」并用 `org_users_depts()` 补全部门过滤；部门内有 0 人时如实说明「X 内没有职位为 Y 的人员」，不再静默换成部门全员清单；person 回答拆 `公司 / 中心 / 组 / 部门` 层级并标所属组别与上级部门；title 回答每行补真实部门。
 - 验证：`test_style_summary_quality.py` 24 项、`test_org_answer_quality.py` 12 项 ALL PASS；真实组织数据下 13 位产品经理带部门展示、`前端组的产品经理` 正确回答「前端组没有产品经理」。
 
+### websearch 样本条数与多问题覆盖（2026-12-16）
+
+- **问题**：「化州市常住人口/支柱产业/橘红规模/前景」这类多问题，整串关键词把证据摊薄，原配置 `max_results=6 / fetch_sources=4` 实际只 4 条进上下文、正文摘录 1200 字、来源最多 2 条；页面抓取全失败时只剩摘要，回答出现「支柱产业不确定」「橘红产业」空标题。
+- **改动**：
+  - `web_search` 配置 `max_results` 6→10、`fetch_sources` 4→8、`fetch_workers` 4→6，一般模式正文摘录 1200→1800、general 字数上限 300→500（多问 700）、tokens 700→900（多问 1200）、来源 2→3 条。
+  - `_multi_question_search_terms()` 按并列词拆子问、去修饰词（`化州市 常住人口` / `化州橘红 产业规模`），过滤单个泛词，最多 2 个；每子问独立补搜一轮，用 `sub_query_budget_seconds=10` 独立预算，不因主搜索变慢被挤掉。
+  - 合并结果重新排序；加**子问覆盖保障**：某子问核心词在前 N 条无代表时，从其余结果补最匹配的一条进上下文（避免常住人口这类子问全军覆没）。
+  - 主搜索整串无结果时，**改用更短的子问词 / 清洗词重试**，短词在搜索源抖动时更容易命中。
+  - 日志 `websearch context: results=N picked=M excerpt_n=… sub_queries=K` 便于核对实际样本数。
+- **验证**：`test_websearch_sample_quality.py` 16 项 ALL PASS；网络正常窗口的端到端实测显示产业规模/产值/企业数/政策/前景均查到、来源 3 条（该次从「产业不确定」提升到完整回答）。搜索源 403/429/超时属外部抖动，链内已有 urllib+curl 兜底与短词重试。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

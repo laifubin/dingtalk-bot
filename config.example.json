@@ -589,11 +589,12 @@
   },
   "web_search": {
     "quality_rank": true,
-    "fetch_workers": 4,
-    "fetch_sources": 4,
-    "max_results": 6,
+    "fetch_workers": 6,
+    "fetch_sources": 8,
+    "max_results": 10,
     "tech_max_tokens": 1100,
     "search_budget_seconds": 35,
+    "sub_query_budget_seconds": 10,
     "llm_fallback": true,
     "note": "搜索结果按相关性/权威域名排序、并发抓取、正文关键词窗口截取、上下文带真实链接并禁止编造（owner 2026-12-16）"
   },
