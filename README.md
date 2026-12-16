@@ -238,6 +238,17 @@ python -u unified_workers.py
 - `extract_person_list()` 在拆分前优先整体解析这类指代，命中后直接返回 `[部门名]`；解析不到时保留原拆分兜底，不影响既有行为。解析成真实部门名后，`lookup_org_person()` 因 question 含「有哪些人」自动走 `lookup_org_dept()` → 部门成员查询，不再落公网。
 - **验证**：`test_my_department_slot.py` 31 项 ALL PASS；真实组织端到端三种问法均 `extracted=['前端组']`、`src=org`、返回 4 名成员且零公网调用。全量 50/50 PASS。
 
+### 回复内容质量优化：画风分支与通讯录（2026-12-16）
+
+**画风分支（style_summary）**：
+- 问题：主分支拿不到 person 时用正则从原文抓，`总结群里的画风` 被抓成 `person=群里` → 查不到、回垃圾答案；而写好的 `infer_eval_persons()` 只在引用分支用了。
+- 修复：LLM 槽位优先；泛指词（`_STYLE_VAGUE_TARGET_RE`：群里/大家/各位/成员/群友…）视为「没指定人」，改走 `infer_eval_persons()` 挑最近活跃成员；活跃成员推断补机器人排除（`is_bot_sender` + `recall.bot_sender_names` + `*小助手/小秘书/机器人` 形态兜底），不再评价机器人画风；spec 补「总结群里的画风」泛指 examples。
+
+**通讯录分支（personal_info）**：
+- 问题：`前端组产品经理` 的旧解析把限定词取成「前端组产品」，过滤 0 人后落 none（明明有 13 位产品经理）；`前端组的产品经理` 因「的」被清洗成空格也拆不出；person 回答把部门完整路径一整串给、title 回答不含部门，部门—组—人员—岗位关系不清。
+- 修复：入口规范化「的」；复合职位先查完整 title（产品经理），再拆「部门限定 + 职位根」并用 `org_users_depts()` 补全部门过滤；部门内有 0 人时如实说明「X 内没有职位为 Y 的人员」，不再静默换成部门全员清单；person 回答拆 `公司 / 中心 / 组 / 部门` 层级并标所属组别与上级部门；title 回答每行补真实部门。
+- 验证：`test_style_summary_quality.py` 24 项、`test_org_answer_quality.py` 12 项 ALL PASS；真实组织数据下 13 位产品经理带部门展示、`前端组的产品经理` 正确回答「前端组没有产品经理」。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。

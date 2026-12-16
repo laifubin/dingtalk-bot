@@ -6331,6 +6331,15 @@ def run_bot_naming(person, days, question=""):
     return (answer or "").strip(), total
 
 
+# owner 2026-12-16：泛指词不能当被评价人名（『总结群里的画风』曾被正则
+# 抓成 person=群里，查不到后回垃圾答案）。命中即视为「没指定人」，走活跃成员推断。
+_STYLE_VAGUE_TARGET_RE = re.compile(
+    r"^(?:群里|本群|群里成员|群成员|大家|各位|全体|所有人|成员|群友|群内|本群成员|"
+    r"群里的人|群里小伙伴|团队成员|群里各位)$",
+    re.I,
+)
+
+
 def infer_eval_persons(explicit, limit=5, days=30, exclude=None):
     """Pick people to evaluate when no concrete names were given.
 
@@ -6341,6 +6350,12 @@ def infer_eval_persons(explicit, limit=5, days=30, exclude=None):
     if explicit:
         return list(explicit)[:limit], False
     excluded = set(CFG.get("bot_senders") or []) | _all_bot_names() | {"机器人"}
+    # 群里其它机器人（智能小助手/美女小助手等）不能当被评价的真人：
+    # is_bot_sender 覆盖 bot_senders / BOT_INSTANCES / recall.bot_sender_names。
+    for cfg_key in ("recall_monitor", "recall"):
+        rc = CFG.get(cfg_key) or {}
+        if isinstance(rc, dict):
+            excluded |= {str(x).strip() for x in (rc.get("bot_sender_names") or [])}
     if exclude:
         excluded |= {str(x) for x in exclude}
     try:
@@ -6352,10 +6367,15 @@ def infer_eval_persons(explicit, limit=5, days=30, exclude=None):
     except Exception as exc:
         log("WARN", f"infer eval persons failed: {exc}")
         return [], False
+    # 名字形态兜底：群里其它 AI 机器人常见 *小助手 / *助手 / 小秘书 / *机器人，
+    # 未在配置名单登记时也不要当成真人来评价画像。
+    def _looks_like_bot(name):
+        return bool(re.search(r"(小助手|助手|小秘书|机器人|助理bot)$", name, re.I))
+
     counts = {}
     for r in rows:
         s = (r.get("sender") or "").strip()
-        if s and s not in excluded:
+        if s and s not in excluded and not is_bot_sender(s) and not _looks_like_bot(s):
             counts[s] = counts.get(s, 0) + 1
     ranked = sorted(counts.items(), key=lambda x: -x[1])
     return [name for name, _ in ranked[:limit]], True
@@ -6804,6 +6824,12 @@ def lookup_org_person(person, question=""):
     route to the dept lookup when the question is about headcount/members.
     """
     raw = str(person or "")
+    # 「前端组的产品经理」→「前端组产品经理」：结构助词「的」在清洗阶段
+    # 会变成空格导致复合职位拆不出，先在入口规范化（仅职位问法、非人名）。
+    raw_norm = re.sub(r"(?<=[\u4e00-\u9fa5A-Za-z])的(?=[\u4e00-\u9fa5A-Za-z])", "", raw)
+    if raw_norm != raw and any(w in raw_norm for w in _TITLE_QUERY_WORDS):
+        log("INFO", f"org query normalised 的: {raw} -> {raw_norm}")
+        raw = raw_norm
     dept_query = bool(re.search(r"(?:组|部|部门|中心|团队|事业部|小组|人员)$", raw.strip()))
     # owner 2026-12-03 修复「我们部门的UI设计师叫什么名字」：question 含
     # 『部门』会把职位查询误判成部门查询（UI设计师→dept 搜索→落空）。
@@ -6844,30 +6870,57 @@ def lookup_org_person(person, question=""):
         # 复合职位降级："前端组长" 这类 限定词+职务 在通讯录里通常不是独立 title。
         # ① 按职务词（组长）搜全部，再按限定词（前端）过滤 title；
         # ② 0 人则按限定词搜部门（前端 -> 前端组），返回该部门负责人/成员。
-        m_t = re.match(
-            r"^([\u4e00-\u9fa5A-Za-z]{2,8})"
-            r"(组长|主管|经理|总监|负责人|主任|工程师|专员|助理|领导|头儿)$",
+        # owner 2026-12-16：复合职位解析先查完整 title（产品经理/前端组长
+        # 这类本身就是一个 title），再查「限定词+基础职位」。旧逻辑把
+        # 「前端组产品经理」的限定词取成「前端组产品」，过滤 0 人后落 none，
+        # 明明通讯录里有 13 位产品经理却回「查不到」。
+        full_title_rows = search_org_users_by_title(person)
+        if full_title_rows:
+            cap = int(PERSONAL_INFO.get("max_candidates", 8))
+            log("INFO", f"org full title hit: {person} -> {len(full_title_rows)} people")
+            return "title", {"title": person, "rows": full_title_rows[:cap],
+                             "total": len(full_title_rows)}
+        # 「前端组产品经理」这类 = 部门限定词 + 职位词。职位词取结尾的完整
+        # 职位串（产品经理），限定词取剩余部分（前端组），不能用单字职位根
+        # （经理）——否则 13 位产品经理会被「经理」的 19 人结果冲掉。
+        m_dept_title = re.match(
+            r"^([\u4e00-\u9fa5A-Za-z]{2,10}?)(产品经理|产品总监|技术总监|项目总监|"
+            r"组长|主管|经理|总监|负责人|主任|工程师|专员|助理|领导|头儿)$",
             person,
         )
-        if m_t:
-            qualifier, base_title = m_t.group(1), m_t.group(2)
+        if m_dept_title:
+            qualifier, base_title = m_dept_title.group(1), m_dept_title.group(2)
             base_rows = search_org_users_by_title(base_title)
             if base_rows:
+                # 职位行不含 dept 字段，用 org_users_depts 批量补全真实部门路径
+                dept_map = org_users_depts([r.get("user_id") for r in base_rows])
                 filtered = [
                     r for r in base_rows
                     if qualifier in str(r.get("title") or "")
-                    or qualifier in str(r.get("dept") or r.get("deptPath") or "")
+                    or any(qualifier in d
+                           for d in (dept_map.get(str(r.get("user_id") or ""), {})
+                                     .get("depts") or []))
                 ]
                 if filtered:
                     cap = int(PERSONAL_INFO.get("max_candidates", 8))
                     log("INFO", f"org compound title hit: {person} -> "
-                                f"{len(filtered)} people ({base_title}+{qualifier})")
-                    return "title", {"title": person, "rows": filtered[:cap],
-                                     "total": len(filtered)}
+                                f"{len(filtered)} people ({base_title} in {qualifier})")
+                    payload = {"title": base_title, "rows": filtered[:cap],
+                               "total": len(filtered), "dept_scope": qualifier}
+                    return "title", payload
+            # 职位在通讯录存在、但限定部门里 0 人：如实说明而不是静默
+            # 换成「该部门成员」（那会答非所问，把产品经理问题变成人员清单）。
+            if base_rows:
+                cap = int(PERSONAL_INFO.get("max_candidates", 8))
+                log("INFO", f"org compound title no match in dept: "
+                            f"{person} ({base_title} not in {qualifier})")
+                return "title", {"title": base_title, "rows": [], "total": 0,
+                                 "dept_scope": qualifier,
+                                 "note": f"{qualifier} 内没有职位为「{base_title}」的人员"}
             dprobe = dept_search(qualifier)
             if dprobe:
                 log("INFO", f"org compound title fallback to dept: "
-                            f"{person} -> {dprobe[0].get('name')}")
+                            f"{person} -> {qualifier} -> {dprobe[0].get('name')}")
                 return lookup_org_dept(dprobe[0].get("name"))
     rows = search_org_users(person)
     if not rows:
@@ -6897,16 +6950,30 @@ def format_person_markdown(kind, payload, person):
     if kind == "person":
         p = payload
         lines = [f"**{person} · 组织通讯录**", ""]
+        # owner 2026-12-16：把部门完整路径拆成层级（公司/中心/组/部门），
+        # 让「部门名称—组别—人员—岗位」关系一眼可见，而不是一整串路径。
+        dept_path = str(p.get("dept") or "").strip()
+        dept_segs = [s for s in dept_path.split("-") if s] if dept_path else []
         fields = [
             ("姓名", p.get("name")),
             ("职位", p.get("title")),
-            ("部门", p.get("dept")),
+        ]
+        for label, value in fields:
+            if value:
+                lines.append(f"- {label}：{value}")
+        if dept_segs:
+            lines.append(f"- 部门：{' / '.join(dept_segs)}")
+            if len(dept_segs) >= 2:
+                lines.append(f"  - 所属组别：{dept_segs[-1]}")
+                lines.append(f"  - 上级部门：{dept_segs[-2]}")
+            if p.get("org_name") and p["org_name"] not in dept_segs:
+                lines.append(f"  - 公司：{p['org_name']}")
+        more = [
             ("工号", p.get("job_number")),
-            ("公司", p.get("org_name")),
             ("直属主管", p.get("master")),
             ("企业邮箱", p.get("email")),
         ]
-        for label, value in fields:
+        for label, value in more:
             if value:
                 lines.append(f"- {label}：{value}")
         if p.get("labels"):
@@ -6920,15 +6987,22 @@ def format_person_markdown(kind, payload, person):
         used_dept = payload.get("filtered_by_dept")  # 按提问人部门过滤后
         # owner 2026-12-03：『我们部门的产品经理』→ 按提问人部门过滤
         # （过滤在 build_person_answer_md 调用前完成，这里只负责展示）。
-        if used_dept:
-            lines = [f"**{used_dept} 内共 {total} 位职位为「{title}」的人员（仅公开字段）**", ""]
+        dept_scope = payload.get("dept_scope")  # 「前端组产品经理」的部门限定
+        scope = used_dept or dept_scope
+        if payload.get("note"):
+            lines = [f"**{payload['note']}**", ""]
+        elif scope:
+            lines = [f"**{scope} 内共 {total} 位职位为「{title}」的人员（仅公开字段）**", ""]
         else:
             lines = [f"**查到 {total} 位职位为「{title}」的人员（仅公开字段）**", ""]
+        # 人员行补所属部门，让「姓名—岗位—部门」对应关系可见
+        dmap = org_users_depts([r.get("user_id") for r in rows]) if rows else {}
         for r in rows:
-            lines.append(
-                f"- {r.get('name') or r.get('nick') or '未命名'} | "
-                f"职位: {r.get('title') or title}"
-            )
+            name = r.get("name") or r.get("nick") or "未命名"
+            role = r.get("title") or title
+            depts = dmap.get(str(r.get("user_id") or ""), {}).get("depts") or []
+            dept_str = f" | 部门: {'、'.join(depts)}" if depts else ""
+            lines.append(f"- {name} | 职位: {role}{dept_str}")
         lines += ["", "> 来源：钉钉组织通讯录 · 按职位精确匹配"]
         return "\n".join(lines)
     if kind == "candidates":
@@ -12312,19 +12386,28 @@ def _process_event_impl(event, seen):
                     log("INFO", f"style_summary denied for sender={sender}")
                     return
                 persons = extract_person_list(intent, event)
+                person_from = "slot"
+                # owner 2026-12-16：LLM 槽位优先；没指定人时用活跃成员推断，
+                # 不再让正则把「总结群里的画风」抓成「群里」这种假人名。
                 if not persons:
                     person = (intent.get("person") or intent.get("sender_query") or "").strip()
-                    m = re.search(
-                        r"([\u4e00-\u9fa5A-Za-z]{2,8})的?(?:聊天)?(?:画风|说话风格|语言风格|发言风格|说话习惯|评价)",
-                        content,
-                    )
-                    person = person or (m.group(1) if m else "")
-                    persons = [person] if person else []
+                    if person and not _STYLE_VAGUE_TARGET_RE.match(person):
+                        persons = [person]
+                    else:
+                        persons = []
+                if not persons:
+                    days_for_infer = int(intent.get("days") or CFG["query"]["default_days"])
+                    persons, inferred = infer_eval_persons(
+                        [], limit=5, days=days_for_infer, exclude=[sender])
+                    person_from = "inferred_active" if inferred else "none"
+                    log("INFO", f"style_summary inferred persons msg={msg_id} "
+                                f"persons={persons} from={person_from}")
                 if not persons:
                     send_webhook(f"{mention} 请告诉我要评价/总结谁的聊天画风～", at_user_ids=requester_at_ids)
                     return
                 days = int(intent.get("days") or CFG["query"]["default_days"])
-                log("INFO", f"style_summary request msg={msg_id} persons={persons} days={days}")
+                log("INFO", f"style_summary request msg={msg_id} persons={persons} "
+                            f"days={days} from={person_from}")
                 sections, totals, ok_any = [], [], False
                 for p in persons[:5]:
                     md, total = run_style_eval(p, days, content)
