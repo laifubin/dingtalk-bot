@@ -230,6 +230,14 @@ python -u unified_workers.py
 - **顺带修复**：配置写的是 `summarize_max_tokens: 1200`，`bot.py:3377/7968` 却读 `summary_max_tokens`（默认 800），导致归纳预算 1200 从未生效，已改为读 `summarize_max_tokens`。
 - **验证**：`test_llm_multi_provider.py` 20 项 ALL PASS（前缀解析、冒号模型名、未知前缀回退、五条链顺序、模板脱敏、键名漂移）。真实端到端复测：此前失败的「把今天群里聊的东西捋一捋，提炼下主要观点」→ `query` + `response_mode=summary src=slot`（2.5s）；此前被应急正则误判成 `style_summary` 的「足彩竞彩…比赛分析预测」→ `websearch` + `answer_mode=odds src=slot`（1.7s）。
 
+### 第一人称部门指代：先解析再拆分（A 方案）
+
+「`@biu++ 我的部门有哪些人`」LLM 正确判成 `personal_info`（`route_source=llm_capability`，conf=0.9），但槽位填 `person='我的部门'`，下游 `extract_person_list()` 用 `clean_person_name()` 去掉「的」变成「我 部门」再按空格拆成 `['我','部门']` 两个伪人名；`_VAGUE_PERSON_RE` 不含「我/我们」，组织查不到后落进 `personal_info.web_fallback`，搜到百度百科「我」「部门」词条，`sources=['web','web']`。
+
+- **修复**：新增 `_MY_DEPT_RE`（匹配 `我的部门 / 我所在部门 / 我们部门 / 咱部门 / 本部门 / 所在公司` 及 `有哪些人 / 的人员 / 的同事 / 都有谁 / 的` 等后缀，但**不匹配**「我们部门的产品经理」「我们部门的负责人是谁」——这类留给既有职位过滤逻辑）。`resolve_my_department(event)` 复用 `lookup_org_person(sender, "")` 取本人部门完整路径最末段（如 前端组），机器人发送者不解析。
+- `extract_person_list()` 在拆分前优先整体解析这类指代，命中后直接返回 `[部门名]`；解析不到时保留原拆分兜底，不影响既有行为。解析成真实部门名后，`lookup_org_person()` 因 question 含「有哪些人」自动走 `lookup_org_dept()` → 部门成员查询，不再落公网。
+- **验证**：`test_my_department_slot.py` 31 项 ALL PASS；真实组织端到端三种问法均 `extracted=['前端组']`、`src=org`、返回 4 名成员且零公网调用。全量 50/50 PASS。
+
 ## 安全
 
 - 真实 `config.json`、`reply_feedback.jsonl`、日志、消息归档等运行数据均已 gitignore。
