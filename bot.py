@@ -6401,23 +6401,80 @@ def collect_style_samples(person, days, question=""):
     return sample_style_messages(results), total
 
 
-def run_style_eval(person, days, question=""):
+def run_style_eval(person, days, question="", group_vibe=""):
     """Fetch a member's REAL group messages and build a style evaluation.
 
     Returns (markdown_or_empty, total_found).  Reused by both the direct
     style_summary branch and quoted execution so an "评价/分析" request always
     runs against real group messages instead of a prose promise.
+    group_vibe: when a group-level summary was produced, ask the model to add
+    one line contrasting this member against the group's common style.
     """
     samples, total = collect_style_samples(person, days, question)
     if not samples:
         return "", total
     try:
         answer = summarize_query(question or f"评价{person}的聊天风格", samples, total,
-                                 "style", person=person, days=days)
+                                 "style", person=person, days=days,
+                                 group_vibe=group_vibe)
     except Exception as exc:
         log("WARN", f"style eval summarize failed for '{person}': {type(exc).__name__}: {str(exc)[:120]}")
         return "", total
-    return (answer or "").strip(), total
+    answer = (answer or "").strip()
+    # 兜底：Dify/LLM 没写对照行时补一条保守结论，保证两层模板结构一致。
+    if group_vibe and answer and "与群整体对比" not in answer:
+        answer += "\n\n• 与群整体对比：整体表现与群共性基本一致"
+    return answer, total
+
+
+def summarize_group_style(member_samples, members, days=30, question=""):
+    """Summarize the group's OVERALL chat vibe from several active members.
+
+    member_samples: list of (name, samples) where samples are the sampled rows
+    returned by collect_style_samples.  Returns a short markdown paragraph or ''.
+    Used only for generic requests like '总结群里的画风' (no specific person).
+    """
+    merged = []
+    for name, samples in member_samples:
+        for r in (samples or []):
+            item = dict(r)
+            item["speaker"] = name
+            merged.append(item)
+    if not merged:
+        return ""
+    # 全群样本按时间均匀采样，避免个别话痨占满上下文
+    picked = sample_style_messages(merged) if len(merged) > 60 else merged
+    try:
+        payload = {
+            "question": question or "总结群里的整体画风",
+            "members": list(members or []),
+            "days": days,
+            "total_found": len(merged),
+            "samples": picked,
+        }
+        system = (
+            f"你是钉钉群「{_active_group_name()}」的机器人 {_active_bot_name()}。"
+            "用户要总结的是【整个群的整体聊天画风/氛围】，不是某一个人的画像。\n"
+            "你会拿到本群多位活跃成员近期真实发言样本，每条带 speaker（发言人）"
+            "与 evidence_id（E编号）。\n"
+            "**输出要求**：\n"
+            "- 用 2~3 句自然语言概括这个群整体的说话风格与氛围（如『技术讨论为主、"
+            "短句直给、爱用调侃化解分歧』），不要逐人罗列、不要写每个人的名字清单\n"
+            "- 每句尽量带一个真实例证并用「」引用原文片段（单条≤20字）+ [E编号]，"
+            "编号必须来自样本，禁止编造\n"
+            "- 只归纳样本真实可见特征，禁止推测隐私/贴负面标签；样本不足就直说\n"
+            "- 输出钉钉 Markdown，控制在 150 字以内；不要代码块、不要开场白\n"
+        )
+        return (llm_request(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": json.dumps(payload, ensure_ascii=False)}],
+            max_tokens=int(CFG["llm"].get("style_summarize_max_tokens", 900)),
+            temperature=0.4,
+            prefer_chain=STRONG_CHAIN or None,
+        ) or "").strip()
+    except Exception as exc:
+        log("WARN", f"group style summarize failed: {type(exc).__name__}: {str(exc)[:120]}")
+        return ""
 
 
 def run_bot_naming(person, days, question=""):
@@ -8192,7 +8249,7 @@ def message_query_web_fallback(question, intent, sender, msg_id="", extra_rules=
             "> 网上信息仅供参考，内部事实仍以组织数据为准")
 
 
-def summarize_query(question, results, total, kind, person="", days=30):
+def summarize_query(question, results, total, kind, person="", days=30, group_vibe=""):
     # owner 2026-12-04：区分『查询列表』与『总结归纳』——用户说
     # 「把XX今天说的话总结一下」时不能逐条罗列原文，要按主题归纳。
     _want_summary = bool(re.search(
@@ -8242,9 +8299,22 @@ def summarize_query(question, results, total, kind, person="", days=30):
             "- 若依据来自非本群样本，在例证后用括号简注来源（如 [E2，来自其它群]），让用户知道出处\n"
             "- 输出钉钉 Markdown：用 # / ## 标题分节、**加粗**、- 列表美化；不要用代码块包裹整段，全文控制在 200 字以内\n"
         )
+        if group_vibe:
+            system += (
+                "\n【群整体画风对照】本群整体风格大致是：" + str(group_vibe)[:400] +
+                "\n请在最后加一行『• 与群整体对比：』，用一句话点出这个人相对群共性的独特之处"
+                "（如更偏技术、更话痨、更沉稳）；没有明显差异就写『与群整体一致』，不要硬编差异。\n"
+            )
         payload = {"question": question, "kind": "style", "person": person,
                    "days": days, "total_found": total,
                    "sample_count": len(results), "samples": results}
+        if group_vibe:
+            # Dify 分支拿不到上面的 system 追加，这里把对照要求也塞进 payload，
+            # 让两种生成链路都能看到群整体画风。
+            payload["group_vibe"] = str(group_vibe)[:400]
+            payload["extra_rule"] = (
+                "最后加一行『• 与群整体对比：』，一句话点出此人相对群共性的独特之处；"
+                "无明显差异就写『与群整体一致』，不要硬编。")
         # owner 2026-12-08：画风归纳生成层优先走 Dify text-analyst
         # （mode=style_summary），抽样在 Python 侧已完成。
         if _dify_text_analyst_enabled():
@@ -12519,9 +12589,21 @@ def _process_event_impl(event, seen):
                 days = int(intent.get("days") or CFG["query"]["default_days"])
                 log("INFO", f"style_summary request msg={msg_id} persons={persons} "
                             f"days={days} from={person_from}")
+                # owner 2026-12-16：泛指「群里画风」= 整体氛围 + 逐个活跃成员，
+                # 两层输出；指定具体人时保持原来的单人画像不变。
+                group_vibe = ""
+                member_samples = []
+                if person_from == "inferred_active" and len(persons) > 1:
+                    for p in persons[:5]:
+                        smp, _ = collect_style_samples(p, days, content)
+                        member_samples.append((p, smp))
+                    group_vibe = summarize_group_style(
+                        member_samples, persons[:5], days=days, question=content)
+                    log("INFO", f"style_summary group vibe msg={msg_id} "
+                                f"len={len(group_vibe)}")
                 sections, totals, ok_any = [], [], False
                 for p in persons[:5]:
-                    md, total = run_style_eval(p, days, content)
+                    md, total = run_style_eval(p, days, content, group_vibe=group_vibe)
                     totals.append(total)
                     if md:
                         sections.append(md)
@@ -12535,11 +12617,19 @@ def _process_event_impl(event, seen):
                     )
                     log("INFO", f"style_summary no rows msg={msg_id}")
                     return
-                head = "" if len(sections) == 1 else f"**成员评价（{len(sections)} 人）**\n\n"
-                md_text = f"{mention} {head}" + "\n\n---\n\n".join(sections)
+                scope_line = (f"> 基于最近 {days} 天本群 "
+                              f"{len(persons)} 位活跃成员的真实发言（已排除机器人与发起人）\n\n")
+                if group_vibe:
+                    head = (
+                        "## 群整体画风\n" + group_vibe
+                        + f"\n\n## 成员画风（{len(sections)} 人）\n\n"
+                    )
+                else:
+                    head = "" if len(sections) == 1 else f"**成员评价（{len(sections)} 人）**\n\n"
+                md_text = f"{mention} {scope_line}{head}" + "\n\n---\n\n".join(sections)
                 send_webhook_markdown(
                     md_text,
-                    title="成员评价",
+                    title="群画风总结" if group_vibe else "成员评价",
                     at_user_ids=requester_at_ids,
                 )
                 log("INFO", f"style_summary replied msg={msg_id}: persons={persons} totals={totals}")
