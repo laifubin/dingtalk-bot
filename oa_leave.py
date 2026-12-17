@@ -24,6 +24,11 @@ import re
 
 import bot as g
 
+try:
+    import dws_direct as _dws_direct
+except Exception:
+    _dws_direct = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG = g.CFG
 OL = CFG.get("oa_leave") or {}
@@ -96,10 +101,20 @@ def _dws_json(args, timeout=60):
     """
     import shutil
     import subprocess
-    dws = shutil.which("dws") or "dws"
-    cmd = [dws] + args + ["--format", "json"]
+    full = list(args) + ["--format", "json"]
+    if _dws_direct is not None:
+        qcfg = CFG.get("query") or {}
+        cmd, kw, _ = _dws_direct.build_cmd(
+            full,
+            scope=str(qcfg.get("dws_direct_scope", "read") or "read"),
+            node_override=str(qcfg.get("dws_direct_node", "") or ""),
+            js_override=str(qcfg.get("dws_direct_js", "") or ""),
+            legacy_list=True,
+        )
+    else:
+        cmd, kw = [shutil.which("dws") or "dws"] + full, {}
     proc = subprocess.run(cmd, capture_output=True, text=True,
-                          encoding="utf-8", timeout=timeout)
+                          encoding="utf-8", timeout=timeout, **kw)
     if proc.returncode != 0:
         # dws 的业务校验错误常在 stdout 的 JSON 里，stderr 可能为空。
         # 只取 stderr 会得到 `dws rc=3: ` 这种无法诊断的信息。

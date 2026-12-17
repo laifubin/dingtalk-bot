@@ -26,7 +26,10 @@
       "deepseek": {
         "url": "https://api.deepseek.com/v1/chat/completions",
         "api_key": "",
-        "models": ["deepseek-chat", "deepseek-reasoner"]
+        "models": [
+          "deepseek-chat",
+          "deepseek-reasoner"
+        ]
       }
     },
     "api_key": "",
@@ -101,6 +104,8 @@
     "resolve_references": true,
     "topic_threading": true,
     "topic_fetch_messages": 60,
+    "archive_fallback": true,
+    "archive_fallback_bytes": 524288,
     "confidence_gate": true,
     "confidence_threshold": 0.5,
     "confidence_threshold_chat": 0.35,
@@ -172,7 +177,10 @@
     "style_cross_always": false,
     "style_parallel_cross": true,
     "dws_query_cache_seconds": 45,
-    "dws_fail_cache_seconds": 20
+    "dws_fail_cache_seconds": 20,
+    "dws_direct_scope": "read",
+    "dws_direct_node": "",
+    "dws_direct_js": ""
   },
   "image": {
     "sources": [
@@ -587,8 +595,40 @@
     "curl_fallback": true,
     "note": "抓取网页时 urllib 被拦截或返回空内容，自动回退 curl -L --compressed（owner 2026-12-05）"
   },
+  "llm_web_tools": {
+    "enabled": true,
+    "model": "deepseek:deepseek-flash",
+    "tools": [
+      "deepseek_web_search",
+      "deepseek_read_url"
+    ],
+    "timeout_seconds": 75,
+    "max_tokens": 1800,
+    "temperature": 0.3,
+    "webpage_summary": true,
+    "websearch_answer": true,
+    "citation_limit": 3,
+    "note": "非组织内的联网检索/网页总结统一走 DeepSeek Chat Completions 服务端工具（服务端自主搜索与读链接，工具本身不计费）；失败自动回退 search_api / 旧抓取链路（owner 2026-12-17）"
+  },
+  "deepseek_tools": {
+    "enabled": true,
+    "search_url": "https://api.deepseek.com/v1/tools/search",
+    "fetch_url": "https://api.deepseek.com/v1/tools/fetch",
+    "api_key": "",
+    "localization": "",
+    "need_content": true,
+    "timeout_seconds": 15,
+    "max_retries": 2,
+    "retry_backoff_seconds": 0.6,
+    "fallback_to_legacy": true,
+    "skip_local_rank": true,
+    "note": "websearch 底层改用 DeepSeek 官方网页搜索/抓取工具 API；api_key 留空时复用 llm.providers.deepseek.api_key。need_content 让搜索直接带回正文，省掉逐条 fetch；失败时回退百度+Bing/urllib+curl（owner 2026-12-17）"
+  },
   "web_search": {
     "quality_rank": true,
+    "resolve_baidu_links": true,
+    "resolve_max_results": 8,
+    "resolve_timeout_seconds": 8,
     "fetch_workers": 6,
     "fetch_sources": 8,
     "max_results": 10,
@@ -596,7 +636,11 @@
     "search_budget_seconds": 35,
     "sub_query_budget_seconds": 10,
     "llm_fallback": true,
-    "note": "搜索结果按相关性/权威域名排序、并发抓取、正文关键词窗口截取、上下文带真实链接并禁止编造（owner 2026-12-16）"
+    "local_query_expansion": true,
+    "local_expansion_max_queries": 3,
+    "local_query_budget_seconds": 12,
+    "local_max_tokens": 2200,
+    "note": "搜索结果先并发解析百度跳转再按相关性/权威域名排序（不再对 link? 中转页扣分）、规范化去重、并发抓取、正文关键词窗口截取、上下文带真实链接并禁止编造；本地生活/商圈推荐类问题做 LLM 别名+业态词扩展补搜、严格主题打分与推荐型回答策略（owner 2026-12-16）"
   },
   "dify": {
     "enabled": true,
@@ -852,6 +896,13 @@
       "enabled": true,
       "poll_seconds": 10,
       "note": "检测 main 新提交后自动只重启 group/direct，让需求代码立即生效；新会话不自行启动服务。"
+    },
+    "scheduler": {
+      "enabled": false,
+      "poll_seconds": 20,
+      "grace_seconds": 300,
+      "generator_timeout_seconds": 180,
+      "note": "cron 定时任务：编辑 scheduler_jobs.json 定义任务（cron/目标/内容/可选 generator），默认关闭；grace_seconds 内未触发的算漏跑跳过、不补发；generator_timeout_seconds 限制动态内容生成耗时。需重启 worker 生效"
     },
     "note": "巡检器+需求扫描合并为独立进程 unified_workers.py，与群聊/私聊解耦；重启群聊/私聊不影响 worker。"
   },

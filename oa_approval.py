@@ -22,6 +22,11 @@ from datetime import datetime
 
 import bot as g
 
+try:
+    import dws_direct as _dws_direct
+except Exception:
+    _dws_direct = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CFG = g.CFG
 AP = CFG.get("oa_approval") or {}
@@ -73,33 +78,61 @@ def _dws_json(args, timeout=45):
     Windows dws is a .cmd shim; passing a list with shell=False avoids the
     quote-mangling that broke earlier JSON arguments.
     """
-    dws = g.shutil.which("dws") if hasattr(g, "shutil") else None
-    dws = dws or "dws"
-    proc = subprocess.run(
-        [dws] + [str(a) for a in args],
-        capture_output=True, text=True, encoding="utf-8", timeout=timeout,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
-    out = (proc.stdout or "").strip()
-    err = (proc.stderr or "").strip()
-    if proc.returncode != 0:
-        raise RuntimeError(f"dws rc={proc.returncode}: {err[:300] or out[:300]}")
-    try:
-        data = json.loads(out)
-    except Exception:
-        raise RuntimeError(f"bad dws json: {out[:300] or err[:300]}")
-    # Some dws commands report business errors with rc=0.
-    if isinstance(data, dict):
-        code = data.get("errorCode", data.get("errcode", 0))
+    flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    full = [str(a) for a in args]
+    if _dws_direct is not None:
+        qcfg = CFG.get("query") or {}
+        cmd, kw, _ = _dws_direct.build_cmd(
+            full,
+            scope=str(qcfg.get("dws_direct_scope", "read") or "read"),
+            node_override=str(qcfg.get("dws_direct_node", "") or ""),
+            js_override=str(qcfg.get("dws_direct_js", "") or ""),
+            legacy_list=True, legacy_kwargs=flags,
+        )
+    else:
+        dws = g.shutil.which("dws") if hasattr(g, "shutil") else None
+        cmd, kw = [dws or "dws"] + full, flags
+    def _once():
+        proc = subprocess.run(
+            cmd, capture_output=True, text=True, encoding="utf-8", timeout=timeout,
+            **kw
+        )
+        out = (proc.stdout or "").strip()
+        err = (proc.stderr or "").strip()
+        if proc.returncode != 0:
+            raise RuntimeError(f"dws rc={proc.returncode}: {err[:300] or out[:300]}")
         try:
-            code = int(code or 0)
-        except (TypeError, ValueError):
-            code = 0
-        if code not in (0, 200):
-            raise RuntimeError(f"dws business error: {str(data)[:300]}")
-        if data.get("success") is False and not data.get("result"):
-            raise RuntimeError(f"dws not success: {str(data)[:300]}")
-    return data
+            data = json.loads(out)
+        except Exception:
+            raise RuntimeError(f"bad dws json: {out[:300] or err[:300]}")
+        # Some dws commands report business errors with rc=0.
+        if isinstance(data, dict):
+            code = data.get("errorCode", data.get("errcode", 0))
+            try:
+                code = int(code or 0)
+            except (TypeError, ValueError):
+                code = 0
+            if code not in (0, 200):
+                raise RuntimeError(f"dws business error: {str(data)[:300]}")
+            if data.get("success") is False and not data.get("result"):
+                raise RuntimeError(f"dws not success: {str(data)[:300]}")
+        return data
+
+    # Detached workers still see an occasional rc=5 with empty output even on
+    # the direct node entry (scheduler.py has the same observation).  Retry
+    # only that transient class; business errors must surface immediately.
+    last = None
+    for attempt in range(3):
+        try:
+            return _once()
+        except RuntimeError as exc:
+            last = exc
+            if "rc=5" in str(exc) and attempt < 2:
+                _log("WARN", f"dws rc=5 transient (attempt {attempt + 1}/3), retrying")
+                time.sleep(0.8 * (attempt + 1))
+                continue
+            raise
+    raise last
 
 
 def _read_json(path, default):

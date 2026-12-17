@@ -33,6 +33,7 @@
 | `config.json` | 本地真实配置（含密钥，已 gitignore） |
 | `req_scanner.py` | 需求扫描线程：收到聊天通知后立即扫描 `/需求` 队列，委托 WorkBuddy 会话改代码 |
 | `unified_workers.py` | 独立 worker 进程：负反馈巡检器、需求扫描、网页反馈双向同步、代码热重载 |
+| `scheduler.py` | cron 定时任务：按 cron 表达式到点发消息到群/人，作为 worker 线程运行 |
 | `forward_msg.py` | 管理员转发聊天消息到个人或群聊（群聊/私聊通用） |
 | `feedback_web.py` | 网页反馈：本地/公网两种模式，答复列表服务端分页（默认每页 50 条）+ 1-5 分评分 |
 | `feedback_web_publish.py` | 生成脱敏公网站点（人名/公司名/链接替换） |
@@ -69,6 +70,7 @@ python -u unified_workers.py
 - `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=60`（1 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
 - `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。需求写入 `done/failed` 后，worker 的完成通知线程（默认 10 秒检查一次）会自动私聊通知管理员，首次启动只建基线、不补发历史需求。可用 `python req_scanner.py --status` 查看队列状态。
 - `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
+- `unified_workers.scheduler`（默认 `enabled=false`）开启 cron 定时任务：编辑 `scheduler_jobs.json` 定义任务，`scheduler.py` 按 cron 到点发消息；改 jobs 文件自动热加载，改开关需重启 worker。
 - 配置支持热重载，但 `feedback_auto_fix.delay_seconds`、`req_scanner.notify_port` 等 daemon 启动参数在 worker 启动时读取一次，修改后需重启 worker 才生效。
 - `llm_capability_router.enabled`（默认 true）开启 LLM 能力路由：`llm_capability_router.py` 用每个功能的自然语言描述、适用/不适用边界和示例让模型自主选择分支，不再靠补关键词或调正则。路由失败时按 `fallback_to_local`（默认 true）回退 `intent_engine` → 旧 OR 链 → Dify/LLM 分类。`cache_seconds=300` 缓存同一请求，`min_confidence=0` 表示低置信度交给现有门控处理。模型链用 `llm.router_model.model_chain`，未配置时回退 `llm.reference_model.model_chain`。`INTENT_LOG.route_source=llm_capability|fallback` 可核对实际来源。
 - 一句话多个独立问题：LLM 会输出 `intents:[{type,slots,intent_words},...]`，路由器归一化为 `_multi_intents`（按提问顺序，最多 5 条，整体置信度取最弱子意图），`_process_event_impl()` 逐条分发执行，不再只答第一个。同一能力的多个对象（如查张三和李四）仍合并为一个意图并用 `persons` 数组。`INTENT_LOG.multi_intents` 记录子意图类型序列。
@@ -95,6 +97,76 @@ python -u unified_workers.py
 - `intent_context.confidence_threshold_chat`（默认 0.35）：普通聊天单独用更低的置信度门控，Dify 对短句闲聊常给 0.4，直接回答比反问体验更好；执行类意图继续使用 `confidence_threshold`（默认 0.5）。
 - 意图分析提速 P0：`intent_context.context_on_demand=true` 时，只有出现代词、省略或引用才拉群消息并跑指代消解；`dify.classify_timeout_seconds=8`、`classify_slow_seconds=5` 让慢调用也计入熔断；`classify_prompt_mode=compact` 只发请求正文（提示词留在 Dify 应用）；`intent_context.classify_cache_seconds=300` 缓存归一化后的分类结果。`INTENT_LOG.intent_stage_ms` 记录每阶段耗时。
 - 意图分析提速 P1（现作为路由兜底保留）：`llm.reference_model.model_chain` 让指代消解优先走快模型；`intent_engine` 的 `websearch`、`chat`、`query` 预分类规则只在 LLM 路由不可用时使用，避免兜底链路每条都等 Dify。
+
+### cron 定时任务（2026-12-16）
+
+按 cron 表达式到点发消息到指定群/人，作为 `unified_workers` 的一个线程运行，与群聊/私聊解耦。
+
+- **开启**：`config.json` 里 `unified_workers.scheduler.enabled=true`，重启 worker。
+- **定义任务**：编辑 `scheduler_jobs.json`，每项字段：
+  - `id` 唯一标识；`enabled` 是否启用；`cron` 标准 5 段（分 时 日 月 周，如 `0 9 * * 1-5` 工作日 9 点）
+  - `target_kind`：`group` 群 / `person` 人；`target` 群名或姓名（按名称精确/唯一匹配）
+  - `message` 发送内容（markdown）；`at_user_ids` 可选 @ 的人 id 数组
+- **发送方式**：走 dws `chat +messages-send --as user`，按群名/姓名定位，可发任意群或个人。
+- **漏跑策略**：进程重启或错过触发点超过 `grace_seconds`（默认 300s）的任务算漏跑、直接跳过，**不补发**，避免重启后消息轰炸。
+- **热加载**：改 `scheduler_jobs.json` 后自动重载（按文件 mtime），无需重启 worker；改配置开关需重启。
+- **状态**：每个任务上次触发的 cron 网格时间存 `scheduler_state.json`，据此算下次触发，不重复发。
+- **依赖**：`croniter`（`pip install croniter`，已加入环境）。
+- **验证**：`test_scheduler.py` 13 项 ALL PASS（cron 解析、首次锚定、到点触发、网格推进、漏跑跳过、非法表达式）。
+- **对话式创建**（`/定时`）：私聊 owner 与群聊 @机器人（仅管理员）都能用自然语言建任务，无需手改 JSON。
+  - `/定时 每天9点 提醒发日报` → LLM 抽出 cron/内容/目标（群聊默认当前群，私聊需写明），经 `croniter.is_valid()` 校验后原子写入；相同任务自动去重。
+  - `/定时 列表｜删除 <ID>｜下次 <ID>｜帮助` → 管理已有任务。
+  - 时间含糊或未指定目标时拒绝创建、回用法提示；建好自动热加载，无需重启 worker。
+  - 入口：`direct_reply.py` / `group_services.py` 各一个薄 handler，复用 `dreq` 的权限与命令模式；`command_help.py` 已登记 `/定时`。
+  - 验证：`test_schedule_command.py` 27 项 ALL PASS（cron 校验、CRUD、去重、NLP 解析、权限、命令路由）；真实 LLM 三种时间表达解析正确。
+  - **纯口语化建任务**（无 `/定时` 前缀）：群聊里直接说「每天9点提醒大家发日报」，`llm_capability_router.py` 的 `command` 能力转成 `/定时 每天9点提醒大家发日报`，再由 `group_services._handle_nl_command()` 路由到既有 handler；管理员权限与去重照旧。
+  - **防误触**：口语化转出的建任务先回「待确认」预览，回复 `/定时 确认` 才写入，`/定时 取消` 放弃（5 分钟有效）；显式 `/定时 ...` 仍立即创建，行为不变。
+
+示例任务（默认关闭）：
+
+```json
+{ "id": "daily_report", "enabled": true, "cron": "0 9 * * 1-5",
+  "target_kind": "group", "target": "研发群", "message": "早上好，该发日报了～" }
+```
+
+### 定时任务的动态内容生成（2026-12-16 20:10）
+
+把「创建时固化的静态文案」升级为「触发时生成」：job 增加可选 `generator`，`scheduler.py` 的 daemon 到点调用 `content_generator.py` 产出 markdown 文本，再走原来的 `+messages-send --markdown -` 发送。
+
+- **生成器类型**：
+  - 无 `generator` / `type=text`：静态 `message`，行为完全向后兼容。
+  - `type=websearch`：联网检索 + 整理（天气/新闻/行业动态），复用 `bot.websearch_answer()`；可用 `keyword`、`prompt`、`answer_mode`、`extra_rules`。
+  - `type=llm`：调用 LLM 做咨询/总结/文案生成，复用 `bot.llm_request()`；可用 `prompt`、`system`、`max_tokens`、`temperature`。
+  - `type=image`：搜图后拼成 markdown 图片，复用 `bot.search_images()`；`source=generate` 时走 `bot.generate_image()` 文生图。
+  - `type=text2image`：`type=image` + `source=generate` 的别名。
+- **口语化建动态任务**：`/定时 每天9点 整理今天的科技新闻简报`，`PARSE_SYSTEM` 让 LLM 抽出 cron 并把口语需求**优化成清晰 prompt** 写入 `generator`；`message` 退化为一句简短说明。动态任务缺 prompt 会拒绝创建。
+- **隔离与降级**：`content_generator.py` 惰性 import `bot`（只在真正生成时），worker 进程仍与群聊/私聊解耦；生成放在独立线程，`generator_timeout_seconds`（默认 90s）超时即放弃；`generator.fallback` 提供兜底文案，无兜底则跳过本次发送（仍写 state，避免重试风暴）；生成异常只记 WARN，不打断 worker。
+- **去重**：`add_job()` 的 key 从 `(target_kind,target,cron,message)` 扩为再加 `generator` 归一化 JSON，改 prompt 视为新任务。
+- **@ 身份修复（重要）**：`--as user` 下 dws 只接受 `--at-open-dingtalk-ids`，旧 `send_message()` 用 `--at-user-ids`（bot/webhook 专用）会被 dws 直接拒绝、整条任务发送失败。现改为：
+  - 新字段 `at_open_dingtalk_ids`（推荐，直接用通讯录里的 openDingTalkId）
+  - 兼容旧 `at_user_ids`：按**人名**走 `dws contact user search --query` 解析成 openDingTalkId，解析不到只 WARN 并丢弃该项，不再连累整条发送
+  - 新增 `at_all: true` → `--at-all`
+- **配置**：`unified_workers.scheduler.generator_timeout_seconds`（默认 90）；`scheduler_jobs.json` 里新增 `example_news_digest` 示例（默认关闭）。
+- **验证**：`test_scheduler_dynamic.py` 27 项 ALL PASS（生成器分派、归一化/去重、@ flag、legacy 解析、NL 优化提示词、daemon 生成/兜底/跳过）；`test_scheduler.py` 13、`test_schedule_command.py` 27、`test_command_help.py` 全 PASS。
+
+### 定时任务批量创建与联动（2026-12-16 20:35）
+
+一次 `/定时` 可建多条任务，并支持相对延迟与「后一条引用前一条生成内容」。
+
+- **多任务解析**：`PARSE_SYSTEM` 新增 `jobs` 数组；`parse_nl_jobs()` 返回列表，`parse_nl_job()` 保留为单任务兼容包装。每条可带 `offset_minutes`（相对第 1 条 cron 的分钟偏移）与 `follow_ref`（1-based，引用同批次第几条）。
+- **偏移换算**：`shift_cron_minutes()` / `_shift_minute_field()` 只平移分钟段、保留其余 4 段，并用 `croniter.is_valid()` 校验；`*/10 * * * *` +2 → `2-59/10 * * * *`，触发点正好每题后 2 分钟。由 `resolve_batch()` 统一算 cron，不让 LLM 直接写偏移表达式。
+- **批次落库**：`resolve_batch()` 先给每条分配稳定 `id`（`job_<秒>_<序号>`），再解析 `follow_ref` → `generator.follow_job`，并把引用条目的 generator 转成 `followup`。`/定时 确认` 一次批量 `add_job()`，逐条回报创建/去重。
+- **跨任务联动**：daemon 生成成功后 `record_content(jid, text)` 写入 `scheduler_content.json`（按 job id，上限 100 条，超限淘汰最旧）；触发 `followup` 任务前把被引用任务的内容注入 `generator.follow_text`，`content_generator._gen_followup()` 把它拼进 LLM 提示词。`remove_job()` 会同步清理内容。
+- **示例**：`/定时 每隔10分钟发一道十万个为什么，延迟2分钟告诉我们答案` → 两条任务：出题 `*/10 * * * *`（llm 生成器），答案 `2-59/10 * * * *`（followup，引用第 1 条刚生成的问题）。
+- **边界**：仍需管理员、明确时间、确定目标；`follow_ref` 只能引用同批次更早的任务；无引用内容时 followup 报错并走 `fallback`/跳过（仍写 state 防重试风暴）；`scheduler.enabled=true` 后任务才会真正触发。
+- **验证**：`test_scheduler_batch.py` 31 项 ALL PASS（偏移换算与触发点、多任务解析、批次 id/引用、一次确认建多条、内容存储与清理、followup 生成器、daemon 注入与记录）。
+
+### NL command 的 UnboundLocalError 修复 + 艾特解析（2026-12-16 20:40）
+- 现象：`@biu++ 每隔2分钟艾特并调戏一下美女小秘书` 经 command 能力转成 `/定时 ...` 后回「这个问题处理时出错了（UnboundLocalError）」。
+- 根因：`_process_event_impl` 里的嵌套函数 `_dispatch_one` 读取外层闭包变量 `event`；为打 `_nl_command` 标记时写成 `event = dict(event or {})`，赋值让 `event` 变成 `_dispatch_one` 的局部变量，RHS 及后续读取全部触发 `UnboundLocalError: cannot access local variable 'event'`。
+- 修法：改用独立局部变量 `cmd_event = dict(event or {})`，只把 `cmd_event` 传给 handler，`try/finally` 里 `cmd_event.pop("_nl_command", None)`；外层 `event` 保持只读闭包变量、不被污染。
+- 顺带修复口语里的「艾特」：`PARSE_SYSTEM` 新增 `at_names`，`_normalize_job_dict()` 转成 `at_user_ids`（发送时由 `resolve_at_open_ids()` 按人名解析成 openDingTalkId）；规则明确「@某人」时 `target` 仍是群名、不要退化成 `target_kind=person` 私发。真实 LLM 复测已输出 `target=研发群 / at_user_ids=['小秘书'] / generator.llm`。
+- 回归：`test_nl_command_event_scope.py` 8 项（静态检查 `_dispatch_one` 内无 `event` 赋值 + 功能跑完整 `_process_event_impl` 链路无异常、handler 拿到 `_nl_command`、原 event 不被改）；`test_scheduler_batch.py` 33 项含 at_names 两条。
 
 ### 新增一个能力（不写关键词/正则）
 
@@ -188,18 +260,50 @@ python -u unified_workers.py
 改版前真实端到端 `vue技术文档ref的用法` 暴露的问题：来源写成 `[Vue 2 中 ref 的使用指南_CSDN博客](https://blog.csdn.net/)（链接不确定，原文未给出完整 URL）`——**context 里压根没有把 URL 传给 LLM**，模型只能编造首页地址；搜索源（Baidu + Bing）靠 urllib + cookiejar，代理/SSL 抖动时整轮 30s 空结果；结果不排序、正文死取开头 1200 字、4 个网页串行抓取、无结果直接回「换个关键词」。
 
 - **可用性**：新增 `_web_get_html()` 统一「urllib 优先 + curl 兜底」（复用 `web_fetch.curl_fallback`），搜索源与 `fetch_page_text` 同源；`search_web()` 两个引擎用线程池**并发**请求，一轮耗时取较慢者而非相加；结果少于 3 条时补一轮；搜索超时 8s。
-- **结果质量**：`_search_result_score()` 纯本地按「核心词命中（标题加权）+ 官方文档域名 +6 + 百度 `link?url=` 跳转/聚合站 −5 + 摘要长度」排序，不增加任何网络请求。`_search_core_terms()` 抽中英文技术词并过滤「技术文档/怎么用/用法」等口语词。
+- **结果质量**：`_search_result_score()` 纯本地按「核心词命中（标题加权）+ 官方文档域名 +6 + 聚合站/搜索页/广告 −5 + 摘要长度」排序，不增加任何网络请求。`_search_core_terms()` 抽中英文技术词并过滤「技术文档/怎么用/用法」等口语词。
+- **百度跳转先解析再打分（2026-12-16）**：`_SEARCH_JUNK_RE` 去掉 `baidu.com/link?` 减分（用户反馈：跳转链接被扣分不合理，真实目标常是高质量官方文档）。改为 `search_web()` 在排序前用 `_resolve_result_urls()` 并发解析 `link?url=` 为真实 URL（最多 8 条、超时 8s、失败保留原链接），再按 `_canonical_result_url()` 去跟踪参数/尾斜杠规范化去重；这样权威域名 +6 能命中真实域名，来源链接也不会再是百度中转页。开关 `web_search.resolve_baidu_links` / `resolve_max_results` / `resolve_timeout_seconds`。
 - **正文质量**：`ThreadPoolExecutor` 并发抓取前 4 份；`_focus_excerpt()` 优先截包含核心词的窗口（不再死取开头）；`_is_junk_page_text()` 识别百度中转页的混淆 JS（`window.onload=setTimeout` 等）并丢弃，避免污染上下文，此时只靠摘要作答。
 - **回答质量**：context 每条都带 `链接: {真实URL}`；`link_rule` 要求「来源链接必须逐字复制 `链接:` 字段，严禁编造、截断成首页、改写域名或写『链接不确定』」，普通模式与竞彩模式共用。`_is_tech_lookup()` 识别技术文档/API/通用技术问法，给 1600 字正文窗口、500 字输出、示例代码与「查证/推断」区分、1100 tokens；其它场景保持 1200/300 字/700 tokens。菜单/店名防混淆条款压缩成一条通用「名字相近但不是同一对象」约束。
 - **无结果兜底**：`_search_fallback_keyword()` 去掉口语疑问词并去重后二次检索（如 `vue技术文档ref的用法` → `vue ref`），受 `web_search.search_budget_seconds`（默认 35s）总闸门约束，避免网络抖动时越等越久。
 
 - **查证失败兜底**：`websearch_llm_fallback()` 只对 `_is_tech_lookup()` 为真的公开技术问题生效，输出「**技术分析 · 联网查证失败（以下为分析推测，非查证结果）**」，给常见做法/易错点/示意代码/查证方向，严禁输出来源链接或编造版本号；天气、菜单、价格这类必须查证的问题仍回原提示。开关 `web_search.llm_fallback`。
 
-`config.json` / `config.example.json` 新增 `web_search` 段：`quality_rank`、`fetch_workers`、`fetch_sources`、`max_results`、`tech_max_tokens`、`search_budget_seconds`、`llm_fallback`；竞彩模式仍强制至少 8 条结果 / 6 份来源 / 1800 tokens，不被配置削弱。
+`config.json` / `config.example.json` 新增 `web_search` 段：`quality_rank`、`resolve_baidu_links`、`resolve_max_results`、`resolve_timeout_seconds`、`fetch_workers`、`fetch_sources`、`max_results`、`tech_max_tokens`、`search_budget_seconds`、`llm_fallback`；竞彩模式仍强制至少 8 条结果 / 6 份来源 / 1800 tokens，不被配置削弱。
 
 真实端到端对比：改版前 30.3s 且链接编造；改版后 14.7s，来源逐字复制真实链接，回答含 `ref()` 创建/读写、模板自动解包、Vue2 模板 ref 对比、完整示例代码与易错点。
 
-`test_websearch_quality.py` 56 项 ALL PASS：打分排序、curl 兜底、关键词窗口、垃圾正文过滤、context 真实链接、分层预算与提示词、并发抓取、清洗词二次检索与时间闸门、竞彩模式不回退、查证失败兜底。
+`test_websearch_quality.py` 56 项 + `test_websearch_redirect.py` 12 项 ALL PASS：打分排序、curl 兜底、关键词窗口、垃圾正文过滤、context 真实链接、分层预算与提示词、并发抓取、清洗词二次检索与时间闸门、竞彩模式不回退、查证失败兜底、跳转解析后打分、规范化去重、去掉 link? 减分。
+
+### websearch 底层改用 DeepSeek 工具 API（2026-12-17）
+
+百度/Bing 抓取源在生产环境频繁返回空：`bot.search_web('今天 科技新闻 简报')` 0 结果、`websearch_answer()` 43.5s 返回空，定时任务的 `websearch` 生成器因此报「联网检索无结果 / 生成超时」。改为 DeepSeek 官方**网页搜索与抓取**工具 API（面向 Agent/RAG 的原始 JSON 接口，不是对话里的服务端联网工具）：
+
+- `POST https://api.deepseek.com/v1/tools/search`：`query`(1~128 字符)、`count`(1~50)、`ori_question`、`localization`(字符串 IP)、`need_content`；返回 `results[]`，含 `title/url/snippet/summary/content/site_name/date/authority/rerank_score`（`rerank_score ≥ 1.5` 为优质结果）。
+- `POST https://api.deepseek.com/v1/tools/fetch`：`{"url": ...}` → `{"title", "content"}`，正文为 Markdown，服务端代抓可绕过站点反爬。
+- 鉴权与 DeepSeek API 同源 Bearer；**不硬编码密钥**，优先 `deepseek_tools.api_key`，留空回退 `llm.providers.deepseek.api_key`。计费按成功请求 $0.75/1000 次，空结果/失败不计费；服务端联网工具（对话内）不计费但需 `deepseek-flash`。
+
+新增 `deepseek_tools.py` 封装配置热加载、字段映射、参数上限、Bearer、408/429/5xx 有限重试与日志。`bot.py` 保持原函数签名换内核：
+
+- `search_web()` → `_ds_tools.search()` 优先，结果规范化去重后返回；保留 `_source=deepseek` 与 `rerank_score/authority/summary/content`。旧链路原样保留为 `_legacy_search_web()`，仅当 DS 失败/空结果且 `fallback_to_legacy=true` 时回退。
+- `fetch_page_text()` → `_ds_tools.fetch()` 优先，失败/空正文回退 `_legacy_fetch_page_text()`（urllib→curl）。
+- `websearch_answer()`：`need_content=true` 时 8/8 来源直接使用搜索内嵌正文，**不再逐条 Fetch**；抓不到正文时用 `summary`（600~800 字长摘要）补上下文；全部为 DS 结果且 `skip_local_rank=true` 时跳过本地关键词重排，保留服务端语义 rerank。
+- 连带受益：`handle_webpage_summary()`（网页总结）、`content_generator._gen_websearch()`（定时任务动态内容）自动走新链路；`_resolve_search_url()` 百度中转解析在 DS 路径不再需要，仅为旧链路保留。
+
+`config.json` / `config.example.json` 新增 `deepseek_tools` 段：`enabled`、`search_url`、`fetch_url`、`api_key`、`localization`、`need_content`、`timeout_seconds`、`max_retries`、`retry_backoff_seconds`、`fallback_to_legacy`、`skip_local_rank`。改完需重启 group/direct/workers 三个进程。
+
+实测：`search_web` 1.3s 返回 6 条带正文结果，`fetch_page_text` 1.5s 返回 Markdown；端到端 `websearch_answer('今天 科技新闻 简报')` 检索段 2.6s（原 43.5s 空结果），生成含真实来源链接的科技简报。`test_deepseek_tools.py` 37 项 ALL PASS。
+
+### 非组织内联网处理统一走 DeepSeek 服务端工具（2026-12-17）
+
+与上节的原始 Search/Fetch API 并行，新增**服务端联网工具**通道：`llm.web_tools` / 顶层 `llm_web_tools` 配置（`enabled`、`model=deepseek:deepseek-flash`、`tools=[deepseek_web_search, deepseek_read_url]`、`timeout_seconds=75`、`max_tokens=1800`、`webpage_summary`、`websearch_answer`、`citation_limit`）。这些服务端工具本身不计费，只计模型 token。
+
+- `_llm_once(..., web_tools=True, meta_out=None)`：仅 deepseek provider 注入 `tools`（OpenRouter 模型收到会 400）；用独立超时；注入当天日期锚点（模型记忆里的日期常过期）；`message.annotations`（url_citation）转成 `> 来源：[标题](URL)` 追加正文；`server_tool_calls`/`usage.server_tool_use` 写入 `meta_out`。不传官方互斥字段（web_search_options/response_format/logprobs/tool_choice）。`finish_reason=length` 但正文完整且有引用时接受，避免 reasoning 吃预算导致整段丢弃。
+- `llm_request(..., web_tools=..., meta_out=...)` 透传两个参数。
+- 新增 `deepseek_web_answer()`：按 tech/odds/general/webpage 组装系统提示词，一次调用完成「搜索→读链接→生成」，失败自动回退 `search_api` 链路。
+- `websearch_answer()` 默认先走统一入口（本地生活推荐除外），失败回退 `/v1/tools/search + fetch`；`handle_webpage_summary()` 不再做 URL 抽取、`_webpage_result_relevance` 相关性过滤、逐页抓取与 Dify 总结，改为整条消息交给工具（仍保留 `_WEBPAGE_INTERNAL_INTENT_RE` 路由判断，避免「总结张三的聊天画风」被误当网页请求）。
+- 自动受益：`message_query_web_fallback`、`build_person_answer_md` 的联网兜底、引用回复 websearch、定时任务 `content_generator` 都经 `websearch_answer`，无需分别改。
+
+**现有功能体检结论**：`search_images()` 不能替换（官方 Search API 明确「暂不支持图片搜索」，图片搜索只在对话服务端工具里且需用户上传图片）；`describe_image()` 走 vision 模型、Dify/GitLab/Jenkins/ OA 等走内部系统，都不属于 DeepSeek 对外工具 API 的适用范围。可进一步优化的两个候选：`handle_webpage_summary()` 可用对话服务端工具 `deepseek_read_url`、`websearch_answer()` 可用 `deepseek_web_search` + `deepseek_read_url` 在 `deepseek-flash` 上一次完成（服务端工具免费、只计 token），但需改 `_llm_once()` 支持 `tools` 并接管 `annotations`/`server_tool_calls`，会失去当前「逐字复制链接」的强约束与多模型降级，暂留作后续方案。
 
 ### 功能子分支改由意图槽位驱动（两阶段一起做）
 
@@ -268,6 +372,73 @@ python -u unified_workers.py
 2. **逐个成员画像**：每人一段（关键词/依据/角色定位），并追加「• 与群整体对比」一行点出相对群共性的差异；Dify 链路靠 payload 传 `group_vibe`，LLM 链路靠 system，Python 侧还有缺失时的保守兜底行。
 
 开头标注范围「基于最近 N 天本群 M 位活跃成员的真实发言（已排除机器人与发起人）」。指定具体人时保持原来的单人画像不变。`test_group_style_two_layer.py` 11 项 ALL PASS。
+
+### websearch 本地生活/商圈推荐类回答质量（2026-12-16 20:50）
+
+**线上案例**：`@biu++ 深圳市大浪商业中心好玩的地方推荐` 两次（20:14 / 20:29）都回「没有具体好玩去处信息，无法给出可靠推荐」，明显不如同类机器人给出的「后浪新天地 / DA浪玩家运动街区 / 覔书店超级旗舰店 / 夜市夜经济 / 交通」结构化清单。
+
+**根因（确认是 websearch 链路，不是意图识别）**：
+- 意图正确：`type=websearch`、`confidence=0.9`、`route_source=llm_capability`。
+- 长串关键词 `深圳市大浪商业中心 好玩的地方 推荐` 只召回泛城市页：`sz.gov.cn`、`百度百科「深圳市」`、百度图片页、知乎泛内容；商圈别名（后浪新天地）与业态词（覔书店、夜市、打卡）完全没进 query。
+- `_DOC_AUTHORITY_DOMAINS` 含 `gov.cn`（+6 分），反而把无关政府门户顶到前排；日志里 `curl fallback ok url=https://www.sz.gov.cn/` 就占了 3 条。
+- `websearch_answer()` 的 general 分支 prompt 仍是保守型（`只使用搜索结果里真实出现的信息` / `如果搜索结果不足…直说不够`），检索稀疏时模型只能回「没查到」；此前优化过的「结论优先 + 可靠常识补全」风格没有落到这个分支。
+- 无 query 扩展、无本地生活/POI 专用回答模板，字数上限仅 500 字 / 900 tokens。
+
+**改动**：
+- 新增 `_is_local_recommend()` / `_local_place_term()` / `_local_recommend_queries()`：识别「好玩/推荐/打卡/攻略/美食/夜市」类问法，抽地点核心词，生成别名/业态/攻略场景补搜词；技术文档与赛事预测专用分支优先，不被抢走。
+- 新增 `_llm_expand_local_queries()`：用 LLM 把地点扩成 2~3 条含别名与知名业态的检索词（如「大浪商业中心」→「后浪新天地 覔书店 打卡」）；兼容 JSON 数组 / 代码围栏 / 逐行列表，失败或纯英文解释一律降级为空，不当事实引用。
+- `websearch_answer()` 增加 `local_mode`：补搜带 `local_query_budget_seconds` 预算、结果去重并入；`_search_result_score(..., strict_topic=True)` 对与地点核心词零命中的结果 -8 分并抵消 `gov.cn` 权威加分，让 POI 内容上浮；正文摘录 2000 字、来源 8 条。
+- 新增推荐型 system：结论/定位优先，**允许检索结果不足时用可靠常识补全**打卡点、店铺类型、美食与玩法，但须标注「可作为参考/建议现场确认」，不编造价格、营业时间、门牌号；明令禁止「没查到、无法给出可靠推荐」开场白和「来源1是…来源2是…」检索复盘；输出 3~5 个板块的分点清单 + 小贴士，1200 字以内。非 local 分支保守 prompt 保持不变。
+- `web_search` 配置新增 `local_query_expansion` / `local_expansion_max_queries` / `local_query_budget_seconds` / `local_max_tokens`，`config.example.json` 同步。
+
+**二次真实复测发现并修掉的三个边界**：
+- `_LOCAL_RECOMMEND_RE` 先命中「好玩」导致地点核心词残留「地方」（`大浪商业中心 地方`）；长词「好玩的地方」前置，并在噪声词里补 `地方/去处`。
+- 网络抖动时主搜索/补搜全空，旧逻辑 `return None`，82s 后群里没有任何回复。现改为 **local 模式零结果仍出参考推荐**：prompt 追加「本次联网检索没有拿到任何可用结果」，要求基于可靠常识给清单并在开头标注「以下为参考建议，建议现场确认」，不假装查证、不附来源。
+- 零结果时 `picked=[]` 触发 `ThreadPoolExecutor(max_workers=0)` 的 `ValueError`，已保证 `max_workers >= 1`。
+- 补搜条数硬上限 4 条、同时受 `local_query_budget_seconds` 与 `search_budget_seconds` 双重约束，避免单条 `search_web` 超时把请求拖到分钟级。
+
+**验证**：新增 `test_websearch_local_recommend.py` 63 项 ALL PASS（识别、地点抽取、LLM 扩展解析与降级、严格主题打分、补搜进上下文、推荐型 prompt、零结果兜底、非 local 回归）；`test_websearch_quality.py` 旧断言随三分支更新为 56 项 ALL PASS；全量 74 个测试无破坏。
+真实 LLM + 真实联网复测：从「没有具体好玩去处信息，无法给出可靠推荐」变为一份含 **覔书店超级旗舰店 / 洪大厨 / 夜市美食 / 工业风街区 / 地铁阳台山东站 / 小贴士** 的分板块清单，且附 3 条真实来源。网络抖动窗口下耗时约 72s（主搜索与页面抓取的外部超时占大头，补搜已被总预算正确跳过）。
+改完需 `hot_reload.py --restart --only group,direct` 重载，线上进程才会加载新代码。
+
+### 意图上下文韧性：dws rc=5 时回退本地归档（2026-12-17）
+
+`dws chat +chat-messages` 在 detached worker 里间歇性退出 `rc=5`（stderr/stdout 为空），或 20s 超时。这个退出码是**子进程返回码，不是「5 条消息」/引用跨度限制**；实际拉取条数是 `topic_fetch_messages=60`，过滤机器人消息后按主题相关性挑 `recent_messages=10` 条。
+
+- `bot.py` 新增 `_archive_context_rows(max_items)`：只读 `recall_monitor.archive_file`（`message_archive.jsonl`）尾部 `archive_fallback_bytes`（默认 512KB），反向按行扫描，按 `_active_conversation_id()` 过滤同群消息，把 `content → text` / `message_id → id` 映射成与 `list_group_messages()` 相同的 DESC 顺序和字段形状，坏 JSON 行与缺失文件一律跳过、不抛异常。
+- `build_intent_context()` 把 `list_group_messages()` 单独包 try：`dws` 失败时打 WARN，再走归档回退并打 INFO `intent context history from local archive: N rows`，后续照常走 `is_bot_sender` 过滤 + `score_relevance` 主题排序。显式引用消息来自 `event["quoted_message"]`（`get_quoted_plain_text()`），从来不走 dws，因此 rc=5 不会丢引用正文；现在连「更宽的群聊上文」也不会丢。外层装配异常文案改为 `intent context assembly failed` 以便区分。
+- `config.json` / `config.example.json` 的 `intent_context` 新增 `archive_fallback: true`、`archive_fallback_bytes: 524288`；置 false 可回到旧降级行为。
+- `llm_capability_router.py` 修缓存 key：原来 `re.sub(...).lower()[:300]` 会把开头的长 `【引用的消息】` 之后所有内容截断，导致 `【当前请求】` 完全不参与 key —— 同一引用话题下三条不同请求命中同一份缓存路由结果（11:06/11:08/11:09 三条 `words` 完全相同、`classify_ms=0` 即此现象）。现改为 `mode : 当前请求摘要 : sha1(全文)[:16]`，全文含 `context`，并新增 `_current_request_snippet()` 抽出 `【当前请求】` 段做可读前缀；相同文本仍命中缓存，`cache_seconds=0` 仍返回空 key。
+
+**验证**：新增 `test_intent_context_resilience.py`（归档读取/desc 顺序/同群过滤/字段映射/坏行容错/开关关闭/rc=5 下上下文段恢复/长引用下缓存 key 区分/端到端三次路由调用）；全量 **65 个测试文件 0 失败**；已 `hot_reload.py --restart`。
+
+### 只读 dws 查询绕过 .CMD shim 直调（2026-12-17）
+
+`dws.CMD` 是 npm 生成的 shim，末行 `endLocal & goto ... || title %COMSPEC% & "%_prog%" ".../bin/dws.js" %*` 中的 `title` 在无控制台 / `CREATE_NO_WINDOW` 的 detached 服务里会间歇性 rc=5 且吞掉 stdout+stderr。**本环境没有独立的 `dws.exe` CLI 二进制**：包 `bin` 指向 `./bin/dws.js`，由 `node.exe` 执行；`scheduler.py::_dws_cmd` 早就这么绕过 shim。日志里进程名 `dws.exe` 指的是监听器/遥测 worker，不是可调用的 CLI。
+
+- 新增 `dws_direct.py`：`resolve_entry()` 定位 `node.exe + node_modules/dingtalk-workspace-cli/bin/dws.js`（60s 缓存、支持配置覆盖），`is_read_command()` 用**显式只读白名单**识别 `chat +chat-messages` / `contact ...` / `drive +search*` / `calendar +agenda` / `oa approval list-pending|tasks` / `aisearch person` 等，`build_cmd()` 返回 `(cmd, kwargs, used_direct)`，scope 为 `read` / `all` / `off`。直调时不带 `shell=True`、带 `CREATE_NO_WINDOW`。
+- `bot.py run_dws_json()` 改用 `build_cmd()`，把 `query.dws_direct_scope` 默认设为 `read`；仅只读查询绕过 shim，`chat +send` 等写操作保持原 `.CMD` 路径不变。首次命中每个只读子命令打一条 INFO `dws direct entry (bypass .CMD shim) for read query: ...`，便于线上确认。
+- `oa_approval.py` / `org_calendar.py` / `oa_leave.py` 的 `_dws_json()` 同步接入，用 `legacy_list=True` 保证直调不可用时仍回到原来的 `shell=False` list 形式（避免 cmd.exe 吃掉 argv 里的 JSON 引号）；`oa approval approve/reject/create-instance` 等写操作不受影响。
+- **不改** `group_services.py` / `direct_reply.py` / `forward_msg.py` / `group_chat.py` / `companion.py` / `req_scanner.py` 的 `_dws_cmd`：它们承载 `event +listen-im` 事件总线与发送链路，改动会波及共享事件总线稳定性。
+- `config.json` / `config.example.json` 新增 `query.dws_direct_scope`（`read` / `all` / `off`）、`dws_direct_node`、`dws_direct_js` 三个可覆盖项。
+
+**直调不等于根除 rc=5**：线上观察到 detached worker 里即便走 `node.exe + dws.js`，`oa approval list-pending` 仍会偶发 rc=5 且无输出（独立进程里同一命令 3/3 成功、2.3~2.8s），与 `scheduler.py` 对 detached worker 的既有观察一致。因此 `oa_approval._dws_json()` 额外加了「仅对 `rc=5` 瞬时类错误重试最多 3 次、短退避」并打 WARN `dws rc=5 transient (attempt N/3), retrying`，业务错误立即抛出；`bot.run_dws_json()` 原本就有 `retries=2`。线上观察：部分轮询在第 2 次重试后成功，但仍有 3 次全失败的窗口 —— 剩下的是 workers 进程内多 worker 并发 spawn dws 的环境问题（`scheduler.py` 用进程内 `_DWS_LOCK` 串行化缓解），不属于直调改造范围。意图上下文另有本地归档回退兜底，rc=5 不再导致丢上文。
+
+**验证**：实测 `node.exe dws.js chat +chat-messages --max-items 3` rc=0 / 2.79s / 返回 3 条；`run_dws_json` 真实只读调用 3.41s 返回 2 条。新增 `test_dws_direct_read.py`（白名单正反例、入口解析与缓存、三种 scope、`legacy_list`、端到端命令构造、直调失败重试 3 次仍报 rc=5、三个业务模块只读接入、写操作留 shim）；全量 **66 个测试文件 0 失败**；已 `hot_reload.py --restart`。
+
+### 周期任务原生次数上限 max_runs（2026-12-17）
+
+原来「每隔2分钟…只执行2次」只能靠改说法拆成两条 `once=true` 的一次性任务，周期任务本身没有次数概念，LLM 解析出的「只执行2次」会被忽略、变成无限循环任务。现原生支持 `max_runs`。
+
+- **任务模型**：`scheduler_jobs.json` 的周期任务增加可选 `max_runs`（正整数，上限 1000），例如 `{"cron":"*/2 * * * *","target_kind":"person","target":"陈潘","message":"你好","max_runs":2}`。执行计数单独存 `scheduler_runs.json`（`{"jobs":{"<id>":N}}`），跨 worker 重启不丢失；`once=true` 的一次性任务不写该字段。
+- **解析层**：`PARSE_SYSTEM` 新增 `max_runs` 字段与「只执行N次/共发N次/最多N次/N次后停止 → max_runs=N，保留 cron，不要拆成一次性任务、不要把次数写进 message」规则，并给出「每隔2分钟私聊陈潘向他问好，只执行2次」的完整输出示例。`_normalize_job_dict()` 只接受 1~1000 的整数（用 `str(...).isdigit()` 挡住 `0`、`-1`、`1.5`、`True`；注意 Python 里 `0 == False`，不能用 `not in (None,"",False)` 判空），一次性任务自动丢弃冗余上限。
+- **批量联动**：`resolve_batch()` 把批次里出现的第一份 `max_runs` 传播给未显式指定上限的其它条目，让「先出题、延迟2分钟给答案，只执行2次」两条一起停；各自显式指定则以自身为准。
+- **去重**：`add_job()` 的 key 增加第 6 项 `job_max_runs()`，因此「同一 cron + 同一文案」的无限任务与「最多2次」任务互不吞并；创建时清掉复用 id 的陈旧计数。
+- **执行层**：`daemon()` 在 due 判定前查 `run_count(jid)`，达到上限就直接 `disable_job()`（自愈「计数已到但任务仍 enabled」的重启窗口）；真正触发时 `bump_run_count()` 原子落盘并打 `job X run N/M`，达到阈值时把 `disable_after=True` 传给 `_deliver_job()`，发送完成后（与 `once` 同一条路径）关闭任务，并立即从本轮 `jobs_cache` 移除防重复触发。计数按「触发次数」而非「发送成功次数」计，与既有「避免重试风暴」语义一致。
+- **文案**：`/定时 列表` 增加「上限 N 次（剩 M 次）」，`/定时 下次 <ID>` 与创建回执的下次时间带「还剩 M 次」，待确认预览与创建回执带「最多 N 次」；`command_help.py` 的 `/定时` 标题、用法、示例、说明同步更新。
+- **清理**：`remove_job()` 同步清计数；`read_runs()` 对脏值、负值和坏 JSON 容错。
+
+**验证**：新增 `test_scheduler_max_runs.py` 60 项 ALL PASS（提示词规则、合法/非法取值、计数读写与容错、`add_job` 去重与清陈旧计数、剩余次数文案、预览/回执/列表、批次传播、`remove_job`、`_deliver_job` 关闭、daemon 连跑两次后自动停用与第三次不触发、重启自愈、帮助文案）；原有 4 个调度测试全 PASS。
 
 ## 安全
 

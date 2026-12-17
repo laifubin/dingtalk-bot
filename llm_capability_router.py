@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import time
@@ -360,7 +361,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "command",
-        "description": "管理/配置类操作：OA 审批、反馈补丁合并推送回滚、开发需求队列、消息转发、群聊/私聊/陪聊服务开关、请假、未读消息查询。这类操作有严格的固定指令格式，LLM 必须把大白话转成清单里已有的标准指令。",
+        "description": "管理/配置类操作：OA 审批、反馈补丁合并推送回滚、开发需求队列、消息转发、群聊/私聊/陪聊服务开关、请假、未读消息查询、cron 定时任务。这类操作有严格的固定指令格式，LLM 必须把大白话转成清单里已有的标准指令。",
         "when_to_use": [
             "用户要查看或处理 OA 审批待办、同意/驳回某条审批",
             "用户要列出/查看/合并/推送/回滚反馈补丁",
@@ -368,6 +369,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户要把消息转发给某人或某群",
             "用户要开启或关闭代聊、陪聊、私聊自动回复等服务",
             "用户要在私聊里请假，或查询某人的私聊/群聊未读消息",
+            "用户要创建/查看/删除按周期推送的定时任务（每天几点、每周几发什么）",
         ],
         "when_not_to_use": [
             "用户只是查询日程、个人信息、群聊记录、文档或ERP源码——这些有各自独立能力",
@@ -375,13 +377,14 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户要触发 Jenkins 构建或用自然语言提问",
         ],
         "slots": {
-            "command": {"type": "string", "description": "标准指令原文，必须来自【指令清单】中的 command 或 aliases，例如 /审批、/补丁详情 1、/需求 修复登录"},
+            "command": {"type": "string", "description": "标准指令原文，必须来自【指令清单】中的 command 或 aliases，例如 /审批、/补丁详情 1、/需求 修复登录、/定时 每天9点提醒发日报"},
             "command_args": {"type": "string", "description": "指令后面的参数，没有则留空"},
         },
         "examples": [
             "看看有哪些审批要我处理 → /审批",
             "把第1个补丁合并进去 → /合并 1",
             "记个需求：给构建加耗时统计 → /需求 给构建加耗时统计",
+            "每天9点提醒大家发日报 → /定时 每天9点提醒大家发日报",
         ],
         "counterexamples": [
             "明天有什么会议 → calendar（不是 /日程）",
@@ -392,7 +395,12 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "type": "at",
         "description": "让机器人在群里 @ 指定的人，并可同时向对方传达内容。内容由你按语义产出：用户给了原话就原样转达，用户要求夸奖/问候/感谢/提醒/调侃等就由你写出要发的话。",
         "when_to_use": ["用户明确要求机器人 @ 某些人", "用户让机器人艾特某人并传达一句话或做一句话的互动"],
-        "when_not_to_use": ["用户只是向机器人提问", "用户问某人是谁"],
+        "when_not_to_use": [
+            "用户只是向机器人提问", "用户问某人是谁",
+            "用户让机器人自己产出内容（评分/打分/评价/出题/总结/翻译等），"
+            "即使指代消解补全后的句子里出现『给某人…』也不是 @ 人请求",
+            "句子里只有呼叫机器人的 @机器人名，没有任何要求机器人去 @ 别人的动作",
+        ],
         "slots": {
             "at_names": {"type": "array", "items": {"type": "string"}, "description": "要 @ 的人名；没写名字但上下文能确定时也填；要求 @全体/所有人/全员时留空（改用 at_all）"},
             "at_all": {"type": "boolean", "description": "是否要 @ 全体成员：用户明确要求 @全体、所有人、全员、每个人、群里每个人时填 true；只 @ 某几个具体的人时填 false。填 true 时 at_names 留空"},
@@ -451,6 +459,13 @@ class RouteError(RuntimeError):
 
 def _normalise_text(value: Any, limit: int = 240) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()[:limit]
+
+
+def _current_request_snippet(text: Any) -> str:
+    """Readable prefix of the 【当前请求】 block for cache-key debugging."""
+    m = re.search(r"【当前请求】\s*(.*?)(?=\n\n【|$)", str(text or ""), re.S)
+    raw = _normalise_text(m.group(1) if m else text, 120)
+    return re.sub(r"[\s，,。.!！?？、:：;；]+", "", raw).lower()[:120]
 
 
 def _as_int(value: Any, default: int = 0) -> int:
@@ -595,8 +610,14 @@ class CapabilityRouter:
         parts = [mode, re.sub(r"^@\S+\s*", "", text or "")]
         if context and _normalise_text(context) != _normalise_text(text):
             parts.append(context)
-        joined = "\n".join(parts)
-        return re.sub(r"[\s，,。.!！?？、:：;；]+", "", joined).lower()[:300]
+        joined = re.sub(r"[\s，,。.!！?？、:：;；]+", "", "\n".join(parts)).lower()
+        # The classify text starts with a long 【引用的消息】 block.  The old
+        # [:300] truncation dropped 【当前请求】 entirely, so different requests
+        # inside one quoted thread collided on the same cached route result.
+        # Hash the FULL text (context included) and keep a readable request
+        # prefix so distinct requests never share a key and keys stay greppable.
+        digest = hashlib.sha1(joined.encode("utf-8")).hexdigest()[:16]
+        return ":".join((mode, _current_request_snippet(text), digest))
 
     def _parse(self, raw: Any) -> Dict[str, Any]:
         text = str(raw or "").strip()
@@ -711,6 +732,15 @@ class CapabilityRouter:
         if routed_type == "at" and clean.get("at_names"):
             names = {n.lower() for n in self.bot_names}
             clean["at_names"] = [n for n in clean["at_names"] if n.lower() not in names]
+        # 确定性护栏（owner 2026-12-17）：指代消解补全句里出现「给某人…」时，
+        # 模型容易把「@biu++ 请给邹京龙回答的题评分」误判成 at（向某人传达内容）。
+        # 真正的 @ 请求必有明确目标人或 at_all；两者都没有就不该进 at 分支，
+        # 否则执行层会回「没找到要@的人」，把评分/评价类请求变成噪音回复。
+        if (routed_type == "at" and not clean.get("at_all")
+                and not clean.get("at_names")):
+            clean["type"] = "chat"
+            clean["confidence"] = min(clean["confidence"], 0.6)
+            clean.pop("message", None)
         if routed_type in ("personal_info", "style_summary") and clean.get("persons"):
             names = {n.lower() for n in self.bot_names}
             clean["persons"] = [n for n in clean["persons"] if n.lower() not in names]

@@ -23,6 +23,11 @@ import shutil
 import subprocess
 from datetime import datetime, timedelta
 
+try:
+    import dws_direct as _dws_direct
+except Exception:
+    _dws_direct = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(BASE_DIR, "config.json"), encoding="utf-8") as _f:
     CFG = json.load(_f)
@@ -53,12 +58,22 @@ def log(level, msg):
 
 
 def _dws_json(args, timeout=None):
-    dws = shutil.which("dws") or "dws"
+    flags = {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    full = [str(a) for a in args]
+    if _dws_direct is not None:
+        qcfg = CFG.get("query") or {}
+        cmd, kw, _ = _dws_direct.build_cmd(
+            full,
+            scope=str(qcfg.get("dws_direct_scope", "read") or "read"),
+            node_override=str(qcfg.get("dws_direct_node", "") or ""),
+            js_override=str(qcfg.get("dws_direct_js", "") or ""),
+            legacy_list=True, legacy_kwargs=flags,
+        )
+    else:
+        cmd, kw = [shutil.which("dws") or "dws"] + full, flags
     proc = subprocess.run(
-        [dws] + [str(a) for a in args],
-        capture_output=True, text=True, encoding="utf-8",
-        timeout=timeout or TIMEOUT,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        cmd, capture_output=True, text=True, encoding="utf-8",
+        timeout=timeout or TIMEOUT, **kw
     )
     out = (proc.stdout or "").strip()
     err = (proc.stderr or "").strip()

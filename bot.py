@@ -48,6 +48,16 @@ try:
 except Exception:  # 游戏模块缺失时静默关闭游戏入口，不影响主链路
     _game_mode = None
 
+try:
+    import deepseek_tools as _ds_tools
+except Exception:  # 工具 API 封装缺失/损坏时回退原有百度+Bing 检索链路
+    _ds_tools = None
+
+try:
+    import dws_direct as _dws_direct
+except Exception:  # 直调模块缺失时回退 .CMD shim，不影响其它能力
+    _dws_direct = None
+
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 CONFIG_PATH = os.path.join(BASE_DIR, "config.json")
 SEEN_PATH = os.path.join(BASE_DIR, "seen.json")
@@ -221,8 +231,9 @@ def handle_signal(signum, frame):
     log("INFO", f"received signal {signum}, shutting down")
 
 
-signal.signal(signal.SIGTERM, handle_signal)
-signal.signal(signal.SIGINT, handle_signal)
+if threading.current_thread() is threading.main_thread():
+    signal.signal(signal.SIGTERM, handle_signal)
+    signal.signal(signal.SIGINT, handle_signal)
 
 
 # --- dws 子进程卫生 (process hygiene) -------------------------------------
@@ -1310,15 +1321,16 @@ def _baidu_web_results(keyword, count=5):
 
 
 WEB_SEARCH_CFG = CFG.get("web_search") or {}
+WEB_TOOLS_CFG = CFG.get("llm_web_tools") or (CFG.get("llm") or {}).get("web_tools") or {}
 
-# 搜索结果质量：官方文档域名加权、跳转页/聚合站降权。
+# 搜索结果质量：官方文档域名加权、聚合站/搜索页/广告降权；百度跳转先解析再打分。
 _DOC_AUTHORITY_DOMAINS = (
     "vuejs.org", "element-plus.org", "developer.mozilla.org",
     "typescriptlang.org", "nodejs.org", "react.dev", "vitejs.dev",
     "github.com", "npmjs.com", "python.org", "w3.org", "gov.cn",
 )
 _SEARCH_JUNK_RE = re.compile(
-    r"baidu\.com/link\?|zhidao\.baidu\.com|wenku\.baidu\.com|"
+    r"zhidao\.baidu\.com|wenku\.baidu\.com|"
     r"baidu\.com/s\?|douyin\.com|/ad/|advertisement", re.I)
 _SEARCH_STOP_TERMS = {
     "技术文档", "官方文档", "使用文档", "怎么用", "如何使用", "用法", "是什么",
@@ -1341,8 +1353,12 @@ def _search_core_terms(keyword):
     return sorted(terms, key=len, reverse=True)[:12]
 
 
-def _search_result_score(r, terms):
-    """相关性 + 权威性打分；纯本地计算，不增加网络请求。"""
+def _search_result_score(r, terms, strict_topic=False):
+    """相关性 + 权威性打分；纯本地计算，不增加网络请求。
+
+    strict_topic（本地生活推荐场景）：整串关键词召回的泛城市门户/百科/图片页
+    与地点本身无关，要压下去，让补搜回来的 POI 内容上浮。
+    """
     title = str(r.get("title") or "")
     snippet = str(r.get("snippet") or "")
     url = str(r.get("url") or "")
@@ -1353,6 +1369,13 @@ def _search_result_score(r, terms):
         score += 6
     if _SEARCH_JUNK_RE.search(url):
         score -= 5
+    if strict_topic:
+        if not any(t in text for t in terms):
+            score -= 8
+        # 抵消 gov.cn 的权威加分：本地生活场景里政府门户没有权威价值，
+        # 却常把「深圳市」级泛页顶到前排（线上实测 sz.gov.cn 占了 3 条）。
+        if re.search(r"gov\.cn|image\.baidu|baidu\.com/s\?", url, re.I):
+            score -= 6
     if len(snippet) >= 120:
         score += 1
     elif len(snippet) < 30:
@@ -1427,7 +1450,95 @@ def _search_fallback_keyword(keyword, question=""):
     return " ".join(parts[:4])[:60]
 
 
+_SEARCH_TRACK_PARAMS = {
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content",
+    "spm", "from", "share_token", "share_source",
+}
+
+
+def _canonical_result_url(u):
+    """Normalise a result URL for dedupe (drop tracking params / trailing /)."""
+    try:
+        parts = urllib.parse.urlsplit(str(u or ""))
+        q = [(kk, vv) for kk, vv in urllib.parse.parse_qsl(parts.query)
+             if kk.lower() not in _SEARCH_TRACK_PARAMS]
+        return urllib.parse.urlunsplit((
+            parts.scheme.lower(), parts.netloc.lower(), parts.path.rstrip("/"),
+            urllib.parse.urlencode(q), ""))
+    except Exception:
+        return str(u or "")
+
+
+def _resolve_result_urls(results, limit=8, timeout=8):
+    """Resolve Baidu link? redirects to real URLs BEFORE relevance ranking.
+
+    Concurrent, capped, best-effort: a failed resolve keeps the original URL,
+    never blocks the search, and lets the authority-domain bonus hit the real
+    domain instead of the baidu.com redirect host.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    targets = [r for r in results[:limit]
+               if isinstance(r, dict)
+               and "baidu.com/link" in str(r.get("url") or "")][:limit]
+    if not targets:
+        return results
+    with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+        futs = [(pool.submit(_resolve_search_url, r["url"], timeout), r)
+                for r in targets]
+        for fut, r in futs:
+            try:
+                resolved = fut.result(timeout=float(timeout) + 3)
+                if resolved and resolved != r.get("url"):
+                    r["url"] = resolved
+            except Exception as exc:
+                log("WARN", f"resolve result url failed: {type(exc).__name__}")
+    return results
+
+
+
+def _ds_active():
+    """DeepSeek 工具 API 是否可用（开关 + 已配置的 key）。"""
+    try:
+        return bool(_ds_tools and _ds_tools.enabled())
+    except Exception:
+        return False
+
+
+def _ds_cfg():
+    try:
+        return _ds_tools.load_config() if _ds_tools else {}
+    except Exception:
+        return {}
+
+
 def search_web(keyword, count=6):
+    """Web search: DeepSeek 官方工具 API 优先，失败回退百度+Bing。
+
+    owner 2026-12-17：百度/Bing 抓取源频繁返回空（websearch 43.5s 无结果），
+    改为 /v1/tools/search 结构化返回；保留 need_content 正文供上层直接引用。
+    """
+    if _ds_active():
+        try:
+            rows = _ds_tools.search(keyword, count=count)
+            # 规范化去重（DeepSeek 偶有同页不同锚点）；保留服务端 rerank 顺序
+            out, seen = [], set()
+            for r in rows:
+                key = _canonical_result_url(r.get("url"))
+                if key and key not in seen:
+                    seen.add(key)
+                    out.append(r)
+            if out:
+                return out[:count]
+            log("WARN", "deepseek search returned no results, try legacy engines")
+        except Exception as exc:
+            log("WARN", f"deepseek search failed "
+                        f"({type(exc).__name__}: {str(exc)[:120]}), try legacy engines")
+        if not bool(_ds_cfg().get("fallback_to_legacy", True)):
+            return []
+    return _legacy_search_web(keyword, count)
+
+
+def _legacy_search_web(keyword, count=6):
     """Search web merging Baidu-first + Bing results (dedupe by URL).
 
     Both engines occasionally flake (rate limit / layout change); merging
@@ -1458,6 +1569,20 @@ def search_web(keyword, count=6):
     if len(merged) < 3:
         time.sleep(1)
         collect((_baidu_web_results, _bing_web_results))
+    if WEB_SEARCH_CFG.get("resolve_baidu_links", True):
+        _resolve_result_urls(
+            merged,
+            limit=max(1, int(WEB_SEARCH_CFG.get("resolve_max_results", 8) or 8)),
+            timeout=max(2, float(WEB_SEARCH_CFG.get("resolve_timeout_seconds", 8) or 8)),
+        )
+    deduped, seen_keys = [], set()
+    for r in merged:
+        key = _canonical_result_url(r.get("url"))
+        if key and key not in seen_keys:
+            seen_keys.add(key)
+            deduped.append(r)
+    merged = deduped
+
     if WEB_SEARCH_CFG.get("quality_rank", True):
         terms = _search_core_terms(keyword)
         merged.sort(key=lambda r: _search_result_score(r, terms), reverse=True)
@@ -1500,8 +1625,27 @@ def _curl_page_text(url, max_bytes=50000, timeout=12):
 def fetch_page_text(url, max_bytes=50000, max_chars=2000):
     """Fetch a web page and extract readable text (for LLM context).
 
-    urllib first; on block/empty/error fall back to curl (owner 2026-12-05).
+    owner 2026-12-17：优先 DeepSeek /v1/tools/fetch 返回干净 Markdown 正文，
+    被反爬拦截的站点由服务端读取，失败才回退 urllib → curl 旧链路。
     """
+    if _ds_active() and str(url or "").lower().startswith(("http://", "https://")):
+        try:
+            doc = _ds_tools.fetch(url)
+            text = str((doc or {}).get("content") or "").strip()
+            if text:
+                return re.sub(r"\s+", " ", text)[:max_chars]
+            log("WARN", f"deepseek fetch empty content url={str(url)[:80]}, "
+                        f"try legacy fetch")
+        except Exception as exc:
+            log("WARN", f"deepseek fetch failed "
+                        f"({type(exc).__name__}: {str(exc)[:120]}), try legacy fetch")
+        if not bool(_ds_cfg().get("fallback_to_legacy", True)):
+            return ""
+    return _legacy_fetch_page_text(url, max_bytes, max_chars)
+
+
+def _legacy_fetch_page_text(url, max_bytes=50000, max_chars=2000):
+    """Original urllib-first fetch with curl fallback (owner 2026-12-05)."""
     data = b""
     try:
         req = urllib.request.Request(url, headers=_BROWSER_HEADERS)
@@ -1573,6 +1717,199 @@ def _multi_question_search_terms(question, main_keyword="", limit=4):
     return terms
 
 
+# ---------------------------------------------------------------------------
+# owner 2026-12-16：本地生活/商圈/POI 推荐类问题（「深圳市大浪商业中心好玩的地方推荐」）
+# 线上两次实测都走 websearch（conf=0.9），但整串长关键词在百度/Bing 上只召回
+# 泛城市页（sz.gov.cn、百度百科「深圳市」、百度图片页、知乎泛内容），商圈别名
+# （后浪新天地）与业态词（夜市、覔书店、打卡）根本没进 query；叠加保守 prompt
+# 后模型就回「没查到，无法给出可靠推荐」，明显不如直接用模型知识+检索的同类机器人。
+# 这类问题专门做：query 扩展补搜 -> 严格主题打分 -> 推荐型回答策略。
+# 长词放前面：先吃掉「好玩的地方」整段，否则先命中「好玩」会残留「地方」
+# 污染地点核心词（真实复测得到「大浪商业中心 地方」）。
+_LOCAL_RECOMMEND_RE = re.compile(
+    r"(?:好玩的?地方|好玩的?去处|好玩|推荐|打卡|攻略|逛一?逛|景点|美食|好吃|夜市|周边|附近|"
+    r"营业|游玩|必去|值得去|一日游|路线|怎么玩|有什么)", re.I)
+_LOCAL_NOISE_RE = re.compile(
+    r"(?:深圳市|北京市|上海市|广州市|请问|帮我|麻烦|搜一下|查一下|告诉我|"
+    r"好玩的?地方|推荐|有哪些|有什么|地方|去处|一下|的|吗|呢)", re.I)
+
+
+def _is_local_recommend(question, keyword=""):
+    """本地生活/商圈推荐问法；技术/赛事专用分支优先，不被抢走。"""
+    text = f"{question or ''} {keyword or ''}"
+    if not _LOCAL_RECOMMEND_RE.search(text):
+        return False
+    if _is_tech_lookup(question, keyword) or _is_odds_prediction(question, keyword):
+        return False
+    return True
+
+
+def _local_place_term(question, keyword=""):
+    """抽地点核心词：去掉城市前缀、口语疑问与推荐类修饰。"""
+    text = re.sub(r"^@\S+\s*", "", str(question or keyword or "")).strip()
+    text = _LOCAL_RECOMMEND_RE.sub(" ", text)
+    text = _LOCAL_NOISE_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:24]
+
+
+def _local_recommend_queries(question, keyword="", limit=3):
+    """规则补搜词：地点 + 别名/业态/攻略场景，尽量命中 POI 内容。"""
+    place = _local_place_term(question, keyword)
+    if not place:
+        place = re.sub(r"\s+", " ", str(keyword or "").strip())[:24]
+    if not place:
+        return []
+    queries = [
+        f"{place} 打卡 攻略 好玩",
+        f"{place} 有什么店 业态 品牌 夜市",
+        f"{place} 又叫 别名 商圈",
+    ]
+    return queries[:max(1, int(limit))]
+
+
+def _llm_expand_local_queries(question, keyword="", limit=3, llm_fn=None):
+    """用 LLM 补出商圈别名/知名业态词（「大浪商业中心」→「后浪新天地 覔书店」）。
+
+    解析失败/超时一律降级为空，不影响主搜索；结果只作为补搜词，不当事实引用。
+    """
+    if not WEB_SEARCH_CFG.get("local_query_expansion", True):
+        return []
+    fn = llm_fn or llm_request
+    system = (
+        "你是搜索关键词扩展器。用户在问某个商圈/地点有什么好玩的、值得推荐的地方。\n"
+        "请结合你对该地点的常识，给出 2~3 条更可能搜到具体店铺、打卡点、业态介绍的"
+        "中文搜索词，尽量包含：该地点的别名/另一个常用名、内部知名店铺或街区名、"
+        "以及「打卡/攻略/夜市/美食」这类场景词。\n"
+        "硬性要求：只输出一个 JSON 字符串数组，不要解释、不要 markdown 代码块，"
+        "例如 [\"后浪新天地 覔书店 打卡\", \"大浪商业中心 夜市 美食 攻略\"]。"
+        "不确定的专有名词不要硬编，用通用场景词即可。"
+    )
+    try:
+        raw = fn(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": f"用户问题：{question}\n当前检索词：{keyword}"}],
+            max_tokens=300, temperature=0.2,
+            prefer_chain=STRONG_CHAIN or None,
+        )
+    except Exception as exc:
+        log("WARN", f"local query expansion failed: {type(exc).__name__}")
+        return []
+    text = str(raw or "").strip()
+    # 容忍 ```json ... ``` 包裹与逐行列表两种常见输出。
+    text = re.sub(r"^```(?:json)?|```$", "", text, flags=re.I | re.M).strip()
+    queries = []
+    try:
+        parsed = json.loads(text)
+        if isinstance(parsed, list):
+            queries = [str(x).strip() for x in parsed if str(x).strip()]
+    except (ValueError, TypeError):
+        for line in text.splitlines():
+            line = re.sub(r"^\s*(?:[-*\d.、]+)\s*", "", line).strip().strip('\"\'')
+            # 本地生活补搜词一定是中文；英文解释性文字（"not a json..."）
+            # 是模型没按格式输出，不能拿去当 query 浪费检索预算。
+            if 4 <= len(line) <= 60 and re.search(r"[\u4e00-\u9fff]", line):
+                queries.append(line)
+    out, seen = [], set()
+    for q in queries:
+        q = re.sub(r"\s+", " ", q)[:60]
+        if q and q not in seen and q != str(keyword or "").strip():
+            seen.add(q)
+            out.append(q)
+        if len(out) >= max(1, int(limit)):
+            break
+    if out:
+        log("INFO", f"websearch local query expansion: {out}")
+    return out
+
+
+def _web_tools_active():
+    """服务端联网工具是否可用（开关 + DeepSeek provider key）。"""
+    try:
+        cfg = WEB_TOOLS_CFG if isinstance(WEB_TOOLS_CFG, dict) else {}
+        if not cfg.get("enabled", False):
+            return False
+        providers = (CFG.get("llm") or {}).get("providers") or {}
+        return bool((providers.get("deepseek") or {}).get("api_key"))
+    except Exception:
+        return False
+
+
+def deepseek_web_answer(keyword, question, extra_rules="", answer_mode=None,
+                        webpage=False):
+    """非组织内的联网问题统一走 DeepSeek 服务端工具（搜索/读链接）。
+
+    服务端工具由模型自主决定是否搜索、打开哪些页面，调用方不再做
+    URL 抽取、结果相关性过滤、逐页抓取；失败返回 None 交回旧链路。
+    """
+    if not _web_tools_active():
+        return None
+    cfg = WEB_TOOLS_CFG if isinstance(WEB_TOOLS_CFG, dict) else {}
+    model = str(cfg.get("model") or "deepseek:deepseek-flash")
+    meta = {}
+    link_rule = (
+        "- 来源链接必须【逐字复制】工具返回的真实 URL，严禁编造、截断成首页、"
+        "改写成别的域名或写『链接不确定』；没有对应来源就不要写这条\n"
+    )
+    common = (
+        f"你是 {_active_bot_name()} 机器人。你可以使用联网搜索与阅读链接工具，"
+        "请主动查证后再回答；工具没查到就如实说明，绝不编造事实、数字、链接。\n"
+        + link_rule
+        + "输出钉钉 Markdown：先给结论，再用 **小标题** / - 列表分点，"
+          "结尾最多附 3 条来源，格式 `> 来源：[标题](URL)`。\n"
+    )
+    if webpage:
+        system = (
+            common
+            + "用户发来一个网页或网站名。若消息里有链接就用阅读链接工具读取正文；"
+              "没有链接就先搜索定位该网页再阅读。基于真实正文总结："
+              "开头一句话说文章讲什么，再分 3~6 条要点，有明确结论/数据时单独列出。"
+              "正文不足就说内容不足，不要凭常识补细节。控制在 400 字以内。\n"
+        )
+    elif answer_mode == "odds":
+        system = (
+            common
+            + "这是竞彩/体育赛事预测问题。按 ## 赛事与开赛时间 / ## 赔率 / "
+              "## 近期战绩 / ## 伤停与阵容 / ## 预测依据与比分倾向 分节；"
+              "查不到的字段写『未查到』，绝不编造赔率、战绩或伤停；"
+              "给出 1~2 个比分倾向并强调仅供参考、不构成投注建议。\n"
+        )
+    elif answer_mode == "tech":
+        system = (
+            common
+            + "这是技术类问题。给出具体 API/参数/使用步骤与易错点，必要时给简短代码示例；"
+              "区分『查证到的』与『推断的』；控制在 500 字以内（代码另计）。\n"
+        )
+    else:
+        system = (
+            common
+            + "整体控制在 500 字以内；菜单/价格/参数列表用 `- 项目：说明` 呈现；"
+              "名字相近但不是同一对象的结果不要混用；不同来源冲突时分别标注。\n"
+        )
+    system += extra_rules or ""
+    q = re.sub(r"^@\S+\s*", "", str(question or "")).strip() or str(keyword or "").strip()
+    user = f"用户问题：{q}\n检索词：{str(keyword or '').strip()}"
+    try:
+        answer = llm_request(
+            [{"role": "system", "content": system},
+             {"role": "user", "content": user}],
+            max_tokens=int(cfg.get("max_tokens", 1800)),
+            temperature=float(cfg.get("temperature", 0.3)),
+            prefer_chain=[model], web_tools=True, meta_out=meta,
+        )
+    except Exception as exc:
+        log("WARN", f"deepseek web tools failed "
+                    f"({type(exc).__name__}: {str(exc)[:120]}), fall back to search_api")
+        return None
+    answer = (answer or "").strip()
+    tool_use = meta.get("server_tool_use") or {}
+    log("INFO", f"deepseek web tools replied mode={webpage and 'webpage' or answer_mode or 'general'} "
+                f"chars={len(answer)} finish={meta.get('finish')} "
+                f"search={tool_use.get('tool_search')} fetch={tool_use.get('tool_fetch')} "
+                f"citations={len(meta.get('annotations') or [])}")
+    return answer or None
+
+
 def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
     """Search web and use LLM to produce a formatted markdown answer.
 
@@ -1592,11 +1929,22 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
         odds_mode = _is_odds_prediction(question, keyword)
         tech_mode = _is_tech_lookup(question, keyword)
         mode_src = "fallback"
+    local_mode = bool(_is_local_recommend(question, keyword)) and not (odds_mode or tech_mode)
     log("INFO", f"websearch branch answer_mode="
                 f"{answer_mode or ('odds' if odds_mode else 'tech' if tech_mode else 'general')}"
-                f" src={mode_src}")
+                f" src={mode_src} local_recommend={local_mode}")
+    # 非组织内的联网问题统一交给 DeepSeek 服务端工具；失败回退原有
+    # search_api（/v1/tools/search + fetch）链路，保证可用性。
+    wt_cfg = WEB_TOOLS_CFG if isinstance(WEB_TOOLS_CFG, dict) else {}
+    if wt_cfg.get("websearch_answer", True) and not local_mode:
+        unified = deepseek_web_answer(
+            keyword, question, extra_rules=extra_rules,
+            answer_mode=answer_mode or ("odds" if odds_mode else "tech" if tech_mode else None),
+        )
+        if unified:
+            return unified
     want = int(WEB_SEARCH_CFG.get("max_results", 6) or 6)
-    if odds_mode:
+    if odds_mode or local_mode:
         want = max(want, 8)
     t_start = time.time()
     results = search_web(keyword, count=want)
@@ -1629,10 +1977,55 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
                     results.append(r)
                     added += 1
             log("INFO", f"websearch sub-query '{sub[:24]}' +{added} results")
+
+    # 本地生活推荐：LLM/规则扩展出商圈别名与业态词再补搜一轮，把 POI 内容
+    # 拉进上下文；原长串关键词往往只召回「深圳市」级泛页。
+    local_terms = []
+    if local_mode:
+        try:
+            exp_limit = max(1, int(WEB_SEARCH_CFG.get("local_expansion_max_queries", 3) or 3))
+        except (TypeError, ValueError):
+            exp_limit = 3
+        local_terms = _llm_expand_local_queries(question, keyword, limit=exp_limit)
+        for q in _local_recommend_queries(question, keyword, limit=exp_limit):
+            if q not in local_terms:
+                local_terms.append(q)
+        # 补搜条数硬上限：单条 search_web 在源超时时可能耗 20~40s，
+        # 不设限会把整个请求拖到分钟级（线上实测 82s 后无回复）。
+        local_terms = local_terms[:max(1, min(exp_limit + 3, 4))]
+        try:
+            local_budget = float(WEB_SEARCH_CFG.get("local_query_budget_seconds", 12))
+        except (TypeError, ValueError):
+            local_budget = 12.0
+        try:
+            total_budget = float(WEB_SEARCH_CFG.get("search_budget_seconds", 35))
+        except (TypeError, ValueError):
+            total_budget = 35.0
+        l_start = time.time()
+        seen_local = {(r.get("url") or "").strip() for r in results}
+        for q in local_terms:
+            if (time.time() - l_start >= local_budget
+                    or time.time() - t_start >= total_budget):
+                log("INFO", f"websearch local query skipped by budget at '{q[:20]}'")
+                break
+            try:
+                extra = search_web(q, count=max(4, want // 2))
+            except Exception as exc:
+                log("WARN", f"websearch local query failed '{q[:20]}': {type(exc).__name__}")
+                continue
+            added = 0
+            for r in extra:
+                u = (r.get("url") or "").strip()
+                if u and u not in seen_local:
+                    seen_local.add(u)
+                    results.append(r)
+                    added += 1
+            log("INFO", f"websearch local query '{q[:24]}' +{added} results")
     if not results:
         # 主关键词（长串）无结果时，优先用更短的子问词重试：短词在搜索源
         # 抖动/严格匹配时更容易命中，也更贴合用户真正想问的点。
-        retry_terms = list(sub_terms) + [_search_fallback_keyword(keyword, question)]
+        retry_terms = (list(sub_terms) + list(local_terms)
+                       + [_search_fallback_keyword(keyword, question)])
         try:
             budget = float(WEB_SEARCH_CFG.get("search_budget_seconds", 35))
         except (TypeError, ValueError):
@@ -1649,17 +2042,31 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
                 results = []
             if results:
                 break
-    if not results:
+    if not results and not local_mode:
         return None
+    if not results:
+        # 本地推荐类问题即使联网完全失败也要给参考推荐：这类问题的价值在
+        # 「给一份可用清单」，而不是「如实汇报没查到」；模型常识 + 明确边界
+        # 标注比空回复有用得多（线上实测 82s 后 return None 的失败案例）。
+        log("INFO", "websearch local recommend: no results, "
+                    "answering from reliable model knowledge")
     # 补充检索后重新按相关性排序，保证不同子问题的优质来源都有机会进前 N。
-    if WEB_SEARCH_CFG.get("quality_rank", True) and len(results) > want:
+    # DeepSeek 结果已由服务端语义 rerank（rerank_score 综合相关性/权威性/时效），
+    # 本地关键词打分反而会打乱顺序，故默认跳过本地重排。
+    ds_ranked = bool(results) and all(
+        str((r or {}).get("_source") or "") == "deepseek" for r in results)
+    if (WEB_SEARCH_CFG.get("quality_rank", True)
+            and (len(results) > want or local_mode)
+            and not (ds_ranked and _ds_cfg().get("skip_local_rank", True))):
         ranking_terms = _search_core_terms(keyword or question)
-        results.sort(key=lambda r: _search_result_score(r, ranking_terms), reverse=True)
+        results.sort(key=lambda r: _search_result_score(r, ranking_terms,
+                                                       strict_topic=local_mode), reverse=True)
     terms = _search_core_terms(keyword or question)
     source_n = int(WEB_SEARCH_CFG.get("fetch_sources", 4) or 4)
-    if odds_mode:
-        source_n = max(source_n, 6)
-    excerpt_n = 2500 if odds_mode else (1600 if tech_mode else (1800 if sub_terms else 1200))
+    if odds_mode or local_mode:
+        source_n = max(source_n, 8)
+    excerpt_n = (2500 if odds_mode else 1600 if tech_mode
+                 else 2000 if local_mode else (1800 if sub_terms else 1200))
     picked = results[:source_n]
     # 子问题覆盖保障：整串关键词排序容易让某一子问（如常住人口）全军覆没。
     # 每个子问的核心词若在前 source_n 无代表结果，用其余结果里最匹配的一条补位。
@@ -1690,6 +2097,10 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
                 f"excerpt_n={excerpt_n} sub_queries={len(sub_terms)}")
 
     def grab(r):
+        # need_content=true 时搜索结果已带正文，无需再逐条调 Fetch API
+        cached = str((r or {}).get("content") or "").strip()
+        if cached:
+            return cached
         try:
             return fetch_page_text(r["url"], max_chars=excerpt_n * 2)
         except Exception as exc:
@@ -1698,7 +2109,12 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
             return ""
 
     workers = max(1, int(WEB_SEARCH_CFG.get("fetch_workers", 4) or 4))
-    with ThreadPoolExecutor(max_workers=min(workers, len(picked))) as pool:
+    cached_n = sum(1 for r in picked if str((r or {}).get("content") or "").strip())
+    if cached_n:
+        log("INFO", f"websearch use search-embedded content for "
+                    f"{cached_n}/{len(picked)} sources (no extra fetch)")
+    # picked 可能为空（本地推荐联网全空仍要出参考推荐），保证 max_workers >= 1
+    with ThreadPoolExecutor(max_workers=max(1, min(workers, len(picked)))) as pool:
         pages = list(pool.map(grab, picked))
 
     context_parts = []
@@ -1708,6 +2124,11 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
                     f"摘要: {r.get('snippet') or ''}")
         excerpt = ("" if _is_junk_page_text(page_text)
                    else _focus_excerpt(page_text, terms, excerpt_n))
+        if not excerpt and str(r.get("summary") or "").strip():
+            # DeepSeek 的 summary 是给模型读的长摘要（600~800 字），
+            # 抓不到正文时用它补上下文，避免只剩 100~200 字短摘要。
+            excerpt = _focus_excerpt(str(r["summary"]), terms,
+                                     max(300, excerpt_n // 2))
         if excerpt:
             combined += f"\n正文摘录: {excerpt}"
         context_parts.append(combined)
@@ -1770,26 +2191,60 @@ def websearch_answer(keyword, question, extra_rules="", answer_mode=None):
         )
         max_tokens = 1200 if sub_terms else 900
 
-    system = (
-        f"你是 {_active_bot_name()} 机器人，正在根据网上搜索结果回答群里的问题。\n"
-        "请基于搜索结果如实回答，不要编造；如果搜索结果不足以回答核心问题，直说不够并给出建议。\n"
-        "\n"
-        "事实约束（重要）：\n"
-        "- 只使用搜索结果里真实出现的信息，禁止改写名称、地名、数字；不确定就标注『不确定』\n"
-        "- 名字相近但不是同一个对象的结果（如『79号 海宴』≠『79号渔船』）不要混用，"
-        "要么忽略，要么明确说明是另一个对象\n"
-        "- 摘要里出现的具体菜名、价格、数量、参数、版本是搜索页自带的信息，优先引用\n"
-        "- 不同来源说法冲突时分别标注来源，不要硬下结论\n"
-        + link_rule
-        + "\n输出格式要求（钉钉 Markdown 渲染）：\n"
-        "- 先给一段简短结论或直接回答（1-2 句）\n"
-        "- 然后用 `**小标题**` 分点呈现关键信息，每点不超过 2 行\n"
-        "- 如果有菜单/价格/参数/列表类信息，用 `- 项目：说明` 的列表呈现\n"
-        "- 结尾附上最有用的来源标题和链接，格式：`> 来源：[标题](URL)`，最多 3 条\n"
-        + tech_rules
-        + "- 不要输出『根据搜索结果』这类开场白，直接给内容\n"
-        + (extra_rules or "")
-    )
+    if local_mode:
+        # 推荐类问题的核心不是「查证」而是「给出可用的清单」。此前保守 prompt
+        # 让模型在检索稀疏时直接回「没查到，无法给出可靠推荐」，这里改为
+        # 检索确认 + 可靠常识补全双来源，并明确标注边界。
+        system = (
+            f"你是 {_active_bot_name()} 机器人，正在回答群里一个「本地生活/商圈游玩推荐」问题。\n"
+            "目标：直接给一份具体、可用、有细节的推荐清单，而不是评价搜索结果够不够。\n"
+            "\n"
+            "信息使用规则：\n"
+            "- 搜索结果里明确出现的店名、街区、业态、玩法优先采用，作为已确认信息；\n"
+            "- 搜索结果不足或不相关时，允许结合你掌握的可靠常识补全该地点常见的"
+            "打卡点、店铺类型、美食与游玩方式，但这部分要用『可作为参考』『建议现场确认』"
+            "等措辞标注，不要编造精确价格、营业时间、门牌号等硬性事实；\n"
+            "- 名字相近但不是同一个商圈/对象的结果不要混用；不同来源说法冲突时分别标注；\n"
+            "- 绝对不要输出『搜索结果里没有…无法给出可靠推荐』『直说不够』这类开场白，"
+            "也不要罗列『来源1是…来源2是…』的检索过程复盘；\n"
+            "\n"
+            "输出格式（钉钉 Markdown，第一行就直接给内容）：\n"
+            "- 开头一句总体定位：这是什么地方、适合谁去、什么时候去最好\n"
+            "- 用 `##` 或 **小标题** 分成 3~5 个板块（如 必打卡 / 美食夜市 / 购物 / 交通 / 小贴士）\n"
+            "- 每板块用 `- 项目：一句具体说明` 列 2~5 条，适当用 emoji 点缀但不要堆砌\n"
+            "- 结尾给一句实用小贴士，或一句可选追问（如是否要按亲子/约会/美食细化）\n"
+            "- 整体控制在 1200 字以内，信息密度优先，不写套话\n"
+            + link_rule
+            + "- 结尾最多附 3 条最有用的来源，格式 `> 来源：[标题](URL)`；"
+              "若本次搜索结果确实与问题无关，可以不附来源，但正文仍要给参考推荐\n"
+            + ("" if results else
+               "- 【本次联网检索没有拿到任何可用结果】请完全基于可靠常识给出参考推荐，"
+               "在开头明确写『以下为参考建议，建议现场确认』，不要假装已查证过，"
+               "也不要附来源链接\n")
+            + (extra_rules or "")
+        )
+        max_tokens = int(WEB_SEARCH_CFG.get("local_max_tokens", 2200) or 2200)
+    else:
+        system = (
+            f"你是 {_active_bot_name()} 机器人，正在根据网上搜索结果回答群里的问题。\n"
+            "请基于搜索结果如实回答，不要编造；如果搜索结果不足以回答核心问题，直说不够并给出建议。\n"
+            "\n"
+            "事实约束（重要）：\n"
+            "- 只使用搜索结果里真实出现的信息，禁止改写名称、地名、数字；不确定就标注『不确定』\n"
+            "- 名字相近但不是同一个对象的结果（如『79号 海宴』≠『79号渔船』）不要混用，"
+            "要么忽略，要么明确说明是另一个对象\n"
+            "- 摘要里出现的具体菜名、价格、数量、参数、版本是搜索页自带的信息，优先引用\n"
+            "- 不同来源说法冲突时分别标注来源，不要硬下结论\n"
+            + link_rule
+            + "\n输出格式要求（钉钉 Markdown 渲染）：\n"
+            "- 先给一段简短结论或直接回答（1-2 句）\n"
+            "- 然后用 `**小标题**` 分点呈现关键信息，每点不超过 2 行\n"
+            "- 如果有菜单/价格/参数/列表类信息，用 `- 项目：说明` 的列表呈现\n"
+            "- 结尾附上最有用的来源标题和链接，格式：`> 来源：[标题](URL)`，最多 3 条\n"
+            + tech_rules
+            + "- 不要输出『根据搜索结果』这类开场白，直接给内容\n"
+            + (extra_rules or "")
+        )
     answer = llm_request(
         [
             {"role": "system", "content": system},
@@ -3372,7 +3827,7 @@ def _webpage_result_relevance(query, result):
     return sum(1 for t in toks if t in text) / len(toks)
 
 
-def _resolve_search_url(url):
+def _resolve_search_url(url, timeout=10):
     """Resolve Baidu redirect links to the real target URL."""
     u = str(url or "")
     if "baidu.com/link" not in u:
@@ -3380,8 +3835,9 @@ def _resolve_search_url(url):
     try:
         proc = subprocess.run(
             ["curl", "-L", "-sS", "-o", os.devnull, "-w", "%{url_effective}",
-             "--max-time", "10", "-A", _BROWSER_UA, u],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=15,
+             "--max-time", str(int(timeout)), "-A", _BROWSER_UA, u],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=int(timeout) + 5,
         )
         final = proc.stdout.decode("utf-8", "ignore").strip()
         if final.startswith("http") and "baidu.com/link" not in final:
@@ -3411,6 +3867,28 @@ def _webpage_query_from_text(text):
 def handle_webpage_summary(event, content, at_ids, sender, msg_id=""):
     """处理『@bot-a + URL / 网站名』的网页总结请求。返回 True 表示已回复。"""
     mention = at_mention(at_ids[0] if at_ids else None, sender)
+    # owner 2026-12-17：非组织内的联网处理统一交给 DeepSeek 服务端工具。
+    # URL 抽取 / 相关性过滤 / 逐页抓取都由模型调用工具完成，Python 侧只做
+    # 「是否网页请求」的路由判断（内部能力语义仍交回能力路由）。
+    wt_cfg = WEB_TOOLS_CFG if isinstance(WEB_TOOLS_CFG, dict) else {}
+    if wt_cfg.get("webpage_summary", True) and _web_tools_active():
+        urls_hint = _extract_urls(content)
+        query_hint = _webpage_query_from_text(content)
+        if urls_hint or query_hint:
+            question = re.sub(r"^@\S+\s*", "", str(content or "")).strip()
+            answer = deepseek_web_answer(
+                query_hint or (urls_hint[0] if urls_hint else ""),
+                question, webpage=True)
+            if answer:
+                send_webhook(f"{mention} {answer}", at_user_ids=at_ids)
+                _qa_log_append(
+                    f"{question} {urls_hint[0] if urls_hint else ''}",
+                    answer, "webpage_summary")
+                log("INFO", f"webpage summary by=deepseek_web_tools msg={msg_id} "
+                            f"chars={len(answer)}")
+                return True
+            log("WARN", f"webpage summary web tools failed msg={msg_id}, "
+                        f"fall back to search_api")
     urls = _extract_urls(content)
     searched = False
     if not urls:
@@ -4051,15 +4529,63 @@ def _llm_endpoint(model):
     return CFG["llm"]["url"], CFG["llm"]["api_key"], name, "default"
 
 
-def _llm_once(model, messages, max_tokens, temperature):
-    """Single LLM call with one model; raises on any failure or empty content."""
-    url, api_key, upstream_model, _provider = _llm_endpoint(model)
+def _llm_web_citations(annotations, limit=3):
+    """Turn DeepSeek url_citation annotations into DingTalk markdown source lines."""
+    lines, seen = [], set()
+    for a in (annotations or []):
+        try:
+            c = (a or {}).get("url_citation") or {}
+            u = str(c.get("url") or "").strip()
+            t = str(c.get("title") or "").strip() or u
+            if not u or u in seen:
+                continue
+            seen.add(u)
+            lines.append(f"> 来源：[{t}]({u})")
+            if len(lines) >= max(1, int(limit)):
+                break
+        except Exception:
+            continue
+    return "\n".join(lines)
+
+
+def _llm_once(model, messages, max_tokens, temperature, web_tools=None, meta_out=None):
+    """Single LLM call with one model; raises on any failure or empty content.
+
+    web_tools=True 时按 llm.web_tools 配置注入 DeepSeek 服务端联网工具：
+    - 只给 deepseek provider 加 tools，避免 OpenRouter 模型收到未知工具报 400
+    - 用独立超时（默认 75s）、注入当天日期锚点（模型记忆里的日期常过期）
+    - message.annotations（url_citation）转成 `> 来源：[标题](URL)` 追加到正文
+    - server_tool_calls / annotations / usage 写入 meta_out 供调用方记录
+    """
+    url, api_key, upstream_model, provider = _llm_endpoint(model)
+    use_web_tools = bool(web_tools) and str(provider).lower() == "deepseek"
+    wt_cfg = WEB_TOOLS_CFG if isinstance(WEB_TOOLS_CFG, dict) else {}
+    payload_messages = list(messages or [])
+    if use_web_tools:
+        try:
+            max_tokens = int(wt_cfg.get("max_tokens", max_tokens) or max_tokens)
+            temperature = float(wt_cfg.get("temperature", temperature))
+        except (TypeError, ValueError):
+            pass
+        # 日期锚点：用新的 dict，不改调用方传入的 messages
+        if payload_messages and isinstance(payload_messages[0], dict):
+            first = dict(payload_messages[0])
+            first["content"] = (
+                str(first.get("content") or "")
+                + f"\n当前日期：{datetime.now().strftime('%Y-%m-%d')}（回答中的『今天/现在』以此为基准）")
+            payload_messages[0] = first
     payload = {
         "model": upstream_model,
-        "messages": messages,
+        "messages": payload_messages,
         "max_tokens": max_tokens,
         "temperature": temperature,
     }
+    if use_web_tools:
+        tool_names = wt_cfg.get("tools") or ["deepseek_web_search", "deepseek_read_url"]
+        payload["tools"] = [{"type": str(t).strip()} for t in tool_names
+                            if str(t).strip()]
+        # 官方限制：这些工具不能配 web_search_options / response_format / logprobs /
+        # tool_choice，且 tool_choice:required 按 auto 处理 —— 这里一律不传这些字段。
     req = urllib.request.Request(
         url,
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -4068,7 +4594,8 @@ def _llm_once(model, messages, max_tokens, temperature):
             "Authorization": "Bearer " + api_key,
         },
     )
-    timeout = CFG["llm"].get("request_timeout_seconds", 25)
+    timeout = (float(wt_cfg.get("timeout_seconds", 75)) if use_web_tools
+               else CFG["llm"].get("request_timeout_seconds", 25))
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         data = json.loads(resp.read().decode("utf-8"))
     actual = data.get("model")
@@ -4077,24 +4604,48 @@ def _llm_once(model, messages, max_tokens, temperature):
     choice = data["choices"][0]
     finish = str(choice.get("finish_reason") or "").strip().lower()
     usage = _llm_usage_note(data)
+    raw_message = choice.get("message") or {}
+    annotations = raw_message.get("annotations") or []
+    tool_calls = raw_message.get("server_tool_calls") or []
     # 只有异常预算/思考开销才打日志，正常回答不打，避免刷屏。
-    if finish != "stop" or usage.get("reasoning"):
+    if finish != "stop" or usage.get("reasoning") or tool_calls:
         log("INFO", f"llm usage model={model} finish={finish or 'unknown'} "
                     f"completion={usage.get('completion')} "
-                    f"reasoning={usage.get('reasoning')} max_tokens={max_tokens}")
-    message = choice["message"]
+                    f"reasoning={usage.get('reasoning')} max_tokens={max_tokens} "
+                    f"tools={len(tool_calls)} ann={len(annotations)}")
+    if isinstance(meta_out, dict):
+        meta_out.update({
+            "provider": provider, "model": model, "upstream_model": actual or upstream_model,
+            "finish": finish, "usage": usage, "annotations": annotations,
+            "server_tool_calls": tool_calls,
+            "server_tool_use": (data.get("usage") or {}).get("server_tool_use") or {},
+        })
+    message = raw_message
     # 预算耗尽时 content 可能是半句话（如「...别混在一起答。\n\n你具体」）。
     # 必须丢弃并降级到下一个模型，不能把半句当成正常回答发出去。
     if finish == "length":
-        raise LLMOutputTruncated(
-            f"finish_reason=length (completion={usage.get('completion')}, "
-            f"reasoning={usage.get('reasoning')}, max_tokens={max_tokens})")
+        # 联网工具下 reasoning 会吃掉大量 completion 预算（实测 max_tokens=300
+        # 时 finish=length 但正文 515 字且带 7 条引用）。若正文完整且有来源，
+        # 视为可用回答，不再整段丢弃；否则仍按截断处理交上层降级。
+        content_now = str(message.get("content") or "").strip()
+        complete = bool(content_now) and not _ANSWER_TRUNCATED_TAIL_RE.search(content_now)
+        if not (use_web_tools and complete and annotations):
+            raise LLMOutputTruncated(
+                f"finish_reason=length (completion={usage.get('completion')}, "
+                f"reasoning={usage.get('reasoning')}, max_tokens={max_tokens})")
+        log("WARN", "llm web tools answer hit length but has complete content "
+                    "and citations, accepting")
     content = message.get("content")
     if not content:
         raise RuntimeError(f"empty content (reasoning_len={len(message.get('reasoning') or '')})")
     cleaned = _strip_think_blocks(content)
     if not cleaned:
         raise RuntimeError("reasoning leak or unclosed think block")
+    if use_web_tools and annotations:
+        sources = _llm_web_citations(
+            annotations, wt_cfg.get("citation_limit", 3))
+        if sources and sources not in cleaned:
+            cleaned = cleaned.rstrip() + "\n\n" + sources
     return cleaned
 
 
@@ -4177,7 +4728,8 @@ def _chat_answer_retry(original_answer, messages, question_sender):
     return original_answer
 
 
-def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
+def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None,
+                web_tools=False, meta_out=None):
     """LLM call with model failover.  (docstring as above)"""    """LLM call with model failover.
 
     Walks llm.model_chain in config.json order: :free models first, paid
@@ -4213,7 +4765,12 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
             continue
         attempted = True
         try:
-            answer = _llm_once(model, messages, max_tokens, temperature)
+            llm_kwargs = {}
+            if web_tools:
+                llm_kwargs["web_tools"] = True
+            if meta_out is not None:
+                llm_kwargs["meta_out"] = meta_out
+            answer = _llm_once(model, messages, max_tokens, temperature, **llm_kwargs)
             failed_until.pop(model, None)
             failed_counts.pop(model, None)
             if answer and model != llm.get("_last_ok"):
@@ -4242,7 +4799,7 @@ def llm_request(messages, max_tokens=None, temperature=None, prefer_chain=None):
         log("WARN", f"all llm models cooling down, forcing fallback {fallback}")
         failed_until.pop(fallback, None)
         try:
-            answer = _llm_once(fallback, messages, max_tokens, temperature)
+            answer = _llm_once(fallback, messages, max_tokens, temperature, **llm_kwargs)
             if answer and answer.strip():
                 failed_until.pop(fallback, None)
                 failed_counts.pop(fallback, None)
@@ -4666,6 +5223,61 @@ def score_relevance(msg, current_text, quoted_text="", now_ts=None, sender=""):
     return score
 
 
+def _archive_context_rows(max_items=60):
+    """Recent group rows from the local message archive (no dws CLI).
+
+    `dws chat +chat-messages` intermittently exits rc=5 (or times out) in the
+    detached worker.  direct_reply.archive_message() already appends EVERY
+    received event to `recall_monitor.archive_file`, so the last few hundred KB
+    of that jsonl can supply the same recent-group context without any CLI call.
+    Returns the same DESC order / field shape as list_group_messages().
+
+    Read-only and never raises: caller keeps classifying with the quote alone.
+    """
+    cfg = CFG.get("recall_monitor") or {}
+    path = os.path.join(
+        BASE_DIR, cfg.get("archive_file") or "message_archive.jsonl"
+    )
+    cid = str(_active_conversation_id() or "").strip()
+    if not cid:
+        return []
+    cap = max(1, int(max_items or 60))
+    tail = max(65536, int(INTENT_CTX.get("archive_fallback_bytes", 524288) or 524288))
+    try:
+        size = os.path.getsize(path)
+        with open(path, "rb") as f:
+            if size > tail:
+                f.seek(size - tail)
+                f.readline()          # drop the possibly partial first line
+            lines = f.readlines()
+    except OSError:
+        return []
+    rows = []
+    for line in reversed(lines):
+        if len(rows) >= cap:
+            break
+        try:
+            row = json.loads(line.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(row, dict):
+            continue
+        if str(row.get("conversation_id") or "").strip() != cid:
+            continue
+        text = str(row.get("content") or "").strip()
+        if not text:
+            continue
+        rows.append({
+            "id": row.get("message_id") or "",
+            "sender": row.get("sender") or "",
+            "sender_open_dingtalk_id": row.get("sender_open_dingtalk_id") or "",
+            "text": text,
+            "time": row.get("time") or "",
+            "ts": row.get("ts") or 0,
+        })
+    return rows
+
+
 def build_intent_context(event, content):
     """Assemble recent group chat + quoted message for intent classification.
 
@@ -4693,7 +5305,18 @@ def build_intent_context(event, content):
         fetch_n = max(limit * 4, int(INTENT_CTX.get("topic_fetch_messages", 60)))
         if not INTENT_CTX.get("topic_threading", True):
             fetch_n = limit * 4 if INTENT_CTX.get("exclude_bot_messages", True) else limit
-        rows = list_group_messages(max_items=fetch_n, timeout=timeout)
+        try:
+            rows = list_group_messages(max_items=fetch_n, timeout=timeout)
+        except Exception as exc:
+            log("WARN", f"intent context history read failed: {type(exc).__name__}: {exc}")
+            rows = []
+            if INTENT_CTX.get("archive_fallback", True):
+                rows = _archive_context_rows(max_items=fetch_n)
+                if rows:
+                    log("INFO", f"intent context history from local archive: "
+                                f"{len(rows)} rows")
+                else:
+                    log("WARN", "intent context archive fallback returned no rows")
         now_ts = time.time()
         candidates = []
         prev_sender = ""
@@ -4737,7 +5360,7 @@ def build_intent_context(event, content):
             parts.append(f"【群聊{label} {len(lines)} 条发言（按时间正序，已排除机器人）】\n"
                          + "\n".join(lines))
     except Exception as exc:
-        log("WARN", f"intent context history read failed: {type(exc).__name__}: {exc}")
+        log("WARN", f"intent context assembly failed: {type(exc).__name__}: {exc}")
 
     current = "【当前请求】\n" + str(content or "")
     parts.append(current)
@@ -4854,7 +5477,9 @@ def resolve_references(context_text):
         "不要写成真人姓名，也不要当成提问人的私人助理\n"
         "- 补全后的句子必须能脱离上下文独立理解\n"
         "- 没有指代或省略时 resolved 原样返回当前请求，mappings 为空数组\n"
-        "- 不要改变请求的动作类型（查/发/画/构建等）"
+        "- 不要改变请求的动作类型（查/发/画/构建等）\n"
+        "- 补全『评分/打分/评价』这类让机器人产出内容的动作时，用「对…进行评分」，"
+        "不要写成「给某人…」——后者会被能力路由误读成『让机器人 @ 某人传达内容』"
     )
     try:
         raw = reference_llm(
@@ -5047,8 +5672,12 @@ def analyse_intent_for_mode(event, content, msg_id="", low_conf_ask=False,
             _stage["resolve_ms"] = (time.time() - t1) * 1000
             if ref_mappings:
                 log("INFO", f"references resolved msg={msg_id}: {ref_mappings}")
-                text += ("\n\n【指代消解结果】\n" + "；".join(ref_mappings)
-                         + "\n【消解后的完整请求】\n" + resolved_text)
+                # 消解结果只用于补全指代，不是新的动作指令；必须显式标注，
+                # 否则能力路由会拿「请给某人…评分」这类改写句当成 @ 人请求。
+                text += ("\n\n【指代消解结果·仅供补全指代，不改变当前请求的动作】\n"
+                         + "；".join(ref_mappings)
+                         + "\n【消解后的完整请求·当前请求的同一动作，不是新指令】\n"
+                         + resolved_text)
             _ctx_cache["text"] = text
         return _ctx_cache["text"]
 
@@ -5553,7 +6182,14 @@ def extract_at_names(content, intent=None):
         names = [str(x).strip() for x in intent["at_names"] if str(x).strip()]
     if not names:
         # Fallback: @名字, then strip leading verbs and split on connectors.
-        for m in re.finditer(r"@([一-龥A-Za-z0-9_\-]{1,12})", content or ""):
+        # 先剥掉机器人自己的 mention token（如 @biu++），否则正则字符集不含
+        # '+/' 时会把 @biu++ 截成 'biu'，再去通讯录查一个不存在的人。
+        text = str(content or "")
+        for tok in sorted(_all_mention_tokens(), key=len, reverse=True):
+            if tok:
+                text = re.sub(r"@" + re.escape(tok.lstrip("@")),
+                              " ", text, flags=re.I)
+        for m in re.finditer(r"@([一-龥A-Za-z0-9_\-]{1,12})", text):
             token = m.group(1).strip()
             token = re.sub(r"^(一下|帮忙|帮我|请|麻烦|去|给)+", "", token)
             for part in re.split(r"(?:和|与|、|及|,|，|跟)", token):
@@ -5877,6 +6513,18 @@ def _dws_cache_put(key, status, payload, ttl):
                 _DWS_CACHE.pop(k, None)
 
 
+_DWS_DIRECT_LOGGED = set()
+
+
+def _log_dws_direct_once(args):
+    """One INFO line per read subcommand so bot.log shows the bypass is live."""
+    key = " ".join(str(a) for a in list(args)[:2])
+    if key in _DWS_DIRECT_LOGGED:
+        return
+    _DWS_DIRECT_LOGGED.add(key)
+    log("INFO", f"dws direct entry (bypass .CMD shim) for read query: {key}")
+
+
 def run_dws_json(args, stdin_text=None, timeout=None, retries=2):
     """Run a dws command and return parsed JSON stdout.
 
@@ -5885,15 +6533,26 @@ def run_dws_json(args, stdin_text=None, timeout=None, retries=2):
     spawn failures before giving up. Read-only queries are served from a short
     TTL cache and circuit-broken on failure to avoid retry storms.
     """
-    dws = shutil.which("dws") or "dws"
-    cmd = [dws] + args + ["--format", "json"]
-    kwargs = {}
-    if os.name == "nt" and dws.lower().endswith(".cmd"):
-        kwargs["shell"] = True
-        cmd = " ".join(f'"{c}"' for c in cmd)
+    qcfg = CFG.get("query") or {}
+    full = list(args) + ["--format", "json"]
+    if _dws_direct is not None:
+        cmd, kwargs, used_direct = _dws_direct.build_cmd(
+            full,
+            scope=str(qcfg.get("dws_direct_scope", "read") or "read"),
+            node_override=str(qcfg.get("dws_direct_node", "") or ""),
+            js_override=str(qcfg.get("dws_direct_js", "") or ""),
+        )
+        if used_direct:
+            _log_dws_direct_once(args)
+    else:
+        dws = shutil.which("dws") or "dws"
+        cmd = [dws] + full
+        kwargs = {}
+        if os.name == "nt" and dws.lower().endswith(".cmd"):
+            kwargs["shell"] = True
+            cmd = " ".join(f'"{c}"' for c in cmd)
 
     # 缓存/熔断只对只读查询生效
-    qcfg = CFG.get("query") or {}
     args_head = " ".join(str(a) for a in list(args)[:2]) if args else ""
     cacheable = bool(_DWS_CACHE_READ_RE.match(args_head))
     cache_key = _dws_cache_key(args, stdin_text) if cacheable else None
@@ -11621,7 +12280,8 @@ def _maybe_reload_config_impl():
     global VIDEO, SEND, SEND_MODE, BOT_ROBOT_CODE, SEND_TIMEOUT
     global RECALL_KEYS_PATH, RECALL_KEYS_CAP, FALLBACK_TO_WEBHOOK
     global REPLY_SPLIT_CHARS, REPLY_SPLIT_MAX_PARTS, REPLY_SPLIT_GAP
-    global PERSONAL_INFO, RECALL_CFG, WEB_FETCH_CFG, VISION_CFG
+    global PERSONAL_INFO, RECALL_CFG, WEB_FETCH_CFG, WEB_SEARCH_CFG, WEB_TOOLS_CFG
+    global VISION_CFG
     global SELF_MEMORY_CFG, SELF_MEMORY_PATH, SELF_MEMORY_MAX, SELF_MEMORY_TOP_K
     global INTENT_CTX, CAPABILITY_ROUTER_CFG, _CAPABILITY_ROUTER
     global COMPANION, COMPANION_ENABLE_CMD, COMPANION_DISABLE_CMD
@@ -11657,6 +12317,8 @@ def _maybe_reload_config_impl():
     PERSONAL_INFO = CFG.get("personal_info") or {}
     RECALL_CFG = CFG.get("recall") or {}
     WEB_FETCH_CFG = CFG.get("web_fetch") or {}
+    WEB_SEARCH_CFG = CFG.get("web_search") or {}
+    WEB_TOOLS_CFG = CFG.get("llm_web_tools") or (CFG.get("llm") or {}).get("web_tools") or {}
     VISION_CFG = CFG.get("vision") or {}
     SELF_MEMORY_CFG = CFG.get("self_memory") or {}
     SELF_MEMORY_PATH = os.path.join(
@@ -12080,13 +12742,18 @@ def _process_event_impl(event, seen):
                     full_cmd = (cmd_text + (" " + args if args else "")).strip()
                     log("INFO", f"nl command converted msg={msg_id}: "
                                 f"{str(content or '')[:60]} -> {full_cmd[:80]}")
-                    for _handler in list(_COMMAND_HANDLERS):
-                        try:
-                            if _handler(event, full_cmd):
-                                return
-                        except Exception as exc:
-                            log("WARN", f"nl command handler failed msg={msg_id}: "
-                                        f"{type(exc).__name__}: {str(exc)[:120]}")
+                    cmd_event = dict(event or {})
+                    cmd_event["_nl_command"] = True
+                    try:
+                        for _handler in list(_COMMAND_HANDLERS):
+                            try:
+                                if _handler(cmd_event, full_cmd):
+                                    return
+                            except Exception as exc:
+                                log("WARN", f"nl command handler failed msg={msg_id}: "
+                                            f"{type(exc).__name__}: {str(exc)[:120]}")
+                    finally:
+                        cmd_event.pop("_nl_command", None)
                     # 没有 handler 认领：不伪装成普通聊天，直接回复未开放提示。
                     mention = at_mention(requester_at_ids[0] if requester_at_ids else None, sender)
                     send_webhook(
@@ -12330,6 +12997,17 @@ def _process_event_impl(event, seen):
                     log("INFO", f"@all broadcast for {sender} msg={msg_id} llm={ok}")
                     return
                 names = extract_at_names(content, intent)
+                if not names:
+                    # 没有任何真实 @ 目标：多半是指代消解补全句被能力路由
+                    # 误判成 at（如「请给某人回答的题评分」）。此时别回
+                    # 「没找到要@的人」这条噪音，交给通用回答链路处理。
+                    log("WARN", f"at branch with no target msg={msg_id}, "
+                                f"fall back to chat answer")
+                    answer = ask_llm(intent_words or content, sender, intent=intent)
+                    if answer:
+                        send_webhook(f"{self_mention} {answer}",
+                                     at_user_ids=requester_at_ids)
+                        return
                 at_ids = []
                 shown = []
                 for nm in names:
