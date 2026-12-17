@@ -49,6 +49,7 @@ import dev_request as dreq  # owner-only dev-request queue (/需求)
 import forward_msg as fwd  # owner-only chat forwarding (/转发给 /发送)
 import org_calendar as cal  # read-only organization calendar lookup (/日程)
 import command_help as cmd_help  # unified "/指令 帮助" answers
+import scheduler as sched  # /定时 cron scheduled tasks
 # Recall events can only arrive on a GROUP subscription (`--kind all-direct`
 # rejects `--events recall`).  The private-chat service owns the archive log,
 # the recall record file and the DM delivery, so we import it as a library.
@@ -399,6 +400,32 @@ def handle_dev_request_command(event, content):
     except Exception as exc:
         g.send_webhook(f"需求提交失败：{type(exc).__name__}: {exc}")
         log("ERROR", f"dev request failed: {type(exc).__name__}: {exc}")
+        return True
+
+
+def handle_schedule_command(event, content):
+    """Owner-only /定时 cron jobs from a group; defaults to current group."""
+    try:
+        # Resolve the group from THIS event's conversation_id, never from the
+        # global CFG (whose group_name is always the default bot's group).
+        # GROUP_IDS maps conversation_id -> bot instance for that exact group,
+        # so the job is bound to the group where the command was issued.
+        cid = str((event or {}).get("conversation_id") or "")
+        inst = GROUP_IDS.get(cid) or {}
+        group_name = str(inst.get("group_name") or g._active_group_name() or "").strip()
+        return sched.handle_command(
+            str((event or {}).get("sender") or ""),
+            str((event or {}).get("sender_open_dingtalk_id") or ""),
+            cid,
+            g._strip_mentions(content).strip(),
+            lambda text: g.send_webhook(text),
+            llm_fn=g.llm_request,
+            default_target=group_name,
+            require_confirm=bool((event or {}).get("_nl_command")),
+        )
+    except Exception as exc:
+        g.send_webhook(f"定时操作失败：{type(exc).__name__}: {exc}")
+        log("ERROR", f"schedule command failed: {type(exc).__name__}: {exc}")
         return True
 
 
@@ -802,6 +829,12 @@ def _dispatch_inner(event, seen):
                 return
         except Exception as exc:
             log("ERROR", f"forward command failed: {type(exc).__name__}: {exc}")
+    # /定时 ... cron 定时任务（创建/列表/删除/下次，仅管理员）
+    try:
+        if handle_schedule_command(event, content):
+            return
+    except Exception as exc:
+        log("ERROR", f"schedule command failed: {type(exc).__name__}: {exc}")
 
     # 0.9) relay to another bot without @this bot: "把原话转发给助手X" must
     #      work with no @mention.  Messages that DO @this bot keep the original
@@ -1178,6 +1211,7 @@ def _handle_nl_command(event, command_text):
         handle_patch_command,
         handle_dev_request_command,
         handle_forward_command,
+        handle_schedule_command,
     )
     for handler in handlers:
         try:

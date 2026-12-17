@@ -29,6 +29,7 @@ import dev_request as dreq  # owner self-chat: /需求 dev-request queue
 import forward_msg as fwd  # owner self-chat: /转发给 /发送 chat forwarding
 import org_calendar as cal  # owner self-chat: read-only calendar (/日程)
 import command_help as cmd_help  # unified "/指令 帮助" answers
+import scheduler as sched  # /定时 cron scheduled tasks
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(BASE_DIR, "direct_reply_state.json")
@@ -1418,6 +1419,23 @@ def handle_forward_command(event, content):
         return True
 
 
+def handle_schedule_command(event, content):
+    """Owner self-chat: /定时 create/list/delete/next cron jobs."""
+    try:
+        return sched.handle_command(
+            event.get("sender", ""),
+            event.get("sender_open_dingtalk_id", ""),
+            event.get("conversation_id", ""),
+            content,
+            lambda text: send_dm(with_tag(text), SELF_ID),
+            llm_fn=g.llm_request,
+        )
+    except Exception as exc:
+        send_dm(with_tag(f"定时操作失败：{type(exc).__name__}: {exc}"), SELF_ID)
+        log("ERROR", f"schedule command failed: {exc}")
+        return True
+
+
 def handle_leave_command(event, content):
     """Owner self-chat: `/请假 ...` draft, then `确认` to submit.
 
@@ -1629,6 +1647,12 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"leave command failed: {type(exc).__name__}: {exc}")
+        # /定时 ... cron 定时任务（创建/列表/删除/下次）
+        try:
+            if handle_schedule_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"schedule command failed: {type(exc).__name__}: {exc}")
         if cmd == ENABLE_CMD:
             save_state(True)
             send_dm(with_tag("私聊自动回复已开启"), SELF_ID)

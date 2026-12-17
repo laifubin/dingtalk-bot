@@ -11,6 +11,7 @@ Each worker keeps its own log / state / lock files:
   * req_scanner.py       -> req_scanner.log, req_requests.jsonl,
                             port lock 47831 (blocks duplicate instances)
   * feedback_web_sync.py -> feedback_web_sync.log, two-way scores/statuses
+  * scheduler.py -> scheduler.log, scheduler_jobs.json, scheduler_state.json
 
 Config section ``unified_workers`` controls which workers run:
   enabled            overall switch
@@ -18,6 +19,7 @@ Config section ``unified_workers`` controls which workers run:
   req_scanner        start the dev-request scanner
   feedback_web_sync  two-way local/public feedback sync
   code_reload        restart group/direct on new main commits
+  scheduler          cron-based scheduled messages (default off)
 """
 
 from __future__ import annotations
@@ -359,6 +361,16 @@ def main() -> int:
         threads.append(threading.Thread(
             target=_code_reload_loop, daemon=True, name="code-reload"))
         log("INFO", "worker registered: code_reload")
+
+    scfg = uw.get("scheduler") or {}
+    scfg_enabled = bool(scfg.get("enabled", False)) if isinstance(scfg, dict) else False
+    if scfg_enabled:
+        import scheduler as sched
+        threads.append(threading.Thread(
+            target=_run_worker,
+            args=("scheduler", sched.daemon, lambda: sched.load_config()),
+            daemon=True, name="scheduler"))
+        log("INFO", "worker registered: scheduler")
 
     if not threads:
         log("WARN", "no worker enabled")

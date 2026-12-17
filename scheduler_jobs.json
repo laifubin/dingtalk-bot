@@ -1,0 +1,74 @@
+{
+  "note": "cron 定时任务定义（示例文件，全部默认关闭）。字段：id(唯一)、enabled、cron(标准5段: 分 时 日 月 周)、max_runs(可选，周期任务最多执行几次)、target_kind(group|person)、target(群名或姓名)、message(静态内容/动态任务简短说明)、at_open_dingtalk_ids(可选@的openDingTalkId)、at_user_ids(兼容旧写法，按人名解析)、at_all、generator(可选动态内容生成器，followup 可用 follow_job 引用另一任务)、once/in_minutes/run_at(一次性任务)。动态任务生成内容存 scheduler_content.json 供联动使用，执行计数存 scheduler_runs.json。改本文件无需重启 worker（自动热加载）。部署时把 target 换成真实群名/姓名、enabled 改 true。",
+  "jobs": [
+    {
+      "id": "example_daily",
+      "enabled": false,
+      "cron": "0 9 * * 1-5",
+      "target_kind": "group",
+      "target": "示例群",
+      "message": "早上好，这是静态文本定时任务示例（默认关闭）",
+      "at_user_ids": []
+    },
+    {
+      "id": "example_news_digest",
+      "enabled": false,
+      "cron": "0 9 * * 1-5",
+      "target_kind": "group",
+      "target": "示例群",
+      "message": "今日科技新闻简报",
+      "generator": {
+        "type": "websearch",
+        "keyword": "今日科技新闻",
+        "prompt": "整理今天科技行业最重要的 5 条新闻，每条一句话说明事件与影响",
+        "answer_mode": "general",
+        "fallback": "今日新闻简报生成失败，请稍后手动查看。"
+      }
+    },
+    {
+      "id": "example_max_runs",
+      "enabled": false,
+      "cron": "*/2 * * * *",
+      "target_kind": "person",
+      "target": "示例联系人",
+      "message": "你好",
+      "max_runs": 2
+    },
+    {
+      "id": "example_once",
+      "enabled": false,
+      "cron": "",
+      "target_kind": "group",
+      "target": "示例群",
+      "message": "5 分钟后的一次性提醒",
+      "once": true,
+      "in_minutes": 5,
+      "run_at": ""
+    },
+    {
+      "id": "example_quiz",
+      "enabled": false,
+      "cron": "*/10 * * * *",
+      "target_kind": "group",
+      "target": "示例群",
+      "message": "出一道十万个为什么",
+      "generator": {
+        "type": "llm",
+        "prompt": "出一道有趣的十万个为什么问题"
+      }
+    },
+    {
+      "id": "example_answer",
+      "enabled": false,
+      "cron": "2-59/10 * * * *",
+      "target_kind": "group",
+      "target": "示例群",
+      "message": "公布答案",
+      "generator": {
+        "type": "followup",
+        "follow_job": "example_quiz",
+        "prompt": "给出上一题的答案并简要解释"
+      }
+    }
+  ]
+}
