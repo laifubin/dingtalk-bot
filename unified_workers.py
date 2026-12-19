@@ -62,7 +62,17 @@ _running = True
 
 def log(level: str, msg: str) -> None:
     line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
-    print(line, flush=True)
+    # Windows stdout 默认 GBK，群消息里的 emoji 会让 print 抛
+    # UnicodeEncodeError；worker 不 import bot，所以在这里就地降级。
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            print(line.encode(enc, errors="backslashreplace")
+                  .decode(enc, errors="replace"), flush=True)
+        except Exception:
+            pass
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -315,6 +325,11 @@ def _run_worker(name: str, fn: Callable, get_cfg: Optional[Callable] = None) -> 
 
 def main() -> int:
     signal.signal(signal.SIGTERM, handle_signal)
+    try:
+        import hot_reload as _hr
+        _hr.note_live_pid("workers")
+    except Exception:
+        pass
     signal.signal(signal.SIGINT, handle_signal)
 
     uw = worker_cfg()
@@ -371,6 +386,17 @@ def main() -> int:
             args=("scheduler", sched.daemon, lambda: sched.load_config()),
             daemon=True, name="scheduler"))
         log("INFO", "worker registered: scheduler")
+
+    jcg = uw.get("jenkins_cookie_guard") or {}
+    jcg_enabled = bool(jcg.get("enabled", True)) if isinstance(jcg, dict) else bool(jcg)
+    if jcg_enabled:
+        import jenkins_cookie_guard as jcguard
+        threads.append(threading.Thread(
+            target=_run_worker,
+            args=("jenkins_cookie_guard", jcguard.daemon,
+                  lambda: jcguard.load_config()),
+            daemon=True, name="jenkins-cookie-guard"))
+        log("INFO", "worker registered: jenkins_cookie_guard")
 
     if not threads:
         log("WARN", "no worker enabled")

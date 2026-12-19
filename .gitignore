@@ -5,6 +5,7 @@ __pycache__/
 
 # Runtime state and logs
 *.log
+bus_err.txt
 *.tmp
 *.tmp.*
 reply_feedback.jsonl
@@ -37,6 +38,7 @@ game_riddle_seen.json
 group_chat_seen.json
 direct_reply_persons.json
 jenkins_state.json
+jenkins_cookie_alert_state.json
 
 # Secrets / machine-local config
 config.json
@@ -54,6 +56,7 @@ message_archive.jsonl
 message_archive.jsonl.bak
 recall_records.jsonl
 self_memory.jsonl
+preferences.json
 o2o_sample.ndjson
 sample_events.ndjson
 direct_reply_state.json

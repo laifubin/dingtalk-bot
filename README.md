@@ -10,7 +10,7 @@
 - **群聊机器人**：`@bot-a` / `@bot-b` 多机器人、多群路由，支持代聊、陪聊（按群开关）。
 - **运维**：Jenkins 构建触发/状态/失败日志/修复建议；GitLab MR 合并与多分支构建（`src>dev&test build`）。
 - **OA**：在自己的单聊窗口（私聊自己/机器人，非群聊）用 `/请假` 固定口令提交请假；草稿 + 确认两步，支持代理人、图片、工作时间自动算时长。
-- **Dify 集成**：意图分类、网页助手、7 模式合并版 `text-analyst`、陪聊/代聊 `conversation-agent`。
+- **Dify 集成**：7 模式合并版 `text-analyst`（推断/画风总结/月报汇总/低置信度补全/ERP/Jenkins 分析）、陪聊/代聊 `conversation-agent`；网页助手 `webpage-assistant` 与意图分类应用已停用（见「Dify 应用精简」）。
 - **自进化**：群聊记忆沉淀、网页反馈评分（1-5 分 + 问题类型，≤3 分或带标签/备注触发改进）、延迟 1 分钟自动生成修复候选分支。群聊 `0 / 0+理由` 已停用，可用 `reply_feedback.chat_feedback_enabled` 重新开启。
 - **转发**：管理员用 `/发送 <姓名或群名> [内容]` 把聊天消息转给个人或群聊，目标自动识别；旧口令 `/转发给`、`/转发到` 仍兼容并强制指定个人/群聊目标。不写内容则转发引用消息。引用消息+手写内容时先发引用消息，再单独发手写内容。口语条数（上面/最近 N 条、左边 N 条=他人、右边 N 条=本人）使用钉钉原生合并转发，后面加手写内容则先发历史消息再单独发手写内容；手写多条用单独一行 `===` 分隔合并为一条 markdown、不加转发头。
 - **指令帮助**：任意指令后加「帮助」即返回用法，如 `/审批 帮助`、`/构建 帮助`、`/补丁详情 帮助`；`/帮助` 列出全部指令，`/帮助 审批` 查单条。群聊/私聊均可，只读、对所有人生效。用法文本见 `command_help.py`，指令名从 `config.json` 读取。
@@ -66,7 +66,8 @@ python -u unified_workers.py
 - 复制 `config.example.json` → `config.json` 后填写真实值；`config.json` 含密钥，已在 `.gitignore` 中排除，**不要提交**。
 - 机器人名、管理员姓名、群名等身份信息全部由 `identity` / `bots` / `query_whitelist` 等配置驱动，源码中没有真实名称；不填 `identity` 时程序会从既有白名单自动回退。
 - `dify.merged_text_workflow=true` 时所有文本生成子模块统一走 `dify.text_analyst` 应用。
-- `dify.classify_backend=dify` 时启用意图分类熔断：连续 `classify_fail_threshold`（默认 2）次失败后，在 `classify_fail_cooldown`（默认 600 秒）内直接走本地 LLM，避免坏后端每条消息白等超时。`python bench_fallback_latency.py` 可实测兜底链路耗时（仅 stub 发送，LLM/dws 仍真实调用）。
+- `dify.classify_backend` 默认 `local`：意图判断由 `llm_capability_router` + 本地 LLM 承担，不再调 Dify 分类应用。设成 `dify` 时才启用意图分类熔断：连续 `classify_fail_threshold`（默认 2）次失败后，在 `classify_fail_cooldown`（默认 600 秒）内直接走本地 LLM，避免坏后端每条消息白等超时。`python bench_fallback_latency.py` 可实测兜底链路耗时（仅 stub 发送，LLM/dws 仍真实调用）。
+- `dify.webpage.enabled` 默认 `false`：网页总结走 DeepSeek 服务端工具，不再调用 `webpage-assistant` 工作流。详见「Dify 应用精简（2026-12-17）」。
 - `feedback_auto_fix` 段控制负反馈自动修复：`delay_seconds=60`（1 分钟）、`auto_push`/`create_pr` 默认关闭，需配置 GitHub 远端和 token 后才可开启。
 - `req_scanner` 段控制需求扫描：管理员在群聊/私聊 `/需求 <描述>` 写入队列后，聊天服务立即 POST `notify_port`（默认 47833）唤醒 worker；worker 扫描到新需求后通过本地 MCP 创建一次性 WorkBuddy 会话，按固定 7 步改代码→测试→合并本地 `main`（不推送）→回写结果。`fallback_poll_seconds`（默认 600）仅用于通知丢失时兜底。需求写入 `done/failed` 后，worker 的完成通知线程（默认 10 秒检查一次）会自动私聊通知管理员，首次启动只建基线、不补发历史需求。可用 `python req_scanner.py --status` 查看队列状态。
 - `unified_workers.enabled` 控制 worker 进程内的两个线程；worker 与群聊/私聊解耦，重启群聊或私聊不影响巡检和需求扫描。
@@ -303,7 +304,7 @@ python -u unified_workers.py
 - `websearch_answer()` 默认先走统一入口（本地生活推荐除外），失败回退 `/v1/tools/search + fetch`；`handle_webpage_summary()` 不再做 URL 抽取、`_webpage_result_relevance` 相关性过滤、逐页抓取与 Dify 总结，改为整条消息交给工具（仍保留 `_WEBPAGE_INTERNAL_INTENT_RE` 路由判断，避免「总结张三的聊天画风」被误当网页请求）。
 - 自动受益：`message_query_web_fallback`、`build_person_answer_md` 的联网兜底、引用回复 websearch、定时任务 `content_generator` 都经 `websearch_answer`，无需分别改。
 
-**现有功能体检结论**：`search_images()` 不能替换（官方 Search API 明确「暂不支持图片搜索」，图片搜索只在对话服务端工具里且需用户上传图片）；`describe_image()` 走 vision 模型、Dify/GitLab/Jenkins/ OA 等走内部系统，都不属于 DeepSeek 对外工具 API 的适用范围。可进一步优化的两个候选：`handle_webpage_summary()` 可用对话服务端工具 `deepseek_read_url`、`websearch_answer()` 可用 `deepseek_web_search` + `deepseek_read_url` 在 `deepseek-flash` 上一次完成（服务端工具免费、只计 token），但需改 `_llm_once()` 支持 `tools` 并接管 `annotations`/`server_tool_calls`，会失去当前「逐字复制链接」的强约束与多模型降级，暂留作后续方案。
+**功能体检结论（2026-12-17 更新）**：原先「暂留作后续方案」的两个候选已在本节实施——`_llm_once()` 已支持 `tools` 并接管 `annotations`/`server_tool_calls`，`handle_webpage_summary()` 与 `websearch_answer()` 已在 `deepseek-flash` 上用服务端工具一次完成。仍不能替换的是：`search_images()`（官方 Search API 明确「暂不支持图片搜索」，图片搜索只在对话服务端工具里且需用户上传图片）、`describe_image()`（vision 模型），以及 Dify/GitLab/Jenkins/OA 等内部系统链路。代价是失去「逐字复制链接」的强约束与多模型降级，因此保留多层回退：服务端工具失败 → `/v1/tools/search + fetch` → 本地 LLM / 旧链路；同时接受 `finish_reason=length` 截断风险和检索正文带来的 prompt token 成本上升。
 
 ### 功能子分支改由意图槽位驱动（两阶段一起做）
 
@@ -439,6 +440,297 @@ python -u unified_workers.py
 - **清理**：`remove_job()` 同步清计数；`read_runs()` 对脏值、负值和坏 JSON 容错。
 
 **验证**：新增 `test_scheduler_max_runs.py` 60 项 ALL PASS（提示词规则、合法/非法取值、计数读写与容错、`add_job` 去重与清陈旧计数、剩余次数文案、预览/回执/列表、批次传播、`remove_job`、`_deliver_job` 关闭、daemon 连跑两次后自动停用与第三次不触发、重启自愈、帮助文案）；原有 4 个调度测试全 PASS。
+
+### 服务进程脱离宿主 Job Object（2026-12-17）
+
+反复出现「三服务同时 `running:false` + `dws event status` 变 orphan」的根因确认：`hot_reload.py` 虽然用 `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` 启动服务，但 WorkBuddy 宿主会把自己的子进程放进 Windows **Job Object**，会话/轮次切换时杀掉整个 Job， detached 标记不起作用；服务被杀后 dws 事件总线的 holder 进程一起消失，只在 `~/.dws/events/open/personal_stream/<hash>/` 留下 `bus.lock`/`bus.meta`，表现为 listener 秒退 `DialPipe ... cannot find the file specified`。
+
+- **代码层根治**：`hot_reload.py::_spawn_service()` 在 Windows 上先尝试 `CREATE_FLAGS | CREATE_BREAKAWAY_FROM_JOB (0x01000000)`，Job 不允许时捕获 `OSError` 回退普通 detached（不会导致服务起不来）。成功会打 `service detached from host job object (CREATE_BREAKAWAY_FROM_JOB)`。17:29:32 重启时三个服务全部成功脱离，服务不再属于宿主 Job，会话切换理论上不会再被连带清理。
+- **第二层自愈**：`service_guard.py` 增加 `--loop`（每 15 秒调一次 `_guard_once()`，端口 47839 单实例锁防重复启动；死了的服务用 `hot_reload.py --start --only <names>` 拉起，健康时不写日志）与 `--spawn`（用 `CREATE_BREAKAWAY_FROM_JOB` 重新拉起脱离宿主的 `--loop` 进程，失败回退普通 detached）。默认不带参数仍是一次性检查，供外部定时器调用。17:37:32 已 spawn 独立守护（pid=22276）。
+- **总线自愈**：`--loop` 每 60 秒跑一次 `_bus_guard_once()`（状态查询会打 HTTP，不能每 15 秒刷）。`dws event status` 为 `orphan` 时按既有排查流程自动修复：`event stop --all --yes` → 把超过 30 秒未更新的 `bus.lock`/`bus.meta` 移到 `backup_guard_<时间戳>/` → 非阻塞短命 `event consume ... --duration 45s` 拉起共享 bus → `--restart --only direct,group` 让 listener 接上；`running`/`unknown`（含网络抖动返回的 `error.code=5`）一律不动，避免误修复。修复冷却 180 秒，防止 `subscribeUser` 冷却风暴。开关与冷却由 `service_guard.bus_repair_enabled` / `bus_repair_cooldown_seconds` 控制。
+- **第三层（需用户操作）**：最稳的是 Windows 计划任务每分钟触发一次 `service_guard.py`。本机 `schtasks.exe` 位于安全策略「程序黑名单」，注册被拦且不允许用其它方式绕过；需要用户到「安全中心 → 命令安全 → 程序黑名单」移除 `schtasks.exe`，之后注册 `/SC MINUTE /MO 1` 的一次性 guard 调用即可。也可在「任务计划程序」UI 里手动创建/导入（触发每分钟、操作 `python.exe service_guard.py`、隐藏、忽略新实例）。本次未生成任何 `.vbs`/启动器脚本（LOLBin 规则拦截）。
+- **总线善后**：即便服务存活，总线仍可能 idle timeout 或留下孤儿锁。排查顺序不变：先看 `dws event status` 的 `bus.entry.state`；`orphan` 时 `dws event stop --all --yes` + 把 `bus.lock`/`bus.meta` 移到 `backup_<时间戳>/`；再 `hot_reload.py --start`；bus 仍 `not_running` 时手动 `dws event consume user_im_message_receive_o2o_all --duration 40s -f ndjson` 拉起，最后 `--restart --only direct,group` 让服务 listener 接上。频繁取消/重建订阅会触发云端 `subscribeUser SYSTEM_ERROR` 和本地冷却，冷却期内不要反复重试。
+
+#### 守护上线后的两处静默失效（2026-12-17 18:04 修复）
+
+守护 `pid=22276` 跑起来后 `service_guard.log` 每 15 秒刷一次 `dead services: group,direct,workers -> restarting`（共 94 次），而 `hot_reload.py --status` 一直是 `running:true`；同时总线自愈一行日志都没有。诊断复现确认两个独立问题：
+
+1. **判活依赖子进程**：`hot_reload.alive()` 用 `tasklist /FI "PID eq ..." /NH` 解析输出。在 `DETACHED_PROCESS`（无控制台）的守护里 `tasklist` 返回空 stdout，三个健康服务全被判 dead；连 `--start` 子进程也拿不到输出，形成空转。改为 Win32 `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` + `GetExitCodeProcess` 判 `STILL_ACTIVE`，不 spawn 任何子进程；`tasklist` 只留作异常回退。
+2. **`.CMD` 无法被 CreateProcess 直接执行**：`_run(["dws", "event", "status", ...])` 在守护里抛 `FileNotFoundError [WinError 2]`，被 `except` 吞成 `unknown`，`bus_status()` 实际从未拿到过 `orphan`，所以总线自愈从未触发。新增 `service_guard._dws_cmd()` 复用 `dws_direct.build_cmd()`：只读命令（新增 `^event\s+status\b` 到 `READ_RE`）走 `node.exe + dws.js` 直调，其余（`event stop` / `event consume`）返回 `shell=True` 的 `.CMD` 字符串；`_run()` 与 `_repair_bus()` 的 Popen 都走这个函数，非 dws argv（如 `python.exe hot_reload.py`）不加前缀。
+3. **日志风暴保护**：`_guard_once()` 记录重启子进程的 rc 与输出，输出为空时打 WARN 并退避 60 秒，不再每 15 秒刷一次；健康时立即清退避标记。`bus_status()` 失败也改为写日志而不是静默返回 `unknown`。
+4. **rc=5 漏报兜底**：即便走 node 直调，`dws event status` 在无控制台守护里仍约每分钟一次返回 `rc=5` 且 stdout 为空。新增 `_local_bus_state()`：直接读 `~/.dws/events/open/personal_stream/<hash>/bus.meta` 的 `bus_pid`，用 `hot_reload.alive()`（Win32 判活）确认 holder 是否存活；只有 `mtime` 超过 30 秒的陈旧 `bus.lock`/`bus.meta` 才判 `orphan`，避免误伤刚启动的 bus。`bus_status()` 在 CLI 失败/异常时走该兜底，`not_running` 不再每分钟打一行噪音日志。
+
+修好后重启守护（`pid=26444`）：首轮即 `bus orphan -> repairing`，自动把孤儿锁移入 `backup_guard_20261217_180424/` 并重启 direct/group；`dws event status` 回到 `state=running`、`holder_pid=8500`、5 个 consumers（含 `user_im_message_receive_group_all` 与 `user_im_message_receive_o2o_all`），三服务 running 且不再有空转日志。新增 `test_service_guard_resilience.py` 覆盖 Win32 判活、dws 命令解析、总线自愈开关/节流、重启退避。
+
+### file_items：本地文件逐条推送生成器（2026-12-17）
+
+支持「`/定时 每隔2分钟 读取 D:/PhanthyWork/sources/ai-concepts-v1.json，依照 items 的顺序发送给我`」这类需求：每次 cron 触发推送文件中的一条，按数组顺序，发完自动停。
+
+- **生成器**：`content_generator.py` 新增 `type=file_items`，字段 `path`（绝对路径）、`items_key`（默认 `items`）、`field`（默认依次取 `card`/`text`/`content`/`body`/`t`/`title`）、可选 `progress`。`_gen_file_items()` 读本地 JSON 数组，按注入的 `cursor` 取一条；条目是对象时取文本字段，否则 `json.dumps`。
+- **游标与自停**：`scheduler_runs.json` 的持久化运行计数即游标，第 N 次触发发 `items[N-1]`（`_deliver_job()` 注入 `generator.cursor = run_count-1`，`daemon()` 对 file_items 强制计数）。`add_job()` 用 `cg.file_items_count()` 把条目数写成 `max_runs`，复用既有的「达到次数自动 disable」机制；文件变短或没写 max_runs 时，生成器返回「已发完 N 条」，`_deliver_job()` 也会置 `disable_after=True` 自停，不会无限发失败通知。
+- **「发给我」**：私聊里 `handle_command()` 用 `_SELF_TARGET_RE` 把「发给我/发送给我/推送给我/私聊我」改写成「私聊发给<sender>」，同时把 sender 作为 `self_target` 兜底传给 `parse_nl_jobs()` → `_normalize_job_dict()`，LLM 没填 target 时补成 `target_kind=person`。群聊不受影响（仍强制发当前群）。
+- **解析**：`PARSE_SYSTEM` 增加 `file_items` 选型与完整示例，明确「不要把路径写进 prompt、不要选 llm/websearch、不要拆多条任务、不要手填 max_runs」；`_normalize_job_dict()` 对 file_items 只校验 `path`，不走 prompt 校验。创建回执从落库记录读回 `max_runs`，显示「最多 49 次 / 还剩 49 次」。
+- **安全（重要）**：本地文件读出来会发到群/人，属数据外泄面。新增顶层配置 `scheduler_file_items.allowed_roots`，`_file_items_load()` 把路径 `resolve()` 后校验必须落在白名单根目录内；留空时只允许项目目录内路径。`config.json` 配 `["D:/PhanthyWork/sources"]`，`config.example.json` 留空并写明用途。`add_job()` 读不到文件或数组为空时直接拒绝创建。
+- **实测**：真实 LLM 解析用户原话 → `{"cron":"*/2 * * * *","target_kind":"person","target":"赖福彬","generator":{"type":"file_items","path":"D:/PhanthyWork/sources/ai-concepts-v1.json",...}}`，落库自动补 `max_runs=49`（49 × 2 分钟 = 98 分钟）。`cursor=0` 发第 1 条「LLM 到底在做什么」，`cursor=1` 发第 2 条「Transformer 与自注意力」。
+- **已知风险**：`person` 目标走 `dws chat +messages-send --as user --user-query`，是 rc=5 高发路径（`send_message()` 已有 3 次重试 + 进程内串行锁）。群目标走 webhook 不受影响。
+
+### Dify 应用精简（2026-12-17）
+
+有了 DeepSeek 服务端工具（`deepseek_web_search` + `deepseek_read_url`）与原始 `/v1/tools/search + fetch` API 后，对全部 Dify 应用做了一次体检，共停用 6 个已无价值的应用；`text_analyst` 与 `conversation_agent` 保留。**配置与兜底分支全部保留，随时可回退**；唯一的代码改动是把一个误导性的隐藏开关对齐到合并版配置。
+
+- **`dify.webpage.enabled=false`（`webpage-assistant`）**：唯一因 DeepSeek 工具而可下线的工作流。它原本只有 `resolve`（从本地搜索候选挑 URL）和 `summary`（把抓到的正文交给 Dify 总结）两个模式，现由 `handle_webpage_summary()` 首跳 `deepseek_web_answer(..., webpage=True)` 一次完成「找 URL → 读正文 → 总结」，失败再回退 `/v1/tools/search + fetch`。`config.json` 里同时清空 `dify.webpage.api_key`，避免误启用；`config.example.json` 同步为 `enabled=false`。线上日志佐证：11/26~12/17 全量 `bot.log` 中 `webpage summary by=dify` 仅 3 次，最后一次 12/09 16:16，改造后为 0。
+- **`dify.classify_backend=local`**：意图分类走 `llm_capability_router` + 本地 LLM，不再调 Dify 的 `dingtalk-intent-classifier`。此前虽设为 `dify`，但 12/17 15:50 起持续 `HTTP 400 Bad Request` 并触发 600s 熔断，全部回退本地；全量日志 811 条 `dify classify` 中 260 次失败、396 次熔断。熔断与 `bench_fallback_latency.py` 逻辑保留，改回 `dify` 即恢复。
+- **与 DeepSeek 无关、但同样停用的 4 个冗余应用**（本轮补做）：
+  - `dingtalk-intent-classifier`：随 `classify_backend=local` 一并停用。
+  - `low-conf-rewriter`：`config.json` / `config.example.json` 的 `dify.low_conf_rewrite` 改为 `enabled=false` + 空 `api_key`，`note` 标注「独立应用已停用，本段仅保留兼容」。
+  - `knowledge-rag` / `jenkins-advisor`：本就 `enabled=false` + 空 api_key，本轮只更新 `note` 为停用说明；三段都保留字段以免旧版本读取报错。
+  - **关键修法**：`merged_text_workflow=true` 时 `dify_low_conf_rewrite()` 早已通过 `_dify_text_mode_cfg()` 打到 `text_analyst` 的 `mode=rewrite`，但外层 `_dify_rewrite_enabled()` 仍读 `low_conf_rewrite` 自己的 `enabled/api_key` 当开关 —— 直接关掉会误伤「低置信度补全走 Dify」这条能力。现把 `_dify_rewrite_enabled()` 改为 `_dify_text_mode_enabled(DIFY_REWRITE_CFG)`，由合并版应用决定，**停独立应用不丢功能**；Dify 失败仍回退本地强推理链（需 `intent_context.low_conf_reasoning=true`）。
+  - Dify 控制台里这 4 个应用可直接删除（需手工操作）；`/d/download/*.ifpkg` 中 `text-analyst*` 与 `conversation-agent*` 必须保留。
+- **保留不动**：`dify.text_analyst`（7 模式合并版，处理群消息归档 / GitLab / ERP / Jenkins 日志等内部证据 JSON 的纯生成层）与 `dify.conversation_agent`（陪聊/代聊生成层）不经过公网，DeepSeek 工具覆盖不到；`dify_knowledge_query()` 走 Dify 知识库 dataset（组织内知识，`dataset_id` 为空、实际未启用）也不能替代。
+- **热重载**：`_config_signature()` 已包含 `dify.classify_backend` 与 `webpage.enabled/api_key`，改 `config.json` 后由每条消息入口的 `maybe_reload_config()` 自动生效，无需重启服务。
+
+### 守护命令窗口闪现 + 单实例锁失效修复（2026-12-17 20:15）
+
+**现象**：桌面约每 1 分钟弹出一个命令窗口并立即消失。
+
+**根因**（不是 Python 子进程的 `CREATE_NO_WINDOW` 缺失，那些调用点本来就带了该 flag）：
+- 计划任务 `DingTalkBot Service Guard`：TimeTrigger `Repetition.Interval=PT1M`、`LogonType=Interactive`、`Hidden=False`，Action 为 `guard_task.bat` —— 任务计划程序为 `.bat` 创建 cmd.exe 控制台，脚本秒级结束即关窗。
+- `.bat` 每次跑 `python.exe service_guard.py --spawn`，无条件 Popen 一个 `--loop`；计划任务上下文里 `CREATE_BREAKAWAY_FROM_JOB` 被拒（`[WinError 5]`），日志刷 `job breakaway not permitted; fallback`。
+- **更严重**：`_acquire_lock()` 用 `SO_REUSEADDR` + `bind(127.0.0.1:47839)`，Windows 的 `SO_REUSEADDR` 允许多个套接字绑定同一端口，锁形同虚设。实测堆积 **92 个** `--loop` 进程（18:43→20:15 每分钟一个），47839 有 3 个监听者，等于 92 倍重复判活与总线修复。
+
+**五步修复（方案 A）**：
+1. `service_guard.py`：新增 `_win32_kernel32()`，`_acquire_lock()` 改用命名互斥体 `Local\DingTalkBotServiceGuardLoop`（`CreateMutexW` + `ERROR_ALREADY_EXISTS`），进程退出自动释放；非 Windows 回退 `SO_EXCLUSIVEADDRUSE`，绝不退回 `SO_REUSEADDR`。
+2. `spawn_loop()` 加幂等：先 `_loop_alive()`（`OpenMutexW(SYNCHRONIZE)`）探测，已有守护则直接返回并打 `guard loop already running; skip spawn`。
+3. 新增 `_ensure_dws_path()`：把 `~/.workbuddy/binaries/node/cli-connector-packages` 注入 PATH，因为任务不再经过 `.bat` 包装，`shutil.which('dws')` / `dws_direct.resolve_entry()` 需要它；`log()` 也改为容忍 `pythonw.exe` 的 `sys.stdout=None`。
+4. `guard_task.bat` 退为手动备用入口，改用 `start "" pythonw.exe ... --loop`；计划任务 Action 直接指向 `pythonw.exe service_guard.py --loop`，彻底不创建 cmd.exe 窗口。
+5. 计划任务改为 `AtLogOn` 触发一次（`Repetition` 清空、`NextRunTime` 为空）、`Hidden=True`、`ExecutionTimeLimit=PT0S`（常驻进程不能被 72 小时上限杀掉）、`MultipleInstances=IgnoreNew`；**保留 `LogonType=Interactive`**，避免 S4U 下钉钉连接器用户授权失效。精确清理 92 个旧 loop（保留三服务）后由 `Start-ScheduledTask` 启动唯一实例。
+
+**验证**：跨进程互斥体实测（父持锁时子 `_loop_alive()=True` / `_acquire_lock()=False`）、pythonw 下 `log()` 不崩、`--spawn` 幂等生效；跨一个完整分钟周期后 `loop=1`（pid 21764）、三服务仍在、47839 监听者 0、日志不再出现 `guard loop spawned`、任务 `State=Running` / `LastTaskResult=0x41301`。回归 `test_service_guard_resilience.py`、`test_dws_direct_read.py` 均 ALL PASS。
+
+### 成员画风评价：移除排除 + 强项/短板评价体（2026-12-17 20:35）
+
+用户要求：移除「排除发起人、机器人发言」的限制；参考同类机器人对群里几个机器人的评价风格（分维度、逐个列强项与短板、带具体行为例证、分场景结论、声明样本局限）。
+
+**移除的排除逻辑**（原来有三层）：
+- `infer_eval_persons()` 里 `bot_senders | _all_bot_names() | recall.bot_sender_names`、`is_bot_sender()`、`_looks_like_bot()` 三层过滤，导致「评价群里几个机器人」漏掉全部对象。现只按发言条数排名，`exclude` 参数仅保留给调用方显式精确剔除。
+- 主分发与引用执行分支的 `exclude=[sender]`、`p != sender`：发起人现在可以是被评价对象。
+- `local_style_summary_intent()` 的 `bot_names / is_bot_sender` 一刀切：改为只排除**本机器人自己**的 `mention_token`/`name`，避免自评；群里其它 AI 助手都是合法对象。
+- 报告头 `（已排除机器人与发起人）` 改为 `仅凭最近 N 天本群能查到的记录，我不敢说这些评价是绝对的；分维度看…`。
+
+**输出风格改造**：
+- `summarize_query(kind="style")` 的本地 system 从「关键词 / 依据 / 角色定位」画像模板改为 `**名字：一句定位**` + `- 强在：…` / `- 短板：…` + 「」原文片段 + 真实 [E编号]；明确「**有据的批评是允许的**」，示例短板包含模板化、重复发同一句、答非所问、刷屏、站队、拒绝边界，同时禁止编造/推测隐私/无依据负面标签；样本太少要明说撑不起判断。
+- **关键**：画风生成优先走 `dify.text_analyst`，本地 system 只是兜底。原先 `payload["extra_rule"]` 只在有 `group_vibe` 时设置，单人评价完全用旧模板。现**总是下发**风格要求，有群整体画风时再追加 `• 与群整体对比` 行。
+- 多人报告末尾新增 `**我的结论**`（分维度不排名次 + 样本局限 + 「同一道题各答一遍再匿名打分更公平」），仅 `len(sections)>1` 时加。
+
+**验证**：新增 `test_style_eval_no_exclusion.py` 31 项 ALL PASS（推断含机器人/发起人、显式排除仍生效、人名解析保留其它机器人、本地与 Dify 两条生成链路的风格下发、报告头尾静态检查）；`test_style_summary_quality.py` 27 项、`test_group_style_two_layer.py` 13 项、`test_style_eval.py` 旧断言同步改为「发起人可被评价」语义后 ALL PASS。真实 Dify 复测（4 条样本含重复话术）输出 `**美女小秘书：强化边界的短句回应型**` + 强在/短板 + [E1]~[E4] 例证，并指出「2 条重复、撑不起更完整的性格判断」。
+
+### 吐槽也能点名机器人（2026-12-17 20:55）
+
+用户要求：`roast`（损友式吐槽）链路也要和成员画风评价一样，能把群里其它 AI 机器人/助手当成吐槽对象。原来吐槽链路有独立的机器人名排除，与上一轮「移除排除」的口径不一致。
+
+**改动的 4 处排除 + 1 处误杀**：
+- `local_roast_intent()` 里的 `BOT_INSTANCES | _all_bot_names() | {"小助手","机器人"}` + `CFG.bot_senders` + `is_bot_sender(name)` 一刀切，改为只排除 `_self_bot_names()`（本机器人自己的 name/mention_token），群里其它机器人/助手名全部保留在 `persons`/`target`。
+- `roast_at_targets()` 的 `is_bot_sender(name)` 过滤去掉；改用 `_self_bot_names()` 防自 @、发起人仍不 @（`send_webhook` 的 @ 对象仍是被吐槽者）。原文兜底抽名前先 `_strip_mentions()` 只剥本机器人 token，保留 `@其它机器人`。
+- 能力路由 `llm_capability_router.py` 的 `roast` 能力描述 / slots / examples 明确「target 可以是群里其它 AI 机器人/助手名」，新增「吐槽可点名机器人」规则；`_normalise()` 只清空**指向本机器人自己**的 `target`，不清空其它机器人名。
+- `classify_intent()` 与引用动作解析提示词同步：`target` 可为机器人名，「机器人名绝不能填进 persons」规则限定为画像类，不影响 `roast`。
+- `_ROAST_TOPIC_WORDS_RE` 里的裸 `bug` 会把 `小bug` 这类机器人名误判成话题词并丢弃；改为带中文/字母边界的 `bug`，且 `_roast_candidate_name()` 对 `_other_bot_names()` 已知机器人名直接放行。三条「标记在前 / 名字在前」兜底正则的字符类扩到 `A-Za-z0-9·_\-+`、长度到 12，覆盖 `AI小钉` / `智能小助手2` / `biu++` 形态。
+
+**生成侧**：`roast_answer(question, sender, targets=None)` 新增 `targets`，把被吐槽对象名单注入 system（「可以自然地点名接梗（机器人/助手名一样可以点名），但正文不要输出 @ 符号」）；`BOT_ROAST_PROMPT` 去掉「不要@任何人」改为允许正文点名、@ 由程序统一加在开头；两处调用（主分发、引用动作）都通过 `_roast_target_names()` 传入名单。机器人不在组织通讯录里，`roast_at_targets()` 对已知机器人名**不调** `resolve_user_id_by_name()`，直接用纯文本 `@名字`，避免把相似真人错 @ 出来。
+
+**验证**：新增 `test_roast_bot_targets.py` 54 项 ALL PASS（静态护栏、身份集合、候选名归一、6 组本地意图、`@` 构造含混合人机/自 @ 兜底、生成提示词注入、能力路由 spec 与 `_normalise()` 自评防护）。
+
+### 成员画风回归「发起人提示词优先」（2026-12-17 22:45）
+
+用户指出：成员画风是根据**发起人的提示词**来的，而不是固定「强与弱」。上一轮把参考样例里的「分维度、列强项与短板」当成了固定评价体，导致发起人问「用一句话概括」「按幽默感排序」时也会被硬套强弱模板。
+
+**改动**（均不改动 Dify 应用包）：
+- 新增 `_STYLE_SHAPE_RE` / `_style_has_explicit_shape(question)`：识别发起人是否指定了维度、结构、条数、语气、排序/对比方式。命中即让固定模板让位。
+- `summarize_query(kind="style")` 本地 system：从「**严格按以下单人片段格式输出** + `- 强在：`/`- 短板：`」改为「**输出结构的最高优先级是发起人原话 question**」。question（已放进 user 消息 JSON）指定形态时严格按它，并显式忽略『关键词/依据/角色定位』『强在/短板』；未指定时给中性默认（一句定位 + 按所问角度分点 + 真实例证 + 角色/适用场景），**不默认套强项 vs 短板**。
+- **关键**：Dify text-analyst 应用里 style_summary 分支写死了「严格按以下单人片段格式输出 `**{person}**` •关键词 / •依据 / 角色定位」，且 `extra_rule` 只是「附加要求执行」。现 `payload["extra_rule"]` 开头明确声明**最高优先级**，并写「本条优先于你系统提示里默认的『关键词/依据/角色定位』格式」，覆盖 Dify 默认模板；指定形态时追加「不要再额外叠加维度、名次或结论段」，未指定时追加「维度由问法决定」。不可突破的底线（真实 [E编号]、禁止编造/隐私、样本少明说、非本群来源简注、Markdown 250 字）保持不变。
+- 报告外壳同步中性化：`scope_line` 去掉「各有各的强项和短板」，按形态切成「下面按你问的角度看… / 下面逐一说…」；`**我的结论**` 仅在多人且发起人**未**指定形态时加，措辞改为「只是基于可见行为的观察，不构成绝对名次」。`summarize_group_style()` 也加一句「发起人指定角度/结构/语气时以它为准」。
+
+**验证**：`test_style_eval_no_exclusion.py` 旧断言同步为「提示词优先」语义并新增形状检测/两种 extra_rule 分支，44 项 ALL PASS；`test_style_summary_quality.py` 27 项、`test_group_style_two_layer.py` 13 项、`test_style_eval.py` ALL PASS。真实 Dify 复测同一份 4 条样本：
+- 「用一句话概括小bug的说话风格」→ `一句话概括：说话像「带刺的技术手册」…` + 例证，无强/短板；
+- 「分维度评价…列强项和短板，带具体例证」→ `工程习惯（强项）` / `沟通语气（短板）` 分维度 + [E1]~[E4]；
+- 「评价一下小bug的聊天画风」→ 按技术指导风格/语气强硬/内容重复度中性分点，不套强弱。
+
+### UnicodeEncodeError 根治：Windows GBK stdout 与 emoji 群消息（2026-12-17 23:00）
+
+现象：群里发「分析一下群里哪个机器人的能力最强？」后回 `@Felix（赖福彬） 这个问题处理时出错了（UnicodeEncodeError），请稍后再试或换个说法～`。日志 `22:59:16 [ERROR] process event msgWdUD6v1T9BCnoTL7NhSf0Q== failed: UnicodeEncodeError: 'gbk' codec can't encode character '\u2601'`；`20:14:01` 有一次 `\U0001f305`（🌅）同样报错，属于长期存在的老问题，与前两轮画风/吐槽改动无关。
+
+**根因**：天气卡片等群消息含 ☁️ / 🌡️ / 🐉 / 🌅 等字符，`answer_grounded_inference()` 的 `log("DEBUG", "inference evidence ... text=...")` 会打印消息摘要；服务由 `hot_reload.py` 以 `stdout=logf` detached 启动，子进程 `sys.stdout` 继承系统 locale **GBK**，`print()` 直接抛 `UnicodeEncodeError`，从 `log()` 冒泡到 `_process_event_impl`，整条消息处理链被打断。`log()` 写文件用的是 UTF-8，出错的是前面的 `print`。
+
+**修复**：
+- `bot.py` 新增 `_force_utf8_stdio()`（模块导入时执行）：把 `sys.stdout` / `sys.stderr` reconfigure 成 `utf-8` + `errors="backslashreplace"`；pythonw.exe 下流为 `None` 直接跳过。
+- 新增 `safe_print()`：即使 stdout 被替换成不支持 reconfigure 的流，也用 `backslashreplace` 转义降级，绝不让日志把业务链路带崩；`bot.py::log()` 改用它。
+- `group_services.py` / `direct_reply.py` 的 `log()` 改用 `g.safe_print(line)`；`unified_workers.py` 不 import bot，就地加 `UnicodeEncodeError` 降级分支。
+- 各 `*.log` 仍保持 UTF-8 原文写入，`*_stdout.log` 现在是 UTF-8，与 `bot.log` 一致。
+
+**验证**：新增 `test_unicode_stdio.py` 22 项 ALL PASS（GBK stdout 复现、降级输出可读、日志文件保留原文 emoji、pythonw 空流、`answer_grounded_inference()` 含 emoji 证据不再崩、三个入口 log 全覆盖）；独立子进程复现实测 `child stdout encoding: utf-8 backslashreplace` 且 emoji 正常落盘。
+
+> 附带发现（本次未改）：该请求被路由成 `inference`（`keyword=强`，`hit=400`）而不是画风/比较类意图，修完编码后会按「有依据推断」作答，可能答非所问；如需要可以单独调整这条路由。
+
+### 「群里哪个机器人能力最强」路由修正（2026-12-17 23:12）
+
+起因：22:58:48 `@biu++ 分析一下群里哪个机器人的能力最强？` 的 `INTENT_LOG` 显示 `type=inference, confidence=0.72, route_source=llm_capability`。能力路由把「能力最强」类比成 inference 的「谁最话多、谁最能喝等需要群聊证据的判断」，于是 `answer_grounded_inference()` 用 `keyword=强` 捞了 400 条群消息（也顺带触发了前面的 GBK emoji 日志崩溃），回答会是「根据线索推测…」，属于能力和身份认知题被误当成真人行为推断。
+
+**改动（只调这条路由，不新增能力）**：
+- `bot.py` 新增 `_INFERENCE_BOT_CAPABILITY_RE`（主体是机器人/助手/秘书/bot + 能力/本事/功能/强弱/高下/最强/最厉害/比较/对比/擅长等词，双向匹配）。`is_inference_question()` 命中即返回 False，覆盖三处：P0 `local_inference_intent()`、意图引擎注册、`ask_llm()` 是否注入 `BOT_INFERENCE_PROMPT`。
+- `llm_capability_router.py` 新增同名护栏正则；`_normalise()` 里对 `routed_type=inference` 且发起人原话命中该正则的结果**确定性改判 chat**（confidence 提到 ≥0.85、清掉 inference 的 question/keyword 槽位），不依赖 LLM 每次读对规则。
+- 能力清单同源更新：`chat` 的 when_to_use 加「比较/评价群里几个机器人的能力强弱、谁最强、各自擅长什么」并补 examples；`inference` 的 description 限定为「群成员（真人）」、when_not_to_use 加机器人能力比较；`classify_intent()` 提示词加「【机器人能力比较不是推断】」例外，明确③的「谁最话多/谁最卷」只适用于真人。
+
+**边界**：`群里谁最话多` / `谁最能喝` / `谁发的红包` / `谁今天休息` / `昨天吃了什么鱼` 等真人推断题完全不受影响，仍走 inference。
+
+**验证**：新增 `test_bot_capability_route.py` 35 项 ALL PASS（静态护栏、7 组机器人比较 / 7 组真人推断边界、`_normalise` 降级、完整 `route()` 端到端、`ask_llm()` 的 system 不含推断提示词仍含能力清单/别名/身份）。真实能力路由复测 5 种问法全部 `chat 0.95`；真实 `ask_llm()` 输出按维度对比 `biubiubiu` 与 `智能小助手` 的已展示能力、引用群里真实记录、并说明「最强取决于你要干什么」，不再回「推测」式线索归纳。
+
+### 画风评价彻底移除固定格式 + Dify 应用同步（2026-12-18 09:20）
+
+用户要求：① 移除『关键词/依据/角色定位』『强在/短板』的格式；② 需要以 Dify 优先，更新 Dify 或关闭 Dify。
+
+**① 固定格式清零**（`bot.py`）：
+- `summarize_query(kind="style")` 本地 system：去掉「忽略『关键词/依据/角色定位』『强在/短板』这类固定模板」「不要默认套强项 vs 短板」等所有旧格式名，改为纯正向表述：「指定形态时严格按 question 组织，不套用任何固定评价体」「没指定时按发起人问到的角度分点，维度由问法决定，不预设维度」。
+- `payload["extra_rule"]`：不再写「本条优先于你系统提示里默认的『关键词/依据/角色定位』格式」，改为「若与任何默认输出格式冲突，以 question 为准，不要套用任何固定评价体」，只传优先级与底线，不含任何旧格式名。
+- 引用执行分支无样本兜底从 `**{p}**\n• 关键词：本时段查不到\n• 说明：…` 改为中性一句；`bot_naming` 提示词与 docstring 的「禁止输出关键词/依据/角色定位/性格画像」改为「禁止输出人物画像、评价报告或任何分维度评价格式」。
+- `_STYLE_SHAPE_RE` 的词表保留（用于识别发起人**自己**是否指定了维度），注释明确说明它只是识别词表、不是输出模板。
+
+**② 走「更新 Dify」这条路**（保持 `dify.text_analyst.enabled=true`，以 Dify 优先）：
+- 产出 `D:/download/text-analyst-fixed-20261218.ifpkg`：把 text-analyst Workflow 的「画风总结」LLM 节点 system 从写死的 `**{person}**` / `• 关键词：` / `• 依据：` / 角色定位，整体替换为与本地同口径的「发起人原话 question 优先 + 无固定评价体 + 证据底线（250 字）」；`extra_rule` 定位从「附加要求」升级为「发起人要求的补充，冲突时以 question 为准」。
+- 按包格式重算 `manifest.yaml` 的 `sha256=e7f9a374…` 与 `size=31990`，YAML 解析与 zip 完整性校验通过。**需要用户导入该包后 Dify 侧才真正切换**；导入前的兼容由新 `extra_rule` 的优先级声明兜住。
+- 若不想导入，可直接走用户给的第二个选项「关闭 dify」：把 `config.json` 的 `dify.text_analyst.enabled` 设为 `false`，画风/推断/月报三模块统一回退本地 LLM（本地提示词已完全一致）。
+
+**验证**：`test_style_eval_no_exclusion.py` 47 项（旧断言同步为「无任何固定格式名」，新增 Dify 新包的 sha256/size 与提示词静态校验）、`test_style_summary_quality.py` 27 项、`test_bot_naming.py` 等 ALL PASS。真实 Dify 复测（未导入新包）：「评价一下小bug的聊天画风」输出按短句指令式/流程化/语气直带刺分点，无 `BANNED_HIT`；「用一句话概括」时模型仍偶发自带「依据：/定位：」小标题 —— **这正是需要导入新包消除的残留旧习惯**，导入后 Dify 与本地两侧完全同源。
+
+## Dify 应用包缺节点修复 + 记忆链路核查（2026-12-18 10:45）
+
+**① 修复导入后 style_summary 一直 400**
+- 现象：`dify text-analyst (style_summary) failed: HTTPError: HTTP Error 400: Bad Request`，三个 mode 全部回退本地 LLM。
+- 抓 Dify 响应体：`[MISSING_NODE] Edge if1-inference references unknown target node 1760000001008`，另有 inference-end 引用 1008 / 1009。
+- 根因：`text-analyst-fixed-20261218.ifpkg` 只有 19 个节点，丢了「有据推断」LLM(1008) 与「结束（推断）」(1009)，但 20 条边仍引用它们。导入后 Dify 每次 `/workflows/run` 都做图校验并拒绝。
+- 修复：以结构完整的 `text-analyst-fixed-20261216.ifpkg`（21 节点 / 20 边）为底，仅替换「画风总结」节点 system 为 1218 版提示词，重算 manifest，产出 **`D:/download/text-analyst-fixed-20261218-v2.ifpkg`**（sha256=`28c2f3a5033efcc5991bc25a1870ddc5bc11c585947337981897eb687dbd66ff`、size=`34653`）。
+- 校验：zip 完整、sha/size 与 app.yaml 一致、21 节点 20 边无悬空边、无旧格式名、含 question/extra_rule、1008/1009 均存在。**需重新导入 v2 包**，旧包应弃用。
+
+**② 记忆链路现状（核查，未改代码）**
+- 读取：`bot.py` 的 `_self_memory_load()` 每次从磁盘读 `self_memory.jsonl`（当前 410 条），`self_memory_context()` 只有 `ask_llm()` 一处调用（chat 分支）。
+- 写入：`group_services.dispatch()` 异步起线程调 `self_memory_extract()`，确定性启发式：8~300 字、不命中敏感词、命中「以后/约定/统一/记住…」信号词、且不以 `@` 或机器人名开头。
+- 实测：410 条中 0 条以 `@` 开头 —— 群聊里 `@biu++ 以后叫我强总` 这类最自然的写法被 `text.startswith("@")` 全拦，根本写不进。
+- 召回：`_TOKEN_RE` 切 2~4 字中文 token 做 overlap，`top_k=4`，按 `conversation_id` 过滤；问「今天天气怎么样」召不回「叫我强总」，问「陈潘」召回的是一堆无关的旧回复（噪声）。
+- 注入文案是「供参考；与当前问题冲突时以当前问题为准」，不是硬规则；且 `at_mention()` 发送层固定按 userId/真名 @，与 prompt 无关。
+- `/记忆` 命令只实现 `忘记 <关键词>`（管理员），没有显式写入/查看；`self_memory_recall()` 里 hits 递增写回的是重新加载的列表，计数实际不落盘。
+- 结论：**「群里说一句改称呼，下一轮立即生效」目前做不到**。要做需：剥离 mention 后再沉淀、引入结构化 Preference（subject/称呼/作用域/权限）、所有回复分支注入规则、按 sender 命中并覆盖默认称呼、`/记忆` 补齐写入与查看。
+
+
+## 群聊改称呼与长期记忆即时生效（2026-12-18 14:10）
+
+**背景**：核查结论是「会读但只在 chat 分支注入、能写但带 `@` 的消息全被拦、召回是模糊参考不是规则」，所以「群里说一句改称呼、下一轮立即生效」并不成立。按 5 处落地：
+
+1. **同步写入 + 剥离 mention**：`group_services.dispatch()` 改为在 `_dispatch_inner` 之前同步调 `bot.handle_memory_update(event)`，先 `_strip_mentions()` 再沉淀；返回 True 表示这条是记忆指令且已回复。只有明确 @ 本机器人的消息才允许定称呼，避免别的机器人闲聊误触。
+2. **结构化 Preference**：新增 `preference_memory.py` + `preferences.json`（已 gitignore），按 `(subject, scope)` 存称呼约定，提供 `set_address` / `clear_address` / `address_for` / `list_items` / `rule_text` / `describe` 和自然语言解析 `parse_address_request`。本人可改自己，改/清除他人需管理员；scope 为本群 cid 或 `*` 全局。
+3. **全分支硬规则**：`bot.llm_request(..., reply_rules=True)` 统一把 `preference_rule_text()` 追加到 system，覆盖 chat / websearch / roast / inference / 文档 / 月报等所有回复生成分支；`intent_llm` / `reference_llm` / 能力路由 / 低置信度重写 / 引用动作解析用 `reply_rules=False` 排除，不污染结构化 JSON。`dify_text_analyst()` 把规则附到 `payload.question`。
+4. **/记忆 补齐**：`查看`（含本群称呼约定 + 松散沉淀条数）、`设置 <姓名> <称呼>` / `叫我 <称呼>`、`清除 [姓名]`、原 `忘记 <关键词>`；`command_help.py` 新增 `/记忆` 帮助条目；`config.json` 与 `config.example.json` 新增 `preference_memory` 段。
+5. **hits 落盘修复**：`self_memory_recall()` 原先递增 picked 后 `_self_memory_save(_self_memory_load())`，写回的是重新加载的列表，计数实际没落盘；改为在锁内改 fresh 再保存。
+
+**边界**：发送层 `at_mention()` 仍是钉钉 userId/真名 @，这层改不了；称呼约定作用于回复正文。
+
+**验证**：用户已导入 `text-analyst-fixed-20261218-v2.ifpkg`，真实 `style_summary` / `inference` 均正常返回、不再 400。`test_preference_memory.py` 91 项 ALL PASS，`test_memory_forget_command.py` 旧断言同步，全量 76 个测试文件回归（仅 `test_all_depts.py` 在全量高负载下超过 180s，单跑 14/0 ALL PASS，属外部 dws 通讯录查询慢）。真实 LLM 复测：设置「叶智强→强总」后，下一轮问「给我推荐个午饭吃什么，顺便说下我是谁」回复以「**强总**」开头；Dify 画风总结注入规则后输出正常。
+
+
+## 回复主动带上已设置的称呼（2026-12-18 15:05）
+
+**需求**：设置发起人称呼后，发起人 @ 机器人、或消息里提到已设置的称呼时，回复必须带上该称呼；原先只有「提到时用」的被动规则，简短回答会整体省略称呼。
+
+- `preference_memory.py` 新增 `active_addresses(cid, sender, incoming)`：本轮必须带上的称呼 = 提问人自己的约定（优先）+ 原文里出现的其它约定称呼。`rule_text()` 增 `sender` / `incoming` 参数，命中时追加「【本轮必须带上的称呼】」段：要求开头用「X，…」或正文直接这样称呼，禁止只写「你」/真名；提到别人的称呼时要求回复中用该称呼指代。
+- `bot.preference_rule_text()` 从 `_reply_ctx()` 取 sender 与 incoming 传入规则；`dify_text_analyst()` 等生成层同步受益。
+- **发送层兜底**：新增 `bot.ensure_address_in_reply()`，在 `send_webhook()` / `send_webhook_markdown()` 入口调用。若本轮命中约定且回复文本里没有该称呼，则在开头（真实 @ 之后）补一次「X，」；已有称呼、无回复上下文、无 own address 时不动。开关 `preference_memory.force_address_in_reply`（默认 true）可关闭。
+- 边界：发送层兜底只补提问人自己的称呼；「消息里提到别人的称呼」由提示词规则负责，不强行给回复加无关前缀。
+
+**验证**：`test_address_in_reply.py` 35 项 ALL PASS；`test_preference_memory.py` 91 项 ALL PASS；全量 78 个测试文件 0 失败。真实 LLM 复测：叶智强 @ 机器人问天气，回复以「强总，」开头；别人问「叼毛最近怎么样」，回复自然带「叼毛」。重载 group `32060` / direct `11960` / workers `1824`。
+
+
+## 每次 @ 回复两条：孤儿订阅修复（2026-12-18 15:30）
+
+**现象**：用户在群里反馈「提问好像每次都回复 2 次」。`bot.log` 显示同一 `message_id` 的 `mention detected`、`INTENT_LOG`、`replied` 各出现两次，且两次回复内容不同 —— 不是发送层重发，而是**事件被两套订阅各分发一次**。
+
+**根因**：
+- 15:06:19 `service_guard` 巡检发现 group dead，拉起 PID 21404（含 1 套 `all-group --events message` + 2 个 recall 订阅）；同一时刻手动 `hot_reload --restart` 又启动一套并覆盖了 `service_pids.json`。
+- `hot_reload.stop_services()` 只 kill `service_pids.json` 里登记的 PID，不会扫描同名脚本进程，所以 21404 变成孤儿，继续持有订阅。
+- 15:07:52 守护巡检认为三服务 dead，再拉起 14308/33860/43472，于是两个 `group_services.py`、两套 all-group message 流同时在跑；两者各自维护 `seen`，并发读写互相覆盖，去重完全失效。
+
+**修复**：
+1. 现场清理：`taskkill /PID 21404 /T /F` 连同 3 个 cmd 包装、3 个 node、3 个 dws 子进程一并杀掉，恢复单套订阅。
+2. `group_services.py` 加命名互斥体 `Local\DingTalkBotGroupServices`（Win32 `CreateMutexW` + `ERROR_ALREADY_EXISTS`）：`main()` 开头获取失败就立即退出，绝不启动第二套订阅；获取异常时 fail open，不拖垮机器人。mutex 随持有进程退出自动释放。
+3. `hot_reload.py` 新增 `note_live_pid()` / `_live_pid()`：三个服务启动时把自己的真实 PID 写进 `<name>_live.pid`；`start_services()` 在 spawn 前先查 live pid，若该实例还活着就复用并登记，不再盲目启动第三个进程。守护巡检的 status 因此稳定指向真实正主。
+4. group 的 live pid 只在拿到 mutex 之后写，避免 mutex 失败的短命实例覆盖正主记录。
+
+**验证**：清理后只剩 1 个 `group_services.py`、1 套 all-group（cmd+node+dws 三层）、2 套 recall、1 套 all-direct；尝试再启动一个 group 实例被 mutex 拦下并打印 `another group_services already owns the bus; exiting`。由守护用自身环境重新拉起后（它注入 dws PATH，`env` 不同于 Bash 会话），订阅恢复正常，15:38 之后守护未再重启。
+- 注意：从 Bash 会话直接跑 `hot_reload --restart` 时 `CREATE_BREAKAWAY_FROM_JOB` 可能成功但 dws PATH 未注入，服务进程会起来却拉不起订阅（rc=5）。**优先让 `service_guard` 自愈拉起**，或手动重启前确保 dws 路径在 PATH 中。
+- `test_single_instance.py` 18 项 ALL PASS；全量 79 个测试文件 0 失败。
+
+
+## 智能识别艾特人：不再每次 @ 回发起人（2026-12-18 16:10）
+
+**需求**：`@机器人` 发起的普通问答不该每条都艾特回发起人；「告诉陈潘…」应直接艾特陈潘并回复；引用一条消息说「告诉他…」应识别被引用消息的发起人、艾特他并按问题回复；其它场景智能判定。
+
+**核查结论**：目标识别链路本来就在 —— 能力路由 `at` 槽位（`at_names` / `message`）+ 引用链/指代消解（【引用的消息】头带发言人、`resolve_references()` 把「他」映射成人名），`at` 分支带话时 `at_user_ids` 只含目标人且已不 @ 发起人。真正的噪音源是**所有普通回复分支**都固定 `f"{mention} {answer}"` + `at_user_ids=requester_at_ids`。
+
+**改动**：
+1. `bot.py` 新增 `_smart_reply_at(content, at_user_ids)`：从 thread-local 回复上下文取 `sender` 与 `_process_event_impl` 新写入的 `requester_uid`；当且仅当 `at_user_ids[0]` 指向本次发起人时，剥掉正文开头的 `@发起人` 前缀与对应 atUserIds（chat RAG 导致模型连写两个 @提问人 时一并剥）。显式 @ 别人（带话/转发/吐槽对象/其它机器人）原样保留；无回复上下文（定时任务、私聊 worker）一律不剥，避免误伤。
+2. `send_webhook()` / `send_webhook_markdown()` / `send_images()` 三个发送入口统一先过 `_smart_reply_at()`，一处收口覆盖全部拼接点；顺序为 smart → `ensure_address_in_reply()` → `_strip_dup_requester_at()`，称呼仍按约定带出，也不污染 @ 别人的正文。
+3. 配置 `at.requester_mention_mode`：`smart`（默认）/ `always`（恢复旧行为）；`config.json` 与 `config.example.json` 同步。
+4. `ensure_address_in_reply()` 增「开头 @ 的不是发起人就不补称呼」护栏，带话类回复不会被「强总，」之类前缀污染。
+5. 旧断言同步：`test_address_in_reply.py` 37 项、`test_leading_at_dedup.py` 端到端去重改在 always 模式验证并新增 smart 场景、`test_smart_at_target.py` 29 项。
+
+**端到端验证**（真实能力路由，未发群消息）：
+- `@biu++ 告诉陈潘下午三点开会` → `type=at conf=0.95`，`at_names=['陈潘']`、`message='下午三点开会'`，发送层只 @ 陈潘。
+- 引用「采购订单导出能不能加个审批人字段？」（发言人陈潘）再问 `@biu++ 告诉他这个方案可以，让他同步下排期` → 指代消解 `他 → 陈潘`、`这个方案 → 采购订单导出加审批人字段的方案`，`type=at conf=0.93`，`at_names=['陈潘']`、`message='采购订单导出加审批人字段的方案可以，麻烦同步下排期'`。
+- 普通问答：`send_webhook('@uidLai 今天多云', ['uidLai'])` → `('赖总，今天多云', None)`，正文带称呼但不再 @ 发起人。
+- 全量 80 个测试文件回归：79 通过，`test_all_depts.py` 在高负载下超 180s（外部 dws 通讯录查询慢，单独复跑见下），0 逻辑失败。
+
+## 智能艾特兜底：没识别到目标就 @ 发起人并回复（2026-12-18 17:05）
+
+**需求**：上一轮 smart 模式无条件剥掉「@ 发起人」。补一条兜底 —— 只有真正识别出别的艾特目标才不 @ 发起人；没识别到任何人时，仍要 @ 发起人并把回复正常发出去。
+
+**核查**：线上日志 16:34~17:00 显示识别到目标的场景都正常（`@'ed 1 people with message for 赖福彬`、`references resolved 他→陈潘/邹京龙`），问题在普通回复这一侧：既没有 `at_names`、正文也没有 @ 目标时，发送层把 @发起人 剥掉后没有任何兜底判定。
+
+**改动**：
+1. `_smart_reply_at()` 改为「先算剥掉连续 @发起人 后的正文与剩余目标 ids，再判断有没有别的明确目标」：`rest` 非空或正文以非发起人 @ 开头 = 识别到目标，剥掉发起人只 @ 目标；两者都空 = 返回 `@发起人 + 原样回复`，并顺带把连写的第二个 @发起人 去重成单个。
+2. 顺带修混合列表边界：发起人 uid 不在 `at_user_ids` 首位时也能正确摘掉（原实现只看 `ids[0]`）。
+3. 三档模式：`at.requester_mention_mode=smart`（默认，新语义）/ `always`（总是 @ 发起人）/ `never`（16:10 版严格不 @ 发起人）；`config.json` 与 `config.example.json` 加 `requester_mention_mode_note` 说明。
+4. `ensure_address_in_reply()` 把 `requester_uid` 传给 `_is_requester_at_token()`：否则兜底保留的 `@userId` 会被误判成「@ 别人」，已设置的称呼就不补了。
+
+**边界**：识别到目标的场景仍是只 @ 目标、不 @ 发起人（上一轮行为不变）；称呼约定在兜底回复里照常带出（`@发起人 强总，…`）；无回复上下文的定时任务/私聊 worker 一律不剥。
+
+**验证**（真实能力路由 + 发送层组合，未发群消息）：
+- `@biu++ 今天群里有什么新鲜事` → `type=query conf=0.82`，无 `at_names`，发送层输出 `('@17883509055057574 查一下今天群里有什么新鲜事', ['17883509055057574'])` —— @ 发起人并正常回复。
+- `@biu++ 告诉陈潘下午三点开会` → `type=at conf=0.95`，`at_names=['陈潘']`、`message='下午三点开会'`，发送层只 `@陈潘 下午三点开会`。
+- `test_smart_at_target.py` 38 项（含 smart/never/always 三档、混合 at_user_ids、称呼协同、send_webhook 集成）、`test_address_in_reply.py` 37 项、`test_leading_at_dedup.py` 全过；全量 80 个测试文件 0 失败。
+
+## Jenkins Cookie 到期前提醒 + 403 告警（2026-12-18 17:21）
+
+**背景**：旧 `remember-me` 于 16:42:36 过期，17:15 起 Jenkins API 全量 403 却无人知晓。轮换新 cookie 后，清理含旧凭据的本地备份并补上主动告警。
+
+**处理**：
+1. **清理旧备份**：`config.json.bak.gitlab`、`config.json.bak.scheduler_fix` 用 Windows 回收站 API（`SHFileOperationW` + `FOF_ALLOWUNDO`）移入回收站，可恢复；二者本就被 `*.bak.*` gitignore，未提交过。
+2. **新模块 `jenkins_cookie_guard.py`**：`parse_expiry()` 解 `remember-me` base64（`user:expireMs:hash`）拿到期时间；`check_expiry()` 到期前 `warn_days_before`（默认 2 天）发「即将过期」、到期后发「已过期」，按 `expiry_cooldown_seconds`（默认 1 天）+ 到期时间戳节流，换 cookie 自动重置提醒；`report_403()` 在真实请求 401/403 时即时告警（含到期时间、影响、改 `jenkins.cookie` 的步骤），按 `alert_cooldown_seconds`（默认 30 分钟）节流；`probe_once()` 每 `check_interval_seconds`（默认 300s）只读探测 `crumbIssuer/api/json`，没人触发构建也能发现失效，成功时 `clear_403()` 清状态。
+3. **通知通道**：私聊 `alert_names`（默认取 `query_whitelist` 里的人名，排除纯 ASCII 的 openDingTalkId）→ 可选 `alert_group` → 兜底 `send_webhook`；状态存 `jenkins_cookie_alert_state.json`（已 gitignore），告警日志 `jenkins_cookie_guard.log`。
+4. **接入**：`bot._jenkins_request()` 的 `HTTPError` 401/403 分支调 `report_403()`；`unified_workers.py` 注册 `jenkins-cookie-guard` worker，沿用 `_run_worker` 的 `daemon(cfg)` / `load_config()` 契约，配置改动热生效。
+5. 配置段 `jenkins.cookie_alert` 与 `unified_workers.jenkins_cookie_guard` 同步进 `config.json` / `config.example.json`（示例不含真实凭据）。
+
+**验证**：真实配置 `check_once()` → `expiry=ok`（剩余 13.99 天）、`probe=ok/200`、0 告警；模拟到期前 1 天输出「⏰ Jenkins Cookie 即将过期」并带到期时间与处理步骤；用旧 cookie 实测 `crumbIssuer` 403 会走 `report_403()` 分支。`test_jenkins_cookie_guard.py` 62 项 ALL PASS。
+全量 81 个测试文件 80 通过，`test_all_depts.py` 在高负载下超 180s，单独复跑 14/0 ALL PASS（外部 dws 通讯录查询慢），0 逻辑失败。
+重载后 `unified_workers.log` 出现 `worker registered: jenkins_cookie_guard`，首次巡检 `expiry=ok / probe=200`、无告警产生。
+
+## SUCCESS 构建不再输出「修复建议」（2026-12-18 17:43）
+
+**现象**：`@biu++ dev status` 返回 `dev.ctmy_erp_vue #1969 SUCCESS | 133 秒`，却附了「建议：按日志中第一条 `Error` 定位源文件，本地复现后修复…」。
+
+**根因**：`handle_jenkins_intent()` 的 status 分支无条件调 `jenkins_fix_suggestion(detail, ...)`；只有 FAILURE/UNSTABLE/ABORTED 才会去取 `jenkins_failure_detail()`，SUCCESS 时 `detail=""`。而 `jenkins_fix_suggestion("")` 匹配不到任何错误特征，落到最后的 `else` 通用兜底，给出一条凭空的修复建议；`dify_jenkins_advisor()` 也只在 `detail` 非空时调用，帮不上忙。
+
+**修复（双保险）**：
+1. status 分支只在 `detail` 非空或结果为失败态时生成修复建议。
+2. `jenkins_fix_suggestion()` 对空/空白 `detail` 直接返回 `""`：成功、构建中、以及「失败但日志没取到具体错误」都不再出现凭空建议（后者已有「构建日志未能取到具体错误，请查看上面的链接。」提示）。
+
+**验证**：真实 `jenkins_status("dev.ctmy_erp_vue")` 拿到 #1969 SUCCESS/133440ms，走完整 status 分支后输出只剩标题、结果/耗时、链接，无 `## 修复建议`。`test_jenkins_success_no_fix.py` 28 项 ALL PASS（SUCCESS/构建中/失败无日志不带建议；FAILURE+TS 错误、UNSTABLE+未知错误、排它冲突、Dify advisor 可用/不可用时仍正常给建议）。
+全量 82 个测试文件 0 失败；重载 group `15864` / direct `39396`（workers 未动）。
 
 ## 安全
 

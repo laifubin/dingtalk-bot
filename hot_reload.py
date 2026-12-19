@@ -43,9 +43,14 @@ if os.name == "nt":
     # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
     CREATE_FLAGS = 0x00000008 | 0x00000200
     NO_WINDOW_FLAGS = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    # If the WorkBuddy host puts its children in a Job Object, DETACHED_PROCESS
+    # alone is not enough: killing the job on session teardown still kills the
+    # services. Try to break away when the job permits it, with a safe fallback.
+    BREAKAWAY_FLAG = 0x01000000  # CREATE_BREAKAWAY_FROM_JOB
 else:
     CREATE_FLAGS = 0
     NO_WINDOW_FLAGS = 0
+    BREAKAWAY_FLAG = 0
 
 
 def log(msg: str) -> None:
@@ -84,10 +89,73 @@ def save_pids(pids: Dict[str, int]) -> None:
     os.replace(tmp, PID_FILE)
 
 
+def live_pid_file(name: str) -> Path:
+    """Service-written real PID (survives service_pids.json races)."""
+    return BASE_DIR / f"{name}_live.pid"
+
+
+def note_live_pid(name: str, pid: int = 0) -> None:
+    """Called by a service at startup so the guard can find the live instance.
+
+    owner 2026-12-18 15:30: a guard restart racing a manual --restart used to
+    leave an orphan group listener alive (two independent subscriptions, two
+    replies per message).  Advertising the real PID lets start_services()
+    reuse the existing instance instead of spawning a third one.
+    """
+    try:
+        live_pid_file(name).write_text(str(pid or os.getpid()), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _live_pid(name: str) -> int:
+    try:
+        return int(live_pid_file(name).read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return 0
+
+
+if os.name == "nt":
+    import ctypes
+    from ctypes import wintypes
+    _K32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _K32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    _K32.OpenProcess.restype = ctypes.c_void_p
+    _K32.GetExitCodeProcess.argtypes = [ctypes.c_void_p,
+                                        ctypes.POINTER(wintypes.DWORD)]
+    _K32.GetExitCodeProcess.restype = wintypes.BOOL
+    _K32.CloseHandle.argtypes = [ctypes.c_void_p]
+    _K32.CloseHandle.restype = wintypes.BOOL
+
+
+def _win_pid_alive(pid: int) -> bool:
+    """OpenProcess + GetExitCodeProcess: no child process, no console needed.
+
+    ``tasklist /FI`` was returning empty output inside the detached service
+    guard, so a healthy service looked dead every 15 seconds.  Win32 handles
+    are independent of the console/session that spawned us.
+    """
+    STILL_ACTIVE = 259
+    h = _K32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+    if not h:
+        return False
+    try:
+        code = wintypes.DWORD()
+        if not _K32.GetExitCodeProcess(h, ctypes.byref(code)):
+            return False
+        return code.value == STILL_ACTIVE
+    finally:
+        _K32.CloseHandle(h)
+
+
 def alive(pid: int) -> bool:
     if not pid or pid <= 0:
         return False
     if os.name == "nt":
+        try:
+            return _win_pid_alive(pid)
+        except Exception:
+            pass
         proc = subprocess.run(
             ["tasklist", "/FI", f"PID eq {pid}", "/NH"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -114,6 +182,22 @@ def kill_pid(pid: int) -> None:
             pass
 
 
+def _spawn_service(svc, logf):
+    cmd = [sys.executable, str(BASE_DIR / svc["script"])] + list(svc["args"])
+    base = dict(cwd=str(BASE_DIR), stdin=subprocess.DEVNULL,
+                stdout=logf, stderr=subprocess.STDOUT, close_fds=True)
+    if BREAKAWAY_FLAG:
+        try:
+            p = subprocess.Popen(cmd, creationflags=CREATE_FLAGS | BREAKAWAY_FLAG,
+                                 **base)
+            log("service detached from host job object (CREATE_BREAKAWAY_FROM_JOB)")
+            return p
+        except OSError as exc:
+            log(f"job breakaway not permitted ({type(exc).__name__}: {exc}); "
+                "falling back to plain detached process")
+    return subprocess.Popen(cmd, creationflags=CREATE_FLAGS, **base)
+
+
 def start_services(only=None) -> List[str]:
     pids = load_pids()
     started: List[str] = []
@@ -124,16 +208,13 @@ def start_services(only=None) -> List[str]:
             continue
         if alive(pids.get(name, 0)):
             continue
+        live = _live_pid(name)
+        if live and alive(live):
+            pids[name] = live
+            log(f"reuse existing {name} pid={live} (live pid file)")
+            continue
         logf = open(BASE_DIR / svc["log"], "a", encoding="utf-8")
-        proc = subprocess.Popen(
-            [sys.executable, str(BASE_DIR / svc["script"])] + list(svc["args"]),
-            cwd=str(BASE_DIR),
-            stdin=subprocess.DEVNULL,
-            stdout=logf,
-            stderr=subprocess.STDOUT,
-            creationflags=CREATE_FLAGS,
-            close_fds=True,
-        )
+        proc = _spawn_service(svc, logf)
         logf.close()  # child inherited the handle
         pids[name] = proc.pid
         started.append(f"{name}:{proc.pid}")

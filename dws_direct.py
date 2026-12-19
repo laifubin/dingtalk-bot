@@ -47,6 +47,7 @@ READ_RE = re.compile(
     r"|^sheet\s+(?:list|get|info|search|read)\b"
     r"|^calendar\s+(?:\+agenda|\+attendee-list|list|get|search|info)\b"
     r"|^oa\s+approval\s+(?:list-pending|tasks|get|list|detail|info|search)\b"
+    r"|^event\s+status\b"
     r"|^aisearch\s+person\b",
     re.I,
 )

@@ -247,7 +247,7 @@ _last_reply = {}
 
 def log(level, msg):
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
-    print(line, flush=True)
+    g.safe_print(line)
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
@@ -1788,6 +1788,11 @@ def _listen_once(seen):
 
 def main():
     signal.signal(signal.SIGTERM, handle_signal)
+    try:
+        import hot_reload as _hr
+        _hr.note_live_pid("direct")
+    except Exception:
+        pass
     signal.signal(signal.SIGINT, handle_signal)
     log("INFO", "=== direct-reply bot starting ===")
     log("INFO", f"recall_monitor enabled={RECALL_MON.get('enabled', True)} archive={os.path.basename(ARCHIVE_PATH)} records={os.path.basename(RECORDS_PATH)}")

@@ -102,6 +102,8 @@
     "max_chars": 6000,
     "history_timeout_seconds": 20,
     "resolve_references": true,
+    "quote_chain_enabled": true,
+    "quote_chain_max_depth": 5,
     "topic_threading": true,
     "topic_fetch_messages": 60,
     "archive_fallback": true,
@@ -176,6 +178,17 @@
     ],
     "style_cross_always": false,
     "style_parallel_cross": true,
+    "style_sample_cache_seconds": 600,
+    "style_member_workers": 3,
+    "sender_query_bad_ttl_seconds": 21600,
+    "style_group_snapshot_enabled": true,
+    "style_group_snapshot_seconds": 300,
+    "style_group_snapshot_limit": 100,
+    "style_group_snapshot_page_limit": 10,
+    "style_group_snapshot_max_items": 1000,
+    "style_group_snapshot_timeout_seconds": 60,
+    "style_person_history_enabled": true,
+    "style_person_page_limit": 20,
     "dws_query_cache_seconds": 45,
     "dws_fail_cache_seconds": 20,
     "dws_direct_scope": "read",
@@ -288,6 +301,8 @@
   "mention_token": "@bot-a",
   "at": {
     "at_requester_on_reply": true,
+    "requester_mention_mode": "smart",
+    "requester_mention_mode_note": "smart=识别出别的艾特目标时只@目标、没识别到则@发起人并回复；always=总是@发起人；never=严格不@发起人",
     "specified_person_admins_only": true,
     "max_at_per_message": 5
   },
@@ -465,6 +480,19 @@
     "base_url": "https://jenkins.example.com.net",
     "job": "test.example_repo",
     "cookie": "",
+    "cookie_alert": {
+      "enabled": true,
+      "warn_days_before": 2,
+      "check_interval_seconds": 300,
+      "alert_cooldown_seconds": 1800,
+      "alert_names": [],
+      "alert_group": "",
+      "probe": true,
+      "probe_path": "/crumbIssuer/api/json",
+      "probe_timeout_seconds": 10,
+      "state_file": "jenkins_cookie_alert_state.json",
+      "note": "Jenkins cookie 到期前提醒 + 401/403 即时告警：解析 remember-me 到期时间，到期前 N 天私聊 query_whitelist 里的人名；真实请求 403 立即告警，daemon 每 5 分钟主动探测 crumbIssuer；按 key+冷却节流，配置热加载生效"
+    },
     "allow_trigger": true,
     "monitor_enabled": false,
     "notify_on_start": true,
@@ -492,6 +520,19 @@
     "base_url": "https://gitlab.example.com.net",
     "project": "example_repo/example_repo",
     "cookie": "",
+    "cookie_alert": {
+      "enabled": true,
+      "warn_days_before": 2,
+      "check_interval_seconds": 300,
+      "alert_cooldown_seconds": 1800,
+      "alert_names": [],
+      "alert_group": "",
+      "probe": true,
+      "probe_path": "/crumbIssuer/api/json",
+      "probe_timeout_seconds": 10,
+      "state_file": "jenkins_cookie_alert_state.json",
+      "note": "Jenkins cookie 到期前提醒 + 401/403 即时告警：解析 remember-me 到期时间，到期前 N 天私聊 query_whitelist 里的人名；真实请求 403 立即告警，daemon 每 5 分钟主动探测 crumbIssuer；按 key+冷却节流，配置热加载生效"
+    },
     "all_branches": true,
     "doc_ref": "test",
     "doc_query": true,
@@ -540,6 +581,13 @@
       "mention_token": "@bot-b"
     }
   ],
+  "preference_memory": {
+    "enabled": true,
+    "state_file": "preferences.json",
+    "max_items": 200,
+    "force_address_in_reply": true,
+    "note": "结构化长期偏好（称呼约定）：按 (对象, 本群) 存储，同步写入、硬规则注入所有回复分支；群聊说一句『以后叫我X』即刻生效，/记忆 查看/清除 可管理"
+  },
   "self_memory": {
     "enabled": true,
     "state_file": "self_memory.jsonl",
@@ -595,6 +643,15 @@
     "curl_fallback": true,
     "note": "抓取网页时 urllib 被拦截或返回空内容，自动回退 curl -L --compressed（owner 2026-12-05）"
   },
+  "service_guard": {
+    "bus_repair_enabled": true,
+    "bus_repair_cooldown_seconds": 180,
+    "note": "service_guard.py --loop 的总线自愈开关：检测到 dws event status 为 orphan 时，取消残留订阅 + 移走孤儿 bus.lock/bus.meta + 短命 consume 拉起共享 bus + 重启 direct/group listener；冷却避免 subscribeUser 冷却风暴（owner 2026-12-17）"
+  },
+  "scheduler_file_items": {
+    "allowed_roots": [],
+    "note": "定时任务 file_items 生成器的本地文件白名单：只允许读取这些目录（含子目录）下的 JSON 并按 items 顺序逐条推送；留空时只允许项目目录内路径；相对路径按项目目录解析，项目内 local_sources_root 目录始终默认可读取。防止 LLM 解析出的任意路径把本地文件内容发到群里（owner 2026-12-17）"
+  },
   "llm_web_tools": {
     "enabled": true,
     "model": "deepseek:deepseek-flash",
@@ -608,7 +665,10 @@
     "webpage_summary": true,
     "websearch_answer": true,
     "citation_limit": 3,
-    "note": "非组织内的联网检索/网页总结统一走 DeepSeek Chat Completions 服务端工具（服务端自主搜索与读链接，工具本身不计费）；失败自动回退 search_api / 旧抓取链路（owner 2026-12-17）"
+    "multi_object_rule": true,
+    "intent_words_first": true,
+    "dynamic_limits": true,
+    "note": "非组织内的联网检索/网页总结统一走 DeepSeek Chat Completions 服务端工具（服务端自主搜索与读链接，工具本身不计费）；失败自动回退 search_api / 旧抓取链路（owner 2026-12-17）。2026-12-18：multi_object_rule 默认注入多对象/转折修正规则；intent_words_first 以补全后的完整请求为准、检索词仅作参考；dynamic_limits 按对象数放宽字数/来源/token 预算"
   },
   "deepseek_tools": {
     "enabled": true,
@@ -651,7 +711,7 @@
     "timeout": 20,
     "reranking": false,
     "note": "Dify 能力后端。base_url 填服务根地址（如 http://localhost），客户端自动补 /v1；填好 api_key 后 enabled=true。classify_backend 设 dify 可将意图分类切到 Dify（失败自动回退本地 LLM），local 保持现状。分类熔断：连续 classify_fail_threshold 次失败后，在 classify_fail_cooldown 秒内直接走本地 LLM，避免坏后端每条消息白等超时。全部字段热重载自动生效。",
-    "classify_backend": "dify",
+    "classify_backend": "local",
     "classify_fail_threshold": 2,
     "classify_fail_cooldown": 600,
     "classify_timeout_seconds": 8,
@@ -661,11 +721,11 @@
     "merged_text_workflow": true,
     "merged_text_workflow_note": "已启用 7 模式合并版：低置信度补全、Jenkins 诊断、ERP 源码分析/文档问答统一走 dify.text_analyst 应用。若需回退旧独立应用，改为 false 并确保对应子应用 Key 已配置。",
     "webpage": {
-      "enabled": true,
+      "enabled": false,
       "base_url": "https://api.dify.ai/v1",
       "api_key": "",
       "timeout": 30,
-      "note": "网页总结/无URL访问 Dify Workflow 应用；留空 api_key 或 enabled=false 时自动回退本地链路"
+      "note": "网页总结/无URL访问 Dify Workflow 应用（webpage-assistant），2026-12-17 起停用：找 URL/读正文/总结已由 DeepSeek 服务端工具接管，失败回退 /v1/tools/search+fetch；如需重新启用，填 api_key 并置 enabled=true"
     },
     "text_analyst": {
       "enabled": true,
@@ -682,25 +742,25 @@
       "note": "陪聊/代聊回复生成共用的 Dify Workflow 应用；留空 api_key 或 enabled=false 时回退本地 LLM。开关/节流/按群隔离/意图分析仍由 Python 负责"
     },
     "low_conf_rewrite": {
-      "enabled": true,
+      "enabled": false,
       "base_url": "https://api.dify.ai/v1",
       "api_key": "",
       "timeout": 30,
-      "note": "低置信度请求补全 Workflow；需同时置 intent_context.low_conf_reasoning=true 才生效。未配置/失败回退本地强推理链"
+      "note": "独立 low-conf-rewriter 应用已停用（2026-12-17）：merged_text_workflow=true 下低置信度补全统一走 text_analyst 的 mode=rewrite，本段仅保留兼容。需 intent_context.low_conf_reasoning=true 才生效，Dify 失败回退本地强推理链"
     },
     "knowledge_rag": {
       "enabled": false,
       "base_url": "https://api.dify.ai/v1",
       "api_key": "",
       "timeout": 30,
-      "note": "ERP 源码分析 + 内部文档问答共用 Workflow；导入 D:/download/knowledge-rag.ifpkg 后填 api_key 并置 enabled=true，未配置/失败回退现有本地链路"
+      "note": "独立 knowledge-rag 应用已停用（2026-12-17），ERP 源码分析/内部文档问答已合并到 text_analyst；本段仅保留兼容，未配置/失败回退现有本地链路"
     },
     "jenkins_advisor": {
       "enabled": false,
       "base_url": "https://api.dify.ai/v1",
       "api_key": "",
       "timeout": 30,
-      "note": "Jenkins 构建失败原因解读 + 修复建议 Workflow；导入 D:/download/jenkins-advisor.ifpkg 后填 api_key 并置 enabled=true，未配置/失败回退现有确定性规则"
+      "note": "独立 jenkins-advisor 应用已停用（2026-12-17），构建失败解读/修复建议已合并到 text_analyst；本段仅保留兼容，未配置/失败回退现有确定性规则"
     }
   },
   "oa_leave": {
@@ -903,6 +963,10 @@
       "grace_seconds": 300,
       "generator_timeout_seconds": 180,
       "note": "cron 定时任务：编辑 scheduler_jobs.json 定义任务（cron/目标/内容/可选 generator），默认关闭；grace_seconds 内未触发的算漏跑跳过、不补发；generator_timeout_seconds 限制动态内容生成耗时。需重启 worker 生效"
+    },
+    "jenkins_cookie_guard": {
+      "enabled": true,
+      "note": "cookie 到期前提醒与 403 告警巡检 worker；具体参数在 jenkins.cookie_alert"
     },
     "note": "巡检器+需求扫描合并为独立进程 unified_workers.py，与群聊/私聊解耦；重启群聊/私聊不影响 worker。"
   },
