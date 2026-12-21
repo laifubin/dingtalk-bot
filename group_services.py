@@ -142,7 +142,7 @@ _last_comp_by_user = {}
 # ---------------------------------------------------------------------------
 def log(level, msg):
     line = f"[{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] [{level}] {msg}"
-    print(line, flush=True)
+    g.safe_print(line)
     with open(LOG_PATH, "a", encoding="utf-8") as f:
         f.write(line + "\n")
 
@@ -911,7 +911,50 @@ def parse_line(line):
     return None
 
 
+# Only ONE process may own the shared all-group message subscription.
+# owner 2026-12-18 15:30: hot_reload.stop_services() kills only the PID in
+# service_pids.json, so a concurrent service_guard restart can leave an orphan
+# listener alive; both then dispatch the same message -> two replies.
+# A named Win32 mutex is auto-released when the holder dies (unlike the old
+# SO_REUSEADDR socket lock, which never worked on Windows).
+_GROUP_MUTEX_NAME = "Local\\DingTalkBotGroupServices"
+_GROUP_MUTEX_HANDLE = None
+
+
+def _acquire_single_instance():
+    global _GROUP_MUTEX_HANDLE
+    if os.name != "nt":
+        return True
+    try:
+        import ctypes
+        from ctypes import wintypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.CreateMutexW.argtypes = [wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR]
+        k.CreateMutexW.restype = wintypes.HANDLE
+        k.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k.CreateMutexW(None, False, _GROUP_MUTEX_NAME)
+        if not h:
+            log("WARN", "single-instance mutex CreateMutexW failed; fail open")
+            return True
+        if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+            k.CloseHandle(h)
+            return False
+        _GROUP_MUTEX_HANDLE = h  # keep alive for this process' lifetime
+        return True
+    except Exception as exc:
+        log("WARN", f"single-instance mutex failed: {type(exc).__name__}: {exc}; fail open")
+        return True
+
+
 def main():
+    if not _acquire_single_instance():
+        log("WARN", "another group_services already owns the bus; exiting")
+        return
+    try:
+        import hot_reload as _hr
+        _hr.note_live_pid("group")
+    except Exception as exc:
+        log("WARN", f"live pid note failed: {type(exc).__name__}: {exc}")
     log("INFO", "=== unified group services starting ===")
     log("INFO", f"group={CFG['group_name']} cid={GROUP_ID}")
     statuses = ", ".join(

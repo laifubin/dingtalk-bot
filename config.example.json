@@ -595,6 +595,15 @@
     "curl_fallback": true,
     "note": "抓取网页时 urllib 被拦截或返回空内容，自动回退 curl -L --compressed（owner 2026-12-05）"
   },
+  "service_guard": {
+    "bus_repair_enabled": true,
+    "bus_repair_cooldown_seconds": 180,
+    "note": "service_guard.py --loop 的总线自愈开关：检测到 dws event status 为 orphan 时，取消残留订阅 + 移走孤儿 bus.lock/bus.meta + 短命 consume 拉起共享 bus + 重启 direct/group listener；冷却避免 subscribeUser 冷却风暴（owner 2026-12-17）"
+  },
+  "scheduler_file_items": {
+    "allowed_roots": [],
+    "note": "定时任务 file_items 生成器的本地文件白名单：只允许读取这些目录（含子目录）下的 JSON 并按 items 顺序逐条推送；留空时只允许项目目录内路径；相对路径按项目目录解析，项目内 local_sources_root 目录始终默认可读取。防止 LLM 解析出的任意路径把本地文件内容发到群里（owner 2026-12-17）"
+  },
   "llm_web_tools": {
     "enabled": true,
     "model": "deepseek:deepseek-flash",

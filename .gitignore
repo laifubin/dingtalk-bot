@@ -5,6 +5,7 @@ __pycache__/
 
 # Runtime state and logs
 *.log
+bus_err.txt
 *.tmp
 *.tmp.*
 reply_feedback.jsonl
