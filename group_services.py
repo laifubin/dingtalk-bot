@@ -712,16 +712,11 @@ def dispatch(event, seen):
         # 反馈改进：「0 / 0+理由」在路由前统一拦截，不干扰正常对话。
         if g.handle_feedback_event(event):
             return
+        # 记忆写入同步前置：剥离 mention 后落盘，本轮回复就能读到，
+        # 下一轮必然生效；True 表示这条消息是记忆指令且已回复。
+        if g.handle_memory_update(event):
+            return
         _dispatch_inner(event, seen)
-        # 自我进化：从群消息沉淀可复用知识（异步，不阻塞回复）。
-        # 克隆 event 供后台线程使用，避免主流程修改后数据变化。
-        if g.SELF_MEMORY_ENABLED and event.get("content"):
-            snapshot = dict(event)
-            threading.Thread(
-                target=g.self_memory_extract,
-                args=(snapshot, snapshot.get("content", ""), ""),
-                daemon=True,
-            ).start()
     finally:
         g.clear_reply_context()
         g.reset_active_bot(prev)

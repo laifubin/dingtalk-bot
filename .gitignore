@@ -55,6 +55,7 @@ message_archive.jsonl
 message_archive.jsonl.bak
 recall_records.jsonl
 self_memory.jsonl
+preferences.json
 o2o_sample.ndjson
 sample_events.ndjson
 direct_reply_state.json

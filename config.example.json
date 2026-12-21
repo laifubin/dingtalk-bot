@@ -540,6 +540,13 @@
       "mention_token": "@bot-b"
     }
   ],
+  "preference_memory": {
+    "enabled": true,
+    "state_file": "preferences.json",
+    "max_items": 200,
+    "force_address_in_reply": true,
+    "note": "结构化长期偏好（称呼约定）：按 (对象, 本群) 存储，同步写入、硬规则注入所有回复分支；群聊说一句『以后叫我X』即刻生效，/记忆 查看/清除 可管理"
+  },
   "self_memory": {
     "enabled": true,
     "state_file": "self_memory.jsonl",
