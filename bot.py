@@ -8534,7 +8534,8 @@ def _filter_title_rows_by_sender_dept(rows, question, sender_name, msg_id=""):
     return rows, None
 
 
-def build_person_answer_md(person, question, event, msg_id=""):
+def build_person_answer_md(person, question, event, msg_id="", dept_scope=None,
+                           names_out=None):
     """Answer for ONE person: org directory first, web fallback second.
 
     Returns (markdown, source) with source in org | web | none | denied.
@@ -9833,7 +9834,7 @@ _QUOTED_ADMIN_ONLY = {"send_doc", "read_doc", "query", "at"}
 _QUOTED_ACTION_TYPES = {
     "send_doc", "read_doc", "query", "image", "text2image", "video", "jenkins",
     "websearch", "personal_info", "at", "style_summary", "bot_naming", "roast", "git_commits",
-    "inference", "erp_doc",
+    "inference", "erp_doc", "chat",
 }
 
 
@@ -12613,7 +12614,12 @@ def handle_jenkins_intent(intent, event, sender, at_ids, msg_id, content=""):
         elif result.upper() in ("FAILURE", "UNSTABLE", "ABORTED"):
             md += ["", "> 构建日志未能取到具体错误，请查看上面的链接。"]
         # 修复建议（owner 2026-12-04：只给日志不够，要告诉怎么修）
-        fix = jenkins_fix_suggestion(detail, job_name, st.get("number"))
+        # owner 2026-12-18 17:43：SUCCESS / 构建中 / 日志没取到错误时，
+        # detail 为空，jenkins_fix_suggestion 会落到通用兜底给一条凭空的
+        # 「按日志中第一条 Error 定位」建议。只在失败态生成。
+        fix = ""
+        if detail or result.upper() in ("FAILURE", "UNSTABLE", "ABORTED"):
+            fix = jenkins_fix_suggestion(detail, job_name, st.get("number"))
         if fix:
             md += ["", "## 修复建议", "", fix]
         send_webhook_markdown(
@@ -13698,6 +13704,13 @@ def _jenkins_request(path, method="GET", timeout=None):
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "ignore")[:300]
         log("ERROR", f"jenkins HTTP {exc.code} {method} {url}: {detail}")
+        # owner 2026-12-18 17:21：cookie 过期时第一时间私聊告警，不用等巡检。
+        if exc.code in (401, 403):
+            try:
+                import jenkins_cookie_guard as jcg
+                jcg.report_403(url, detail)
+            except Exception as exc2:
+                log("WARN", f"jenkins 403 alert failed: {type(exc2).__name__}: {exc2}")
         raise
     try:
         return json.loads(body)
@@ -13955,6 +13968,10 @@ def jenkins_fix_suggestion(detail, job=None, number=None):
     jenkins-advisor Dify Workflow 优先；未配置/失败回退下面的确定性规则。
     """
     d = str(detail or "")
+    # 没有错误详情就不能凭空给「修复建议」：成功构建、构建中、以及日志
+    # 未取到具体错误时都走这里，直接返回空。
+    if not d.strip():
+        return ""
     if EXCLUSIVE_MARK in d:
         # 排它冲突是环境互斥，不是代码缺陷；跳过 Dify advisor 与通用规则。
         return ("- **错误类型**：排它任务冲突（Jenkins exclusive_run_job 守卫），不是代码问题\n"

@@ -38,6 +38,7 @@ game_riddle_seen.json
 group_chat_seen.json
 direct_reply_persons.json
 jenkins_state.json
+jenkins_cookie_alert_state.json
 
 # Secrets / machine-local config
 config.json

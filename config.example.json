@@ -465,6 +465,19 @@
     "base_url": "https://jenkins.example.com.net",
     "job": "test.example_repo",
     "cookie": "",
+    "cookie_alert": {
+      "enabled": true,
+      "warn_days_before": 2,
+      "check_interval_seconds": 300,
+      "alert_cooldown_seconds": 1800,
+      "alert_names": [],
+      "alert_group": "",
+      "probe": true,
+      "probe_path": "/crumbIssuer/api/json",
+      "probe_timeout_seconds": 10,
+      "state_file": "jenkins_cookie_alert_state.json",
+      "note": "Jenkins cookie 到期前提醒 + 401/403 即时告警：解析 remember-me 到期时间，到期前 N 天私聊 query_whitelist 里的人名；真实请求 403 立即告警，daemon 每 5 分钟主动探测 crumbIssuer；按 key+冷却节流，配置热加载生效"
+    },
     "allow_trigger": true,
     "monitor_enabled": false,
     "notify_on_start": true,
@@ -492,6 +505,19 @@
     "base_url": "https://gitlab.example.com.net",
     "project": "example_repo/example_repo",
     "cookie": "",
+    "cookie_alert": {
+      "enabled": true,
+      "warn_days_before": 2,
+      "check_interval_seconds": 300,
+      "alert_cooldown_seconds": 1800,
+      "alert_names": [],
+      "alert_group": "",
+      "probe": true,
+      "probe_path": "/crumbIssuer/api/json",
+      "probe_timeout_seconds": 10,
+      "state_file": "jenkins_cookie_alert_state.json",
+      "note": "Jenkins cookie 到期前提醒 + 401/403 即时告警：解析 remember-me 到期时间，到期前 N 天私聊 query_whitelist 里的人名；真实请求 403 立即告警，daemon 每 5 分钟主动探测 crumbIssuer；按 key+冷却节流，配置热加载生效"
+    },
     "all_branches": true,
     "doc_ref": "test",
     "doc_query": true,
@@ -919,6 +945,10 @@
       "grace_seconds": 300,
       "generator_timeout_seconds": 180,
       "note": "cron 定时任务：编辑 scheduler_jobs.json 定义任务（cron/目标/内容/可选 generator），默认关闭；grace_seconds 内未触发的算漏跑跳过、不补发；generator_timeout_seconds 限制动态内容生成耗时。需重启 worker 生效"
+    },
+    "jenkins_cookie_guard": {
+      "enabled": true,
+      "note": "cookie 到期前提醒与 403 告警巡检 worker；具体参数在 jenkins.cookie_alert"
     },
     "note": "巡检器+需求扫描合并为独立进程 unified_workers.py，与群聊/私聊解耦；重启群聊/私聊不影响 worker。"
   },

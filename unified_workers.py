@@ -387,6 +387,17 @@ def main() -> int:
             daemon=True, name="scheduler"))
         log("INFO", "worker registered: scheduler")
 
+    jcg = uw.get("jenkins_cookie_guard") or {}
+    jcg_enabled = bool(jcg.get("enabled", True)) if isinstance(jcg, dict) else bool(jcg)
+    if jcg_enabled:
+        import jenkins_cookie_guard as jcguard
+        threads.append(threading.Thread(
+            target=_run_worker,
+            args=("jenkins_cookie_guard", jcguard.daemon,
+                  lambda: jcguard.load_config()),
+            daemon=True, name="jenkins-cookie-guard"))
+        log("INFO", "worker registered: jenkins_cookie_guard")
+
     if not threads:
         log("WARN", "no worker enabled")
         return 0
