@@ -21,6 +21,21 @@ __all__ = ["CapabilityRouter", "RouteError", "CAPABILITY_SPECS", "TYPE_ALIASES"]
 
 # 能力清单是路由器的唯一配置。新增功能只需要在这里加一段自然语言声明，
 # 不需要再写关键词表、正则、优先级或改 analyse_intent_for_mode 的 OR 链。
+# owner 2026-12-17 23:12：「分析一下群里哪个机器人的能力最强？」曾被引申成
+# inference 的「需要群聊证据的判断」，去翻 400 条群消息回一句「推测…」。
+# 主体是机器人 + 能力/强弱比较时，确定性降级为 chat（能力认知题）。
+_BOT_CAPABILITY_COMPARE_RE = re.compile(
+    r"(?:机器人|助手|秘书|AI\s*助手|bot)"
+    r".{0,14}(?:能力|本事|功能|强弱|高下|谁更|最强|最厉害|最牛|最靠谱|"
+    r"更厉害|更牛|更强|比较|对比|排个|排名|擅长)"
+    r"|"
+    r"(?:能力|本事|功能|强弱|高下|谁更|最强|最厉害|最牛|最靠谱|"
+    r"更厉害|更牛|更强|比较一下|对比一下|哪个.*最强|谁.*最厉害)"
+    r".{0,14}(?:机器人|助手|秘书|bot)",
+    re.I,
+)
+
+
 CAPABILITY_SPECS: List[Dict[str, Any]] = [
     {
         "type": "chat",
@@ -29,6 +44,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户只是在聊天、寒暄、征求意见或问机器人本身的情况",
             "用户提出的是开放式问题，没有要求查询、生成文件或调用具体工具",
             "上下文不足，无法确认用户要执行任何具体能力",
+            "用户比较/评价群里几个机器人（含本机器人）的能力强弱、谁最强、各自擅长什么，这是能力认知题，按维度讲清楚即可",
         ],
         "when_not_to_use": [
             "用户明确要求查询内部资料、群聊、人员或文档",
@@ -45,6 +61,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "你怎么看最近的价格战",
             "你是什么模型",
             "陪我随便聊聊",
+            "分析一下群里哪个机器人的能力最强",
+            "比较一下几个助手各自擅长什么",
         ],
         "counterexamples": [
             "查一下张三的部门",
@@ -126,7 +144,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "inference",
-        "description": "根据真实群聊线索推断私生活、偏好、行为主体或状态，而不是直接查询文档或搜索网络。",
+        "description": "根据真实群聊线索推断【群成员（真人）】的私生活、偏好、行为主体或状态，而不是直接查询文档或搜索网络。",
         "when_to_use": [
             "用户问谁今天休息、谁出差、谁发了某个红包等行为主体",
             "用户问昨天吃了什么、最近喜欢喝什么等偏好细节",
@@ -136,6 +154,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户明确要求查群聊原始记录",
             "用户问的是公开信息或个人资料",
             "用户说打探/打听某家店、某项公开服务或公开价格，即使措辞像打听，也属于公开信息搜索",
+            "用户比较/评价的是群里机器人或助手的能力强弱、谁最强、各自擅长什么：那是能力认知题，走 chat，不需要翻群聊线索",
         ],
         "slots": {
             "question": {"type": "string", "description": "完整原始问题"},
@@ -183,20 +202,23 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "roast",
-        "description": "跟着用户一起吐槽、调侃某件事或某个人，是纯生成聊天，不查群聊证据。",
+        "description": "跟着用户一起吐槽、调侃某件事或某个人（含群里其它 AI 机器人/助手），是纯生成聊天，不查群聊证据。",
         "when_to_use": [
             "用户想吐槽、找槽点、接话调侃、就某件事损一下",
             "用户说顺着说两句、接两句、来点好笑的、把可笑之处展开讲讲，本质是想一起调侃",
+            "用户点名某个人、某个机器人/助手要一起调侃，也要填 target",
         ],
         "when_not_to_use": ["用户要求基于真实发言做画像", "用户只是提出普通问题"],
         "slots": {
             "topic": {"type": "string", "description": "要吐槽的话题或事"},
-            "target": {"type": "string", "description": "被吐槽的人，没有则留空"},
+            "target": {"type": "string", "description": "被吐槽的人或机器人/助手名（群里其它 AI 机器人同样可填），没有则留空"},
         },
         "examples": [
             "吐槽一下今天的需求变更",
             "说说这个 bug 的槽点",
             "把那个脱口秀里最好笑的段子接两句",
+            "吐槽一下小bug",
+            "说说美女小秘书的可笑之处",
         ],
     },
     {
@@ -295,7 +317,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户把我们的/内部的报价、数据、方案和网上公开信息做对比，此时不能只做外部搜索",
         ],
         "slots": {
-            "keyword": {"type": "string", "description": "搜索关键词"},
+            "keyword": {"type": "string", "description": "核心搜索词（单个主对象）"},
+            "keywords": {"type": "array", "description": "同一问题里出现多个并列检索对象（多个城市/产品/公司）时，逐个写出各自的检索词；只有一个对象时留空数组"},
             "answer_mode": {"type": "string", "enum": ["tech", "general", "odds"],
                 "description": "公开技术文档/API/通用技术知识填 tech；竞彩/比分/赔率/赛事预测填 odds；其它公开信息（天气、菜单、路线、新闻、法规）填 general"},
             "attach_images": {"type": "boolean", "description": "要菜单/价目/菜品/外观图片等需要配图的内容填 true，否则 false"},
@@ -533,8 +556,11 @@ class CapabilityRouter:
             "槽位值要符合声明的类型和对象归属：布尔填 true/false、整数填数字、数组只放该槽位语义的对象"
             "（人名数组不放群聊名，也不放「所有人」这类全体指称）。\n"
             "- intent_words 要把省略和指代补全成一句可直接执行的完整请求，保留关键对象和时间信息。\n"
+            "- 出现『算了/还是/但是/改成/换成』是用户对前面对象的修正：仍要按完整语义理解整句，"
+            "把修正前后涉及的对象都列进 keywords，intent_words 里也不要丢掉它们。\n"
             "- 若用户只是询问你的身份、模型或能力，选 chat，不要推断或调用工具。\n"
             "- 请求开头的 @名字通常只是呼叫/选中机器人，不代表要把任务转给别的机器人；不要仅因 @ 的名字不是本机器人就选 chat。只有明确『让/叫某个机器人去做』时才视为转派。\n"
+            "- 【吐槽可点名机器人】type=roast 时被吐槽对象可以是群里其它 AI 机器人/助手，把名字原样填进 target；只有呼叫本机器人的 @ 前缀不算 target。\n"
             "- 若用户请求超出所有能力范围，选最接近的现有能力；实在没有对应动作才选 chat。\n"
             "- 一句话里有多个独立问题时，逐句理解每个动作：如果它们需要不同能力才能完成，不要只选一个，"
             "改输出 {\"intents\":[能力结果1,能力结果2,...],\"confidence\":整体把握,\"intent_words\":\"完整原始请求\"}；"
@@ -744,4 +770,17 @@ class CapabilityRouter:
         if routed_type in ("personal_info", "style_summary") and clean.get("persons"):
             names = {n.lower() for n in self.bot_names}
             clean["persons"] = [n for n in clean["persons"] if n.lower() not in names]
+        # owner 2026-12-17 23:12：机器人能力比较被 LLM 类比成「谁最话多」
+        # 的推断题时，确定性改判 chat，不依赖模型每次都读对 when_not_to_use。
+        if (routed_type == "inference"
+                and _BOT_CAPABILITY_COMPARE_RE.search(str(fallback_text or ""))):
+            clean["type"] = "chat"
+            clean["confidence"] = max(clean["confidence"], 0.85)
+            clean.pop("question", None)
+            clean.pop("keyword", None)
+        # owner 2026-12-17：吐槽允许点名群里其它机器人/助手，但不能自评。
+        if routed_type == "roast":
+            target = str(clean.get("target") or "").strip().lstrip("@").lower()
+            if target and target in {n.lower() for n in self.bot_names}:
+                clean["target"] = ""
         return clean
