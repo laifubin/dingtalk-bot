@@ -26,6 +26,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 import subprocess
 import threading
@@ -531,8 +532,10 @@ PARSE_SYSTEM = """你是定时任务解析器。把用户的话抽成 JSON，只
 - target_kind：group 或 person；没指定就留空
 - at_names：数组，用户说「艾特/@某人」时填被 @ 的人名；此时 target 仍是群名，不要改成 person
 - generator：可选对象，仅当用户要「到点再查/再生成/再整理」内容时给出；固定文案提醒不要给
-  格式 {"type":"websearch|llm|image|text2image","prompt":"优化后的清晰提示词","keyword":"检索词","answer_mode":"general"}
-  选型：websearch=天气/新闻等需联网查证并整理的内容；llm=总结/咨询/文案生成；image=搜图；text2image=文生图
+  格式 {"type":"websearch|llm|image|text2image|file_items","prompt":"优化后的清晰提示词","keyword":"检索词","answer_mode":"general"}
+  选型：websearch=天气/新闻等需联网查证并整理的内容；llm=总结/咨询/文案生成；image=搜图；text2image=文生图；file_items=读取本地 JSON 文件按顺序逐条推送
+  file_items 专用格式 {"type":"file_items","path":"绝对路径","items_key":"items","field":"card"}，items_key 默认 items，field 留空时自动取 card/text/content/t 等文本字段；不需要 prompt
+  当任务带 file_items 且用户没说次数时，不要填 max_runs（由程序按文件条目数自动设置）
   prompt 必须把用户口语需求优化成清晰、可直接执行的提示词，不要保留「每天/几点」等时间措辞
 多任务字段（用户一次要建多条、或带「延迟N分钟/然后」时必须用）：
 - jobs：数组，每个元素是上面的单任务对象，并可额外带：
@@ -551,6 +554,8 @@ PARSE_SYSTEM = """你是定时任务解析器。把用户的话抽成 JSON，只
 - 「立即执行一次」里的"立即"是触发时机，不要当成推送内容的一部分，从 message 里去掉
 - 「只执行N次/一共N次/最多N次/N次后停止」是次数上限，填 max_runs=N 并保留周期 cron，不要改成 once=true、不要拆成多个一次性任务、不要把"N次"写进 message
 - 例：「每隔2分钟私聊陈潘向他问好，只执行2次」→ {"jobs":[{"cron":"*/2 * * * *","message":"你好","target":"陈潘","target_kind":"person","max_runs":2}]}
+- 用户说「读取电脑/本地目录里的文件 X，按 items 的顺序逐条发送」时用 file_items，path 原样保留绝对路径；不要把路径写进 prompt、不要选 llm/websearch，也不要拆成多条任务
+- 例：「每隔2分钟 读取 D:/PhanthyWork/sources/ai-concepts-v1.json，依照items的顺序发送给我」→ {"jobs":[{"cron":"*/2 * * * *","message":"依次推送本地文件条目","target":"赖福彬","target_kind":"person","generator":{"type":"file_items","path":"D:/PhanthyWork/sources/ai-concepts-v1.json","items_key":"items","field":"card"}}]}
 - 多任务输出 {"jobs":[{...},{...}]}；多任务里若整批有次数上限，给每条都填同样的 max_runs"""
 
 
@@ -646,6 +651,15 @@ def add_job(job: Dict[str, Any]) -> Tuple[bool, str]:
         "generator": cg.normalize(job.get("generator")),
     }
     limit = 0 if once else job_max_runs(job)
+    gen_spec = cg.normalize(job.get("generator"))
+    if not once and gen_spec.get("type") == "file_items" and not limit:
+        # One fire per item, in file order; stop automatically after the last.
+        total, ferr = cg.file_items_count(job.get("generator"))
+        if ferr or total <= 0:
+            return False, f"本地文件任务不可用：{ferr or '文件里没有条目'}"
+        limit = min(total, MAX_RUNS_CAP)
+        log("INFO", f"file_items auto max_runs={limit} "
+                    f"path={gen_spec.get('path')}")
     if limit:
         record["max_runs"] = limit
     if once:
@@ -723,7 +737,8 @@ def job_next_text(job: Dict[str, Any]) -> str:
     return f"{base}（还剩 {left} 次）" if left is not None else base
 
 
-def _normalize_job_dict(obj: Any, default_target: str) -> Tuple[Optional[Dict[str, Any]], str]:
+def _normalize_job_dict(obj: Any, default_target: str,
+                        self_target: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
     """Validate one raw LLM job object -> ready-to-add job dict."""
     if not isinstance(obj, dict):
         return None, "解析结果格式错误"
@@ -772,6 +787,9 @@ def _normalize_job_dict(obj: Any, default_target: str) -> Tuple[Optional[Dict[st
         target = default
     else:
         target = str(obj.get("target") or "").strip() or default
+    if not target and str(self_target or "").strip():
+        # 「发给我」: the caller resolved the current speaker as the DM target.
+        target, kind = str(self_target).strip(), "person"
     if not target:
         return None, "没指定发到哪个群/人（私聊时需写明目标）"
     out: Dict[str, Any] = {"cron": cron_expr, "message": message,
@@ -788,12 +806,17 @@ def _normalize_job_dict(obj: Any, default_target: str) -> Tuple[Optional[Dict[st
             out["at_user_ids"] = names
     gen = cg.normalize(obj.get("generator"))
     if gen and gen.get("type") != "text":
-        if not str(gen.get("prompt") or gen.get("keyword") or "").strip():
+        is_file = gen.get("type") == "file_items"
+        if is_file:
+            if not str(gen.get("path") or "").strip():
+                return None, "本地文件任务缺少 path"
+        elif not str(gen.get("prompt") or gen.get("keyword") or "").strip():
             return None, "动态任务缺少生成提示词"
         out["generator"] = gen
         # Dynamic jobs generate their content at fire time; message may be empty.
         if not message:
-            out["message"] = str(gen.get("prompt") or "")[:40]
+            raw = Path(str(gen.get("path") or "")).name if is_file else str(gen.get("prompt") or "")
+            out["message"] = raw[:40]
     elif not message:
         return None, "没识别出要推送的内容"
     if obj.get("offset_minutes") not in (None, ""):
@@ -809,7 +832,8 @@ def _normalize_job_dict(obj: Any, default_target: str) -> Tuple[Optional[Dict[st
     return out, ""
 
 
-def parse_nl_jobs(text: str, llm_fn, default_target: str = "") -> Tuple[List[Dict[str, Any]], str]:
+def parse_nl_jobs(text: str, llm_fn, default_target: str = "",
+                  self_target: str = "") -> Tuple[List[Dict[str, Any]], str]:
     """Extract one or many jobs from natural language. Returns (jobs, error)."""
     if not callable(llm_fn):
         return [], "解析器未就绪"
@@ -835,7 +859,7 @@ def parse_nl_jobs(text: str, llm_fn, default_target: str = "") -> Tuple[List[Dic
     raws = obj.get("jobs") if isinstance(obj, dict) and isinstance(obj.get("jobs"), list) else [obj]
     jobs: List[Dict[str, Any]] = []
     for r in raws:
-        j, err = _normalize_job_dict(r, default_target)
+        j, err = _normalize_job_dict(r, default_target, self_target)
         if err:
             return [], err
         jobs.append(j)
@@ -844,9 +868,10 @@ def parse_nl_jobs(text: str, llm_fn, default_target: str = "") -> Tuple[List[Dic
     return jobs, ""
 
 
-def parse_nl_job(text: str, llm_fn, default_target: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
+def parse_nl_job(text: str, llm_fn, default_target: str = "",
+                 self_target: str = "") -> Tuple[Optional[Dict[str, Any]], str]:
     """Backward-compatible single-job wrapper around parse_nl_jobs()."""
-    jobs, err = parse_nl_jobs(text, llm_fn, default_target)
+    jobs, err = parse_nl_jobs(text, llm_fn, default_target, self_target)
     if err:
         return None, err
     return jobs[0], ""
@@ -926,14 +951,21 @@ def _create_jobs_reply(jobs: List[Dict[str, Any]]) -> str:
     for job in jobs:
         added, jid = add_job(dict(job))
         if not added:
-            lines.append(f"- 已有相同任务（ID={jid}），未重复创建")
+            if str(jid).startswith("本地文件任务不可用"):
+                lines.append(f"- 创建失败：{jid}")
+            else:
+                lines.append(f"- 已有相同任务（ID={jid}），未重复创建")
         else:
+            # Read back the persisted record: file_items jobs get an automatic
+            # max_runs (item count) that is not present in the pre-add dict.
+            created = next((j for j in list_jobs()
+                            if str(j.get("id")) == str(jid)), None) or job
             when = "一次性" if job.get("once") else str(job.get("cron") or "")
-            limit = 0 if job.get("once") else job_max_runs(job)
+            limit = 0 if job.get("once") else job_max_runs(created)
             if limit:
                 when += f"（最多 {limit} 次）"
             lines.append(f"- 已创建 ID={jid}：{when} → {job['target_kind']}:{job['target']}"
-                         f"，内容「{job['message'][:40]}」，下次 {job_next_text(job)}")
+                         f"，内容「{job['message'][:40]}」，下次 {job_next_text(created)}")
     return "\n".join(lines)
 
 
@@ -946,6 +978,13 @@ def _prune_pending():
     for key in list(_PENDING):
         if now_ts - float(_PENDING[key].get("ts", 0)) > _PENDING_TTL:
             _PENDING.pop(key, None)
+
+# 「发给我 / 发送给我 / 推送给我 / 私聊我」in a private chat means the speaker.
+# Rewrite to an explicit person name before parsing and also pass a fallback
+# target, because an LLM parser may still leave target empty.
+_SELF_TARGET_RE = re.compile(
+    r"(发送给我|推送给我|发给我|私聊发给我|私聊我|发到我|发我|给我)")
+
 
 def handle_command(sender: str, sender_id: str, conversation_id: str,
                    content: str, reply, llm_fn=None, default_target: str = "",
@@ -972,6 +1011,7 @@ def handle_command(sender: str, sender_id: str, conversation_id: str,
               f"{CMD} 5分钟后 xxx（一次性）\n"
               f"{CMD} 立即发一道题，延迟2分钟给答案（联动）\n"
               f"{CMD} 每隔2分钟私聊陈潘问好，只执行2次（次数上限）\n"
+              f"{CMD} 每隔2分钟 读取本地文件 X，按 items 顺序发给我（逐条推送）\n"
               f"{CMD} 列表｜{CMD} 删除 <ID>｜{CMD} 下次 <ID>")
         return True
 
@@ -1020,7 +1060,12 @@ def handle_command(sender: str, sender_id: str, conversation_id: str,
         return True
 
     # 创建：自然语言 → 一条或多条 cron 任务
-    jobs, err = parse_nl_jobs(arg, llm_fn, default_target)
+    self_target = ""
+    parse_text = arg
+    if not default_target and str(sender or "").strip() and _SELF_TARGET_RE.search(arg):
+        self_target = str(sender).strip()
+        parse_text = _SELF_TARGET_RE.sub(f"私聊发给{self_target}", arg, count=1)
+    jobs, err = parse_nl_jobs(parse_text, llm_fn, default_target, self_target)
     if err:
         reply(err)
         return True
@@ -1060,15 +1105,26 @@ def _deliver_job(job: Dict[str, Any], due_dt: Optional[datetime],
         gen = job.get("generator")
         if isinstance(gen, dict) and str(gen.get("type") or "text").lower() != "text":
             gen_job = job
-            if str(gen.get("type") or "").lower() == "followup":
+            gtyp = str(gen.get("type") or "").lower()
+            if gtyp == "followup":
                 gen_job = dict(job)
                 g2 = dict(gen)
                 g2["follow_text"] = str(
                     (read_content().get(str(gen.get("follow_job") or "")) or {}).get("text") or "")
                 gen_job["generator"] = g2
+            elif gtyp == "file_items":
+                # Persisted run count is the cursor: fire N -> items[N-1].
+                gen_job = dict(job)
+                g2 = dict(gen)
+                g2["cursor"] = max(0, run_count(jid) - 1)
+                gen_job["generator"] = g2
             text, gerr = cg.generate(gen_job, timeout=gen_timeout)
             if gerr:
                 log("WARN", f"job {jid} generator failed: {gerr}")
+            if gtyp == "file_items" and str(gerr or "").startswith("已发完"):
+                # File shrank or max_runs was missing: stop instead of looping
+                # forever and sending "content generation failed" each tick.
+                disable_after = True
             message = str(text or gen.get("fallback") or "").strip()
             if text:
                 record_content(jid, text)
@@ -1215,10 +1271,14 @@ def daemon(cfg: Dict[str, Any] | None = None) -> None:
                         continue
                     _INFLIGHT.add(jid)
                 reached = False
-                if limit:
+                is_file_items = (isinstance(job.get("generator"), dict)
+                                 and str(job["generator"].get("type") or "").lower()
+                                 == "file_items")
+                if limit or is_file_items:
                     count = bump_run_count(jid)
-                    reached = count >= limit
-                    log("INFO", f"job {jid} run {count}/{limit}")
+                    reached = bool(limit) and count >= limit
+                    log("INFO", f"job {jid} run {count}"
+                                + (f"/{limit}" if limit else " (file_items cursor)"))
                 threading.Thread(
                     target=_deliver_job,
                     args=(dict(job), due_dt, gen_timeout, once, reached),
