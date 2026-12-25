@@ -439,6 +439,48 @@ def send_group_webhook(group_name: str, message: str,
     return True
 
 
+AI_ECHO_MARK = "🤖 [AI 发送]"
+
+
+def _owner_identities() -> set:
+    """Owner names / open-ids whose self-chat is the bot command console.
+
+    Config-driven (direct_reply.self_open_dingtalk_id + query_whitelist
+    entries), so no names are hardcoded here.
+    """
+    try:
+        with open(BASE_DIR / "config.json", encoding="utf-8") as f:
+            cfg = json.load(f)
+    except Exception:
+        return set()
+    ids = set()
+    dr = cfg.get("direct_reply") or {}
+    sid = str(dr.get("self_open_dingtalk_id") or "").strip()
+    if sid:
+        ids.add(sid)
+    for x in (cfg.get("query_whitelist") or []):
+        s = str(x or "").strip()
+        if s:
+            ids.add(s)
+    return ids
+
+
+def _mark_owner_echo(target: str, message: str) -> str:
+    """Prefix the AI echo mark for scheduled person messages to the owner.
+
+    A message sent ``--as user`` to the owner lands in the owner's self-chat
+    and echoes back to the o2o listener as a ``self=True`` event. The marker
+    makes the listener ignore it instead of treating its body as a new owner
+    command (e.g. a generated daily report containing words like 输入/运行).
+    """
+    text = str(message or "")
+    if text.startswith(AI_ECHO_MARK):
+        return text
+    if str(target or "").strip() in _owner_identities():
+        return f"{AI_ECHO_MARK}\n{text}"
+    return text
+
+
 def send_message(target_kind: str, target: str, message: str,
                  at_user_ids: Optional[List[str]] = None,
                  at_open_dingtalk_ids: Optional[List[str]] = None,
@@ -451,6 +493,8 @@ def send_message(target_kind: str, target: str, message: str,
     explicit open ids take precedence.
     """
     kind = "person" if str(target_kind or "").strip() in ("person", "user", "个人") else "group"
+    if kind == "person":
+        message = _mark_owner_echo(target, message)
 
     # Group jobs are delivered by the group's own bot webhook. The webhook is
     # bound to exactly one group, so a scheduled push can never be misrouted
@@ -717,6 +761,66 @@ def remove_job(jid: str) -> bool:
 
 def list_jobs() -> List[Dict[str, Any]]:
     return [j for j in read_jobs().get("jobs", []) if isinstance(j, dict)]
+
+
+_WEEKDAY_CN = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"]
+
+
+def cron_human_text(expr: str) -> str:
+    """把标准 5 段 cron 翻成大白话（如 '每天 09:38'）。"""
+    raw = str(expr or "").strip()
+    if not raw or not is_valid_cron(raw):
+        return "时间无效"
+    parts = raw.split()
+    if len(parts) != 5:
+        return f"按 cron {raw}"
+    minute, hour, dom, month, dow = parts
+
+    def _weekday_names():
+        if dom == "*" and month == "*" and re.match(r"^[0-7](?:,[0-7])*$", dow):
+            return "、".join(_WEEKDAY_CN[6 if int(d) == 0 else int(d) - 1]
+                             for d in dow.split(","))
+        return ""
+
+    if dom == "*" and month == "*" and dow == "*":
+        day_text = "每天"
+    elif dom == "*" and month == "*" and dow in ("1-5", "1,2,3,4,5"):
+        day_text = "工作日"
+    elif dom == "*" and month == "*" and dow in ("0,6", "6,0", "0,7", "7,0"):
+        day_text = "周末"
+    elif dom == "*" and month == "*" and _weekday_names():
+        day_text = f"每{_weekday_names()}"
+    elif dom.isdigit() and month == "*" and dow == "*":
+        day_text = f"每月 {int(dom)} 日"
+    elif dom.isdigit() and month.isdigit() and dow == "*":
+        day_text = f"每年 {int(month)} 月 {int(dom)} 日"
+    else:
+        day_text = ""
+
+    if minute.startswith("*/") and hour == "*" and dom == "*" and month == "*" and dow == "*":
+        n = minute[2:]
+        return f"每 {n} 分钟" if n.isdigit() else f"按 cron {raw}"
+    if minute == "*" and hour == "*" and dom == "*" and month == "*" and dow == "*":
+        return "每分钟"
+    if minute.isdigit() and hour == "*" and dom == "*" and month == "*" and dow == "*":
+        return f"每小时的第 {int(minute)} 分"
+    if minute.isdigit() and hour.startswith("*/") and dom == "*" and month == "*" and dow == "*":
+        n = hour[2:]
+        return f"每 {n} 小时的第 {int(minute)} 分" if n.isdigit() else f"按 cron {raw}"
+    if minute.isdigit() and hour.isdigit() and day_text:
+        return f"{day_text} {int(hour):02d}:{int(minute):02d}"
+    if minute.isdigit() and re.match(r"^\d+(?:,\d+)*$", hour) and day_text:
+        joined = "、".join(f"{int(h):02d}:{int(minute):02d}" for h in hour.split(","))
+        return f"{day_text} {joined}"
+    return f"按 cron {raw}"
+
+
+def job_target_text(job: Dict[str, Any]) -> str:
+    kind = str(job.get("target_kind") or "group").strip()
+    target = str(job.get("target") or "").strip()
+    if kind == "person":
+        return f"私聊发给「{target}」" if target else "私聊发送"
+    return f"发到群「{target}」" if target else "发到群"
 
 
 def job_next_text(job: Dict[str, Any]) -> str:
@@ -1023,10 +1127,12 @@ def handle_command(sender: str, sender_id: str, conversation_id: str,
             lines = [f"定时任务（{len(jobs)} 个）："]
             for j in jobs:
                 limit = job_max_runs(j)
-                cap = f"｜上限 {limit} 次（剩 {remaining_runs(j)} 次）" if limit else ""
-                lines.append(f"- {j.get('id')}｜{j.get('cron')}｜{j.get('target_kind')}:{j.get('target')}"
-                             f"｜下次 {job_next_text(j)}｜{'开' if j.get('enabled') else '关'}"
-                             f"｜{cg.describe(j.get('generator'))}{cap}")
+                cap = f"｜最多 {limit} 次（剩 {remaining_runs(j)} 次）" if limit else ""
+                desc = str(j.get("message") or "").strip() or cg.describe(j.get("generator"))
+                when = "一次性" if j.get("once") else cron_human_text(j.get("cron"))
+                lines.append(f"- {j.get('id')}｜{when}，{job_target_text(j)}"
+                             f"｜下次 {job_next_text(j)}｜{'已开启' if j.get('enabled') else '已关闭'}"
+                             f"｜{desc}{cap}")
             reply("\n".join(lines))
         return True
 

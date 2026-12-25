@@ -25,7 +25,7 @@ BASE_DIR = Path(__file__).resolve().parent
 LOG = BASE_DIR / "service_guard.log"
 GUARD_PORT = 47839          # legacy non-Windows fallback only (see _acquire_lock)
 LOOP_SECONDS = 15
-BUS_REPAIR_COOLDOWN = 180   # avoid subscribeUser cooldown storms
+BUS_REPAIR_COOLDOWN = 600   # avoid subscribeUser cooldown storms / repair self-destruction
 BUS_CHECK_SECONDS = 60      # status hits an HTTP endpoint; don't poll every tick
 BUS_DIR = Path.home() / ".dws" / "events" / "open" / "personal_stream"
 _LOCK = None
@@ -284,10 +284,12 @@ def _repair_bus() -> None:
         return
     _LAST_BUS_REPAIR = now
     log("bus orphan -> repairing")
-    try:
-        _run(["dws", "event", "stop", "--all", "--yes"])
-    except Exception as exc:
-        log(f"bus stop failed: {type(exc).__name__}: {exc}")
+    # 注意：这里【不能】再 `dws event stop --all`。orphan 判定本身意味着 bus
+    # holder 进程已死（否则 _local_bus_state 会返回 running），stop 是多余的；
+    # 且 stop 会连带停掉正在重建的 bus、杀死依赖它的 direct/group listener，
+    # 造成「repair 修 bus 反而搞死服务 -> dead services 重启 -> 又 orphan」的
+    # 自毁循环（见 2026-12-23 11:37/11:46/12:00 三连）。
+    # 只清理 orphan 的 lock/meta 文件，让服务自己的 listener 退避重建。
     # dws event stop --all does NOT remove the local orphan lock/meta.
     for d in sorted(p for p in BUS_DIR.iterdir() if p.is_dir()) if BUS_DIR.exists() else []:
         lock, meta = d / "bus.lock", d / "bus.meta"
@@ -319,12 +321,10 @@ def _repair_bus() -> None:
         time.sleep(3)
     except Exception as exc:
         log(f"bus consume failed: {type(exc).__name__}: {exc}")
-    try:
-        _run([sys.executable, str(BASE_DIR / "hot_reload.py"),
-              "--restart", "--only", "direct,group"], timeout=60)
-        log("direct/group listeners restarted")
-    except Exception as exc:
-        log(f"listener restart failed: {type(exc).__name__}: {exc}")
+    # 不在这里强杀重启 direct/group：服务自己的 listener 退避机制（_listen_once
+    # 的 while 循环）会在 bus 重建后自动重连，强杀重启反而会在 bus 未稳定时
+    # 制造新一轮「exited immediately rc=5」。只在服务确实整体死亡时才由
+    # _service_guard_once 的 dead-services 检测兜底重启。
 
 
 def _bus_guard_once() -> None:

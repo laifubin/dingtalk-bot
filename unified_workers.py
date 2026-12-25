@@ -12,6 +12,8 @@ Each worker keeps its own log / state / lock files:
                             port lock 47831 (blocks duplicate instances)
   * feedback_web_sync.py -> feedback_web_sync.log, two-way scores/statuses
   * scheduler.py -> scheduler.log, scheduler_jobs.json, scheduler_state.json
+  * cua_delegate.py -> cua_delegate.log, cua_tasks.jsonl,
+                       port 47834 (event-driven computer-use bridge)
 
 Config section ``unified_workers`` controls which workers run:
   enabled            overall switch
@@ -19,6 +21,7 @@ Config section ``unified_workers`` controls which workers run:
   req_scanner        start the dev-request scanner
   feedback_web_sync  two-way local/public feedback sync
   code_reload        restart group/direct on new main commits
+  cua_delegate       event-driven WorkBuddy computer-use bridge
   scheduler          cron-based scheduled messages (default off)
 """
 
@@ -376,6 +379,16 @@ def main() -> int:
         threads.append(threading.Thread(
             target=_code_reload_loop, daemon=True, name="code-reload"))
         log("INFO", "worker registered: code_reload")
+
+    cd = uw.get("cua_delegate") or {}
+    cd_enabled = bool(cd.get("enabled", True)) if isinstance(cd, dict) else bool(cd)
+    if cd_enabled:
+        import cua_delegate as cdel
+        if cdel.is_enabled():
+            threads.append(threading.Thread(
+                target=_run_worker, args=("cua_delegate", cdel.daemon),
+                daemon=True, name="cua-delegate"))
+            log("INFO", "worker registered: cua_delegate (event-driven)")
 
     scfg = uw.get("scheduler") or {}
     scfg_enabled = bool(scfg.get("enabled", False)) if isinstance(scfg, dict) else False

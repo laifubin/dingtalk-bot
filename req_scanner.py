@@ -53,6 +53,7 @@ import sys
 import threading
 import time
 import urllib.request
+import magpie_catalog
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -425,18 +426,34 @@ def _result_notify_loop(cfg: Dict[str, Any], scfg: Dict[str, Any]) -> None:
 # LLM helpers
 # ---------------------------------------------------------------------------
 
+def _resolve_llm_endpoint(llm: Dict[str, Any], model: str):
+    name = str(model or "").strip()
+    provider, sep, upstream = name.partition(":")
+    providers = llm.get("providers") or {}
+    if sep and provider in providers:
+        pcfg = providers.get(provider) or {}
+        url = str(pcfg.get("url") or llm.get("url") or "").strip()
+        key = str(pcfg.get("api_key") or llm.get("api_key") or "").strip()
+    else:
+        url = str(llm.get("url") or "").strip()
+        key = str(llm.get("api_key") or "").strip()
+        upstream = name
+    if url and not url.endswith("/chat/completions"):
+        url = url.rstrip("/") + "/chat/completions"
+    return url, key, upstream
+
+
 def llm_call(cfg: Dict[str, Any], scfg: Dict[str, Any],
              messages: List[Dict[str, str]], max_tokens: int,
              temperature: float) -> str:
     llm = cfg.get("llm") or {}
-    url = str(llm.get("url") or "").strip()
-    key = str(llm.get("api_key") or "").strip()
-    if not url or not key:
-        raise RuntimeError("llm.url / llm.api_key 未配置")
     chain = [str(m) for m in (scfg.get("llm_chain") or llm.get("strong_chain") or [])
              if str(m).strip()]
     if not chain:
         chain = [str(llm.get("model") or "openrouter/auto")]
+    mp_cfg = (llm.get("providers") or {}).get("magpie") or {}
+    chain, probe_models = magpie_catalog.expand_chain(
+        chain, llm, limit=int(mp_cfg.get("max_catalog_models", 8)))
     payload = {
         "model": chain[0],
         "messages": messages,
@@ -444,9 +461,14 @@ def llm_call(cfg: Dict[str, Any], scfg: Dict[str, Any],
         "temperature": temperature,
     }
     timeout = int(scfg.get("llm_timeout_seconds", llm.get("request_timeout_seconds", 40)))
+    probe_timeout = float(mp_cfg.get("probe_timeout_seconds", 10))
     errors: List[str] = []
-    for model in chain[:3]:
-        payload["model"] = model
+    for model in chain[:4]:
+        url, key, upstream = _resolve_llm_endpoint(llm, model)
+        if not url or not key:
+            errors.append(f"{model}: RuntimeError: llm.url / llm.api_key 未配置")
+            continue
+        payload["model"] = upstream
         req = urllib.request.Request(
             url,
             data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
@@ -456,7 +478,8 @@ def llm_call(cfg: Dict[str, Any], scfg: Dict[str, Any],
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            _timeout = min(timeout, probe_timeout) if model in probe_models else timeout
+            with urllib.request.urlopen(req, timeout=_timeout) as resp:
                 data = json.loads(resp.read().decode("utf-8", "ignore"))
             message = (data.get("choices") or [{}])[0].get("message") or {}
             content = str(message.get("content") or "").strip()

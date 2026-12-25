@@ -76,6 +76,25 @@ generated/
 code_reload_state.json
 code_reload.log
 
+# Local tooling caches, probe outputs, backups and test artifacts
+.mcp_proxy_cache.json
+.workbuddy/
+_cua_*
+_dws_probe_*
+_probe_*
+_t2i_*
+cua_*.png
+cua_delegate_state.json
+cua_delegate_state.json.bak-*
+cua_results.jsonl
+cua_results.jsonl.bak-*
+cua_tasks.jsonl
+cua_tasks.jsonl.bak-*
+shenzhen_cityscape_first.jpg
+*.bak-*
+*.removed.rmforget
+*.removed.rmaddr
+
 # Local-only regression tests (kept on disk, never published)
 test_*.py
 

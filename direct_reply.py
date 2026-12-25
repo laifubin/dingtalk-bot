@@ -10,6 +10,7 @@ Rules:
 - Messages from other people get an LLM answer carrying an explicit
   AI-auto-reply tag, but only while the feature is enabled.
 """
+import hashlib
 import json
 import os
 import re
@@ -22,6 +23,7 @@ import traceback
 from datetime import datetime
 
 import bot as g  # reuse CFG and the free-model-first LLM chain
+import dws_direct
 import oa_leave as ol  # owner self-chat: /请假 OA flow (draft + confirm)
 import oa_approval as oa_appr  # owner self-chat: pending approval list / approve / reject
 import feedback_patch_ctl as fpc  # owner self-chat: review/merge feedback patches + hot reload
@@ -43,6 +45,55 @@ SELF_ID = DR.get("self_open_dingtalk_id") or CFG["query_whitelist"][0]
 ENABLE_CMD = DR.get("enable_command", "/开启私聊自动回复")
 DISABLE_CMD = DR.get("disable_command", "/关闭私聊自动回复")
 TAG = DR.get("tag", "【AI自动回复】")
+# 即使 TAG 配置为空，也用这个恒定标记识别机器人自己发出的私聊回声，
+# 避免「失败提示→被当成新指令→再次失败」的自触发循环。
+AI_ECHO_MARK = "🤖 [AI 发送]"
+# 仅该会话 ID 的 owner 消息才被当作机器人指令（自聊控制台）；留空则兼容旧行为。
+SELF_CONVERSATION_ID = str(DR.get("self_conversation_id") or "").strip()
+# 最近自发内容指纹 TTL：机器人发到 owner 自聊的消息会被 o2o 监听回声成
+# self=True 新事件，命中指纹即忽略（不依赖可见前缀，也不影响消息外观）。
+SELF_ECHO_TTL = float(DR.get("self_echo_ttl_seconds", 180) or 180)
+_SELF_SENT_LOCK = threading.Lock()
+_SELF_SENT_RECENT = {}
+
+
+def _remember_self_sent(text):
+    """记录机器人刚发给 owner 自聊的消息指纹（内容哈希 + 时间戳）。"""
+    try:
+        h = hashlib.sha1(str(text or "").strip().encode("utf-8")).hexdigest()
+    except Exception:
+        return
+    now = time.time()
+    with _SELF_SENT_LOCK:
+        for k, ts in list(_SELF_SENT_RECENT.items()):
+            if now - ts > SELF_ECHO_TTL:
+                del _SELF_SENT_RECENT[k]
+        _SELF_SENT_RECENT[h] = now
+
+
+def _is_recent_self_sent(text):
+    try:
+        h = hashlib.sha1(str(text or "").strip().encode("utf-8")).hexdigest()
+    except Exception:
+        return False
+    now = time.time()
+    with _SELF_SENT_LOCK:
+        ts = _SELF_SENT_RECENT.get(h)
+        return bool(ts and now - ts <= SELF_ECHO_TTL)
+
+
+def _is_self_chat_conversation(conversation_id):
+    """True for the owner's self-chat console conversation.
+
+    When ``direct_reply.self_conversation_id`` is unset, keep the legacy
+    behavior (any owner message counts) for backward compatibility.
+    """
+    if not SELF_CONVERSATION_ID:
+        return True
+    cid = str(conversation_id or "").strip()
+    if not cid:
+        return True
+    return cid == SELF_CONVERSATION_ID
 
 
 def _person_cmd(pattern_key, default):
@@ -335,8 +386,28 @@ def save_seen(seen):
     os.replace(tmp, SEEN_PATH)
 
 
+def _dws_listener_cmd(args):
+    """Event listeners must bypass the .CMD shim (detached rc=5 / EOF)."""
+    cmd, kwargs, used = dws_direct.build_cmd(
+        args, scope="all", legacy_list=True)
+    if used:
+        return cmd, kwargs
+    return _dws_cmd(args)
+
+
 def _dws_cmd(args):
-    """Windows dws is a .CMD shim and needs shell=True."""
+    """Build a dws command, preferring the node.exe+dws.js direct entry.
+
+    The npm ``dws.CMD`` shim's trailing ``title %COMSPEC%`` intermittently
+    exits rc=5 in the detached / CREATE_NO_WINDOW service and swallows output,
+    so EVERY dws call (read queries AND write sends) must bypass it via the
+    real ``node.exe .../dws.js`` entry whenever it is discoverable.  Only when
+    the direct entry is unavailable do we fall back to the legacy shim.
+    """
+    cmd, kwargs, used = dws_direct.build_cmd(
+        args, scope="all", legacy_list=True)
+    if used:
+        return cmd, kwargs
     dws = shutil.which("dws") or "dws"
     full = [dws] + list(args)
     if os.name == "nt" and dws.lower().endswith(".cmd"):
@@ -350,13 +421,17 @@ def _dws_cmd(args):
 
 def send_dm(text, target_open_id):
     """Send a personal text message non-interactively; body goes via stdin."""
+    if str(target_open_id or "").strip() == str(SELF_ID).strip():
+        _remember_self_sent(text)
     args = [
         "chat", "+messages-send", "--as", "user",
         "--open-dingtalk-id", target_open_id,
         "--text", "-", "--body-stdin", "--yes", "-f", "json",
     ]
     cmd, kwargs = _dws_cmd(args)
-    for attempt in (0, 1):
+    # dws 偶发 rc=5（worker churn），退避重试避免吞掉受理通知与最终结果。
+    retries = 4
+    for attempt in range(retries):
         proc = subprocess.run(
             cmd, input=text, text=True, encoding="utf-8",
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -364,10 +439,8 @@ def send_dm(text, target_open_id):
         )
         if proc.returncode == 0:
             break
-        # Retry transient dws worker churn once so a single rc=5 does not
-        # swallow both the command result and the error notification.
-        if proc.returncode == 5 and attempt == 0:
-            time.sleep(1)
+        if proc.returncode == 5 and attempt < retries - 1:
+            time.sleep(1.0 * (attempt + 1))
             continue
         raise RuntimeError(
             f"dws send failed rc={proc.returncode}: {(proc.stderr or '')[:200]}"
@@ -390,8 +463,25 @@ MEDIA_ATTACH = CFG.get("recall_media") or {}
 MEDIA_MAX_IMAGES = int(MEDIA_ATTACH.get("max_images", 6))
 
 
+def send_dm_screenshot(path, note=""):
+    """把本机截图作为 markdown 图片发到管理员私聊（供电脑操作 agent 用）。"""
+    try:
+        p = str(path)
+        if p.startswith("\\\\?\\"):  # computer_use 会返回 \\?\D:\... 形式
+            p = p[4:]
+        rel = os.path.relpath(p, os.getcwd()).replace("\\", "/")
+        md = ("%s\n\n![截图](%s)" % (note, rel)) if note else "![截图](%s)" % rel
+        _send_dm_markdown(md, SELF_ID)
+        return True
+    except Exception as exc:
+        log("WARN", f"dm screenshot failed: {type(exc).__name__}: {exc}")
+        return False
+
+
 def _send_dm_markdown(md_text, target_open_id):
     """Send a rich-text markdown DM; local images can be inlined."""
+    if str(target_open_id or "").strip() == str(SELF_ID).strip():
+        _remember_self_sent(md_text)
     args = [
         "chat", "+messages-send", "--as", "user",
         "--open-dingtalk-id", target_open_id,
@@ -767,7 +857,8 @@ def _dws_json(args, timeout=90):
     )
     if proc.returncode != 0:
         raise RuntimeError(
-            f"dws rc={proc.returncode}: {(proc.stderr or '')[:200]}"
+            f"dws rc={proc.returncode}: stderr={(proc.stderr or '')[:160]} "
+            f"stdout={(proc.stdout or '')[:120]} cmd={str(cmd)[:200]}"
         )
     data = json.loads(proc.stdout.strip())
     # Some paging failures come back with rc=0 but a structured error body.
@@ -1078,7 +1169,7 @@ def _scan_chat_ids(cid):
             data = _dws_json(base + extra)
         except Exception as exc:
             log("DEBUG", f"private-scan read variant failed cid={cid[:16]}: "
-                        f"{type(exc).__name__}: {str(exc)[:100]}")
+                        f"{type(exc).__name__}: {str(exc)[:400]}")
             continue
         rows = data.get("messages") or []
         if len(rows) < SCAN_MIN_ROWS:
@@ -1580,15 +1671,161 @@ def handle_leave_command(event, content):
     return True
 
 
+_CU_CMD_RE = re.compile(r"^/(?:电脑|操作电脑|电脑操控|cua)\s*(.*)$", re.I | re.S)
+_CU_NL_RE = re.compile(
+    r"(?:打开|启动|运行)\s*(?:应用|程序|软件)?\s*[\u4e00-\u9fa5A-Za-z0-9_.\-]+"
+    r"|看(?:一下)?(?:屏幕|画面|桌面|截图)|截(?:个|一下)?(?:屏|图)"
+    r"|(?:列|查看|读)(?:一下)?(?:本机|电脑|桌面|下载|文档)?(?:目录|文件|文件夹)"
+    r"|(?:点击|点一下|输入|填入|按下|关闭窗口|切换窗口)", re.I)
+
+# 隐式（无 /电脑 前缀）电脑指令的形态限制：必须是短、单行的祈使句。
+# 长报告/转发文章/多行 AI 回复里偶然出现「输入」「运行发送到」等词
+# 不能当成电脑指令；显式 /电脑 走另一条分支，不受此限。
+_CU_NL_MAX_CHARS_DEFAULT = 120
+_CU_NL_MAX_LEAD_DEFAULT = 12
+
+
+def _cu_nl_limits():
+    cu = CFG.get("computer_use") or {}
+    try:
+        max_chars = int(cu.get("nl_command_max_chars", _CU_NL_MAX_CHARS_DEFAULT))
+    except (TypeError, ValueError):
+        max_chars = _CU_NL_MAX_CHARS_DEFAULT
+    try:
+        max_lead = int(cu.get("nl_command_max_lead_chars", _CU_NL_MAX_LEAD_DEFAULT))
+    except (TypeError, ValueError):
+        max_lead = _CU_NL_MAX_LEAD_DEFAULT
+    return max_chars, max_lead
+
+
+def _is_nl_computer_command(question):
+    """Whether an implicit (no /电脑 prefix) message is a computer command."""
+    text = str(question or "").strip()
+    if not text:
+        return False
+    if "\n" in text or "\r" in text:
+        return False
+    max_chars, max_lead = _cu_nl_limits()
+    if max_chars > 0 and len(text) > max_chars:
+        return False
+    m = _CU_NL_RE.search(text)
+    if not m:
+        return False
+    if max_lead >= 0 and m.start() > max_lead:
+        return False
+    return True
+
+
+def handle_computer_use_command(event, content):
+    """Owner private-chat entry to operate this computer.
+
+    Accepts ``/电脑 <指令>`` (explicit) or plain-language computer actions
+    from the owner's own private chat; replies go straight back to this DM.
+    Only the owner's self-chat reaches this handler, so admin is implicit.
+    """
+    raw = str(content or "").strip()
+    if raw.startswith(AI_ECHO_MARK) or (TAG and (raw.startswith(TAG) or ("\n" + TAG) in raw)):
+        return False
+    # 机器人的失败回执（即使丢了标签）也不能当成新指令，防止自触发循环。
+    if re.match(r"^(?:读文件|看屏幕|打开|操作|电脑操控|在电脑上操作).*没成功[（(]?", raw):
+        return False
+    # 视觉模型答非所问的「完成时态陈述句」回声（含「已经…打开了～」「这张截图…」）
+    # 这类回复常含「打开」被 _CU_NL_RE 误判为新指令。它们不是指令，直接忽略。
+    if re.search(r"已经.{0,8}(?:打开|启动|运行)了|这张截图|收到的截图|根据您提供的图片", raw):
+        return False
+    m = _CU_CMD_RE.match(raw)
+    explicit = bool(m)
+    question = (m.group(1) if m else raw).strip()
+    if explicit and (not question or question in ("帮助", "help", "?")):
+        send_dm(with_tag(
+            "电脑操控私聊用法（仅管理员本人）：\n"
+            "/电脑 <指令>，例如 /电脑 打开记事本并看屏幕、/电脑 看屏幕、"
+            "/电脑 列桌面目录、/电脑 读 C:/a.txt\n"
+            "也可直接发「打开记事本」「看屏幕」等大白话。\n"
+            "操作类仅管理员开放，结果直接回到这个私聊。"), SELF_ID)
+        return True
+    # 本地执行器不可用不应阻断 WorkBuddy 代操作入口，故不在此提前检查
+    # _computer_use.available()；禁用态由各执行入口统一返回明确提示。
+    if not explicit:
+        if not _is_nl_computer_command(question):
+            return False
+    sender = str(event.get("sender") or "赖福彬")
+    msg_id = str(event.get("message_id") or "")
+    # 把本线程所有出站消息（含「正在处理」ack）钉死在私聊，避免落到默认群 webhook。
+    prev_dm = g.set_private_chat(SELF_ID)
+    try:
+        # 方案 A（事件驱动）：委托给一次性 WorkBuddy 会话代操作，结果回本私聊。
+        if getattr(g, "_cua_delegate", None) and g._cua_delegate.is_enabled():
+            _task = g._cua_delegate.append_task(
+                question, private=True, target_open_id=SELF_ID, sender=sender)
+            # ACK 发送失败不能影响已入队的任务，也不能伪装成「电脑操控执行出错」。
+            try:
+                send_dm(AI_ECHO_MARK + "\n" + with_tag(
+                    "已开始操作电脑，完成后会把结果发回这里～"), SELF_ID)
+            except Exception as exc:
+                log("WARN", f"direct delegated ack failed task={_task['id']}: "
+                            f"{type(exc).__name__}: {exc}")
+            log("INFO", f"direct computer_use delegated task={_task['id']} "
+                        f"q={question[:60]}")
+            return True
+        # P2 链路收敛：agent_mode=true 时统一走 LLM 自主执行循环；
+        # 用户只给目标，由模型每轮观察界面自行决定下一步动作；旧 multi 仅在关闭时兜底。
+        use_agent = False
+        try:
+            use_agent = bool(g._cu_cfg().get("agent_mode", True))
+        except Exception:
+            use_agent = False
+        if use_agent:
+            log("INFO", f"computer_use agent loop: q={question[:60]}")
+            answer, ok = g.answer_computer_use_agent(
+                {"type": "computer_use"}, question,
+                sender=sender, event=event, msg_id=msg_id, private=True,
+                screenshot_sender=send_dm_screenshot)
+        else:
+            answer, ok = g.answer_computer_use_multi(
+                {"type": "computer_use"}, question,
+                sender=sender, event=event, msg_id=msg_id, private=True)
+    except Exception as exc:
+        answer, ok = (f"电脑操控执行出错：{type(exc).__name__}: {exc}"), False
+        log("ERROR", f"direct computer use crashed: {type(exc).__name__}: {exc}")
+    finally:
+        g.reset_private_chat(prev_dm)
+    # 最终结果必须带 AI 回声标记：否则「已经在这台电脑上把 X 打开了～」这类
+    # 回复回到私聊会被 _CU_NL_RE 再次匹配（含「打开」），当成新指令自触发死循环。
+    send_dm(AI_ECHO_MARK + "\n" + with_tag(answer), SELF_ID)
+    log("INFO", f"direct computer_use replied ok={ok} q={question[:80]}")
+    return True
+
+
 def process_event(event):
     sender = event.get("sender", "对方")
     sender_id = event.get("sender_open_dingtalk_id") or ""
     content = (event.get("content") or "").strip()
-    is_self = sender_id == SELF_ID
-    log("INFO", f"o2o msg from={sender} self={is_self} content={content[:80]}")
+    is_owner = sender_id == SELF_ID
+    # owner 的私聊出站消息也会被 o2o 监听收回；只有配置的「自聊会话」才算指令，
+    # 发给别人的普通私聊不再进入命令分支（未配置 self_conversation_id 时兼容旧行为）。
+    is_self = is_owner and _is_self_chat_conversation(event.get("conversation_id"))
+    # 忽略机器人自己发出的私聊回声（带 AI 标签 / 最近自发指纹）：否则失败提示
+    # 里的路径/词句会被再次当成管理员指令，形成「失败→回复→再失败」的死循环。
+    if is_self and (
+        content.startswith(AI_ECHO_MARK)
+        or (TAG and (content.startswith(TAG) or f"\n{TAG}" in content))
+        # WorkBuddy 代操作的失败/系统通知含原目标文本，会被 _CU_NL_RE 误判为新指令，
+        # 形成「失败→通知→再入队→再失败」自激循环，必须在最外层拦截。
+        or "【WorkBuddy 电脑代操作" in content
+        or _is_recent_self_sent(content)
+    ):
+        log("DEBUG", f"self-chat AI echo ignored content={content[:80]}")
+        return
+    log("INFO", f"o2o msg from={sender} self={is_owner} content={content[:80]}")
     # O2O recalls can only be subscribed per-peer, but archiving our own
     # private messages still lets a matching event recover the text from log.
     archive_message(event)
+
+    if is_owner and not is_self:
+        log("DEBUG", "owner non-self-chat message ignored cid="
+                     f"{str(event.get('conversation_id') or '')[:24]}")
+        return
 
     if is_self:
         cmd = normalize_command(content)
@@ -1602,6 +1839,26 @@ def process_event(event):
                 return
         except Exception as exc:
             log("ERROR", f"command help failed: {type(exc).__name__}: {exc}")
+        # 安全闸门的人工确认（P0）：确认后一次性放行被拦截动作并重跑原目标
+        try:
+            if g.handle_cu_guard_confirm(
+                    content, sender=sender, event=event,
+                    agent_fn=lambda goal, approved_actions=None: g.answer_computer_use_agent(
+                        {"type": "computer_use"}, goal,
+                        sender=sender, event=event, msg_id=msg_id, private=True,
+                        approved_actions=approved_actions,
+                        screenshot_sender=send_dm_screenshot),
+                    reply_fn=lambda text: send_dm(
+                        AI_ECHO_MARK + "\n" + with_tag(text), SELF_ID)):
+                return
+        except Exception as exc:
+            log("ERROR", f"direct cu guard confirm failed: {type(exc).__name__}: {exc}")
+        # /电脑 <指令> 或直接大白话操作这台电脑（仅管理员本人私聊）
+        try:
+            if handle_computer_use_command(event, content):
+                return
+        except Exception as exc:
+            log("ERROR", f"direct computer use failed: {type(exc).__name__}: {exc}")
         # "/获取张三私聊未读消息" / "/获取示例小分队群聊未读消息":
         # owner asks for unread messages, delivered privately, READ-ONLY.
         # Handle before the reply-switch commands so the literal text is
@@ -1720,12 +1977,15 @@ def process_event(event):
 
 def _spawn_listener():
     """Start one `dws event +listen-im --kind all-direct` consumer."""
-    cmd, kwargs = _dws_cmd(
+    cmd, kwargs = _dws_listener_cmd(
         ["event", "+listen-im", "--kind", "all-direct", "-f", "ndjson"]
     )
-    # shell=True and creationflags are compatible on Windows.
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    kwargs["creationflags"] = creationflags | kwargs.get("creationflags", 0)
+    # 不再用 CREATE_NEW_PROCESS_GROUP：detached 服务被 Job Object 约束时，
+    # 创建新进程组会触发 WinError 5（ACCESS_DENIED），listener 启动即 rc=5。
+    # kill_process_tree 用 taskkill /T 杀子进程树即可，不依赖新进程组。
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | \
+            kwargs.get("creationflags", 0)
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
     # dws event consume treats stdin EOF as a shutdown signal.  Without an
     # explicit stdin, the listener inherits the host session's stdin, which
@@ -1742,13 +2002,33 @@ def _spawn_listener():
 def _listen_once(seen):
     """Consume o2o events until the listener exits or we are asked to stop."""
     proc, stderr_file = _spawn_listener()
+    # 显式持有 stdin 写入端，防止 PIPE 被 GC 关闭 -> listener 收到 stdin EOF
+    # 立即退出（dws event consume 把 stdin EOF 当退出信号，见 listener stderr）。
+    stdin_handle = proc.stdin
     log("INFO", f"o2o listener started pid={proc.pid}")
     last_event_ts = time.time()
     try:
+        # 启动即退（event bus 未就绪 / 订阅冲突）常见：进程 poll 立刻非 None，
+        # 循环体根本不进。这里先探一次，明确记录 rc 和 stderr 尾部。
+        time.sleep(0.5)
+        early_rc = proc.poll()
+        if early_rc is not None:
+            tail = ""
+            try:
+                with open(STDERR_PATH, encoding="utf-8", errors="replace") as _f:
+                    _f.seek(0, 2)
+                    _f.seek(max(0, _f.tell() - 1500))
+                    tail = _f.read()[-1500:]
+            except Exception:
+                pass
+            log("WARN", f"o2o listener exited immediately rc={early_rc} "
+                        f"stderr_tail={tail[-300:]!r}")
         while _running and proc.poll() is None:
             line = proc.stdout.readline()
             if not line:
                 if proc.poll() is not None:
+                    log("WARN", f"o2o listener died rc={proc.poll()} "
+                                f"after {time.time() - last_event_ts:.1f}s")
                     break
                 if LISTENER_IDLE_RESTART > 0 and (
                         time.time() - last_event_ts > LISTENER_IDLE_RESTART):

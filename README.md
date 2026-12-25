@@ -15,6 +15,43 @@
 - **转发**：管理员用 `/发送 <姓名或群名> [内容]` 把聊天消息转给个人或群聊，目标自动识别；旧口令 `/转发给`、`/转发到` 仍兼容并强制指定个人/群聊目标。不写内容则转发引用消息。引用消息+手写内容时先发引用消息，再单独发手写内容。口语条数（上面/最近 N 条、左边 N 条=他人、右边 N 条=本人）使用钉钉原生合并转发，后面加手写内容则先发历史消息再单独发手写内容；手写多条用单独一行 `===` 分隔合并为一条 markdown、不加转发头。
 - **指令帮助**：任意指令后加「帮助」即返回用法，如 `/审批 帮助`、`/构建 帮助`、`/补丁详情 帮助`；`/帮助` 列出全部指令，`/帮助 审批` 查单条。群聊/私聊均可，只读、对所有人生效。用法文本见 `command_help.py`，指令名从 `config.json` 读取。
 - **其他**：网页抓取（curl 回退）、消息检索与归纳、@ 人、红包提醒、撤回监听等。
+- **电脑操控（computer-use）**：群里用大白话就能让机器人看屏幕、列/读本机文件、打开应用或操作独立桌面；只读类全群可用，操作类默认管理员白名单。详见下方「群里触发 computer-use」。
+
+## 群里触发 computer-use
+
+不需要斜杠指令，也不必写 `computer_use`，@ 机器人后直接用大白话描述即可。能力路由会把请求识别成 `type=computer_use`，再按动作分派。
+
+| 动作 | 群里怎么说 | 实际行为 |
+|---|---|---|
+| 看屏幕 | `@biu++ 看看电脑屏幕上是什么` | 独立桌面截屏 → 视觉模型描述画面 |
+| 看屏幕（简短） | `@biu++ 看看我电脑上现在开着什么，简单说` | 同上，提示词带「只输出那个结果」约束 |
+| 列目录 | `@biu++ 电脑桌面上有哪些文件` | 只读列目录，全群可用 |
+| 列目录（序数） | `@biu++ 电脑桌面的第一个文件是什么` | 直接给那一条，不甩整张清单 |
+| 读文件 | `@biu++ 读一下 D:/bot/notes.txt` | 只读文件内容 |
+| 打开应用 | `@biu++ 打开记事本` | 在独立桌面开应用（管理员白名单） |
+| 打开并看内容 | `@biu++ 打开workbuddy查看我的积分` | 开应用 → 截屏 → 视觉模型回答 |
+| 打开并看内容（简短） | `@biu++ 打开我的codebuddy查看我的积分 只要回答积分数就行` | 同上，只要结果数字 |
+| 操作界面 | `@biu++ 在电脑上点一下保存按钮` | 独立桌面 GUI 任务（管理员白名单） |
+
+**单实例 Electron 的二次确认**：如果目标应用（如 CodeBuddy CN）已经在你的主桌面打开，机器人会先回一句：
+
+> 「CodeBuddy CN 已经在主桌面打开着（单实例应用，独立桌面开不了第二个）。要我在主桌面继续操作吗？回复「确认」我就去；回复「算了」就取消。」
+
+- 回复「**确认**」（旧说法「在主桌面继续」也认）：把该窗口置前，按原提示词里的多步计划继续，例如「点击左下角的头像」会由视觉模型定位后点击，再截主屏用视觉模型回答你的问题。
+- 回复「算了」：取消，不动主桌面。
+- 待确认 5 分钟内有效；同一人再发新请求会覆盖旧确认。
+
+**应用名自动识别**：不需要在代码里登记应用清单。机器人会从本机正在运行的窗口/进程、开始菜单快捷方式、卸载注册表里动态收集应用名，再从你的话里取最长匹配。所以「打开 workbuddy」「打开 codebuddy」「打开装过的某个软件」都能识别；识别不到时才用原话语法兜底。
+
+**多步操作**：一句话里可以串多个动作，能力路由会给出 `actions` 有序槽位，执行层按顺序做完再一次性回复。例如：
+
+- `@biu++ 打开workbuddy，识别一下画面，看看我的积分` → `['app','screen']`：打开应用 → 截屏识别画面 → 视觉模型读信息。
+- `@biu++ 打开记事本然后点保存按钮` → `['app','gui']`：打开应用 → 界面操作。
+- 只有一步时仍按原来的单动作处理。
+
+多步过程中只发一条「正在处理」提示；如果中途触发“主桌面二次确认”，会停在确认这一步，不会绕过确认继续执行后面的动作。
+
+**耗时提示**：看屏幕、打开应用、操作界面、查群聊记录、读文档、合并分支、搜图/画图等需要等一会儿的请求，机器人会先回一条「收到，正在处理（…），请稍等～」，结果出来后再正常回复。
 
 ## 目录
 
@@ -731,6 +768,118 @@ python -u unified_workers.py
 
 **验证**：真实 `jenkins_status("dev.ctmy_erp_vue")` 拿到 #1969 SUCCESS/133440ms，走完整 status 分支后输出只剩标题、结果/耗时、链接，无 `## 修复建议`。`test_jenkins_success_no_fix.py` 28 项 ALL PASS（SUCCESS/构建中/失败无日志不带建议；FAILURE+TS 错误、UNSTABLE+未知错误、排它冲突、Dify advisor 可用/不可用时仍正常给建议）。
 全量 82 个测试文件 0 失败；重载 group `15864` / direct `39396`（workers 未动）。
+
+## Magpie 动态模型目录与 @all 无回复修复（2026-12-22 19:31）
+
+**现象**：`@biu++ 发一句冬至祝福语到群里并艾特所有人` 没有任何回复；随后 `@biu++ Are you ok?` 也卡在同一位置。
+
+**根因**：
+1. 配置五条链首位写死 `magpie:group/free-then-cheap`，该路由组已从 Magpie `/v1/models` 下线，每次请求必先白打一次 404。
+2. 失败续接按 `/v1/models` 顺序塞 12 个候选，未按能力元数据过滤（audio 输出模型需 `modalities`、toolcall 模型需 `tools`，必 400），且每个候选都用全局 25s 超时；一次能力路由要连续踩多个 400/超时，耗时可达数分钟。
+3. 19:14:19 服务重启正好打断 19:13:25 那条处理中的请求；`@all` 分支本身即使 LLM 失败也有兜底发送，但根本没走到发送层。
+
+**修复（通用化，不做逐场景硬编码）**：
+- 新增 `magpie_catalog.py`：`raw_catalog()` / `candidates()` / `expand_chain()`，按 `/v1/models` 60s TTL 缓存动态展开当前 text-in/text-out 模型，过滤 audio/image 等非文本输出；`bot.py` 与 `req_scanner.py` 共用，`llm_request()` 每次调用前直接把链上的 `magpie:*` 替换为当前目录顺序，不再依赖配置里某个具体模型名。
+- `llm_request()` 增加 `max_consecutive_failures`（默认 4）连续 Magpie 失败预算、`probe_timeout_seconds`（默认 15s）动态候选短超时、`total_timeout_seconds`（默认 120s）总预算；预算用尽立即转 `agnes/deepseek` 等后续供应商，避免单次请求长时间挂死。
+- `_llm_fail_cooldown()` 拆分 404（模型下线，0 冷却）与 400（参数不兼容，`incompatible_cooldown_seconds` 默认 900s 短黑名单），避免每个新请求重复踩已知不可用模型。
+- `at_all_notice()` 补「并艾特所有人 / 发到群里」等尾部指令的通用剥离；`compose_at_all_broadcast()` `max_tokens` 220→400，减少推理模型截断。
+- `config.json` / `config.example.json` 同步新增上述开关，`magpie.models` 清空并注明运行时动态展开；`test_llm_chain_cooldown.py` 的 `fake_once` 适配 `**kwargs`。
+
+**验证**：本地模拟 `@biu++ 发一句冬至祝福语到群里并艾特所有人` → 路由 `type=at, at_all=True`，通知正文「各位，冬至到了，记得吃碗热饺子或汤圆，暖暖身子。愿大家岁岁平安、日子常暖，冬至快乐！」，@all 发送链路正常；服务已重载（group/direct/workers 全运行）。
+
+## 恢复「统一自定义记忆」实现（2026-12-23 09:33）
+
+**现象**：`@biu++ /记忆 查看` 仍返回旧文案「本群还没有设置过称呼约定。群聊松散沉淀 500 条……用法：/记忆 叫我…」，怀疑是 Dify 拦截。
+
+**根因（不是 Dify）**：`/记忆` 在能力路由之前由 `bot.py` 确定性拦截，从不进 Dify。12-19 已上线的「移除称呼记忆、统一自定义记忆」方案（`bot.py.bak.memdel`）只留在工作区备份、未进 git，后续一次合并/还原把 `bot.py` 带回了旧的 `preference_memory` + 内联 `/记忆` 分支；`preferences.json` 12-19 18:02 已被清空，所以旧分支自然显示「还没有设置过称呼约定」。
+
+**修复**：从 `bot.py.bak.memdel` 迁回统一记忆实现（保留 12-21/12-22 新增的 dws_tool、computer-use、Magpie 动态目录等能力）：
+- `bot.py` 移除 `preference_memory` 导入/配置、`preference_rule_text()`、`ensure_address_in_reply()` 及 3 处发送层调用、`self_memory_forget()`；
+- 新增 `self_memory_add()`（管理员写任意文本、`explicit=True`）、`self_memory_search_context()`（websearch 按需读自定义记忆，显式条目常驻、自动沉淀需 ≥2 词重叠）、`_default_location_from_memory()`、`_MEMORY_USAGE`、`handle_memory_command()`；`/记忆` 改为「`/记忆 <任意文本>` 写入｜`/记忆 查看` 列自定义记忆+自动沉淀｜`/记忆 帮助` 只看用法」；
+- `handle_memory_update()` 收敛为只做自动沉淀并跳过 `/记忆` 命令；`group_services.py` 不再按其返回值提前 return；`command_help.py` 与 `config.example.json` 同步去掉旧称呼记忆说明；归档过时测试 `test_memory_forget_command.py.removed.rmforget`。
+- 当前 `bot.py` 备份为 `bot.py.bak.pre-unified-memory`。
+
+**验证**：模拟 `/记忆 查看` 正确列出自定义记忆与过滤图片占位符后的自动沉淀；`/记忆 帮助` 只给新用法；`self_memory_search_context()` 与 `_default_location_from_memory()` 命中显式约定；非管理员写入被拒、管理员写入落 `explicit=True`。关键回归 6/7 通过（`test_slot_declarations.py` 2 项为历史遗留失败）。服务重载：group 29460 / direct 21300 / workers 39084。
+
+## 群免@ /记忆 与事件监听退出修复（2026-12-23 10:00）
+
+**现象**：`/记忆 当前地理位置是广东省深圳市龙华区数字智造中心`（无 @）发群里没反应；同时 `group_services_stdout.log` 自 09:47 起反复 `group listener exited after 0s`，群消息根本没进分发。
+
+**根因（三层）**：
+1. `group_services.py::_dispatch_inner` 只在 `is_genuine_mention` 时走 `handle_main_bot → bot.process_event → handle_memory_command`，无 @ 的 `/记忆` 命令无人接管。
+2. 12-21 的「事件监听器绕过 `.CMD` shim（node.exe + dws.js 直调）」同样只留在工作区，当前 `group_services.py` / `direct_reply.py` 回退到 `dws.CMD` + `shell=True`，detached 服务下 rc=5 / stdout EOF。
+3. `dws_direct.resolve_entry()` 依赖 `shutil.which("node")` / `shutil.which("dws")`，服务进程继承最小 PATH 时返回空，仍落回 `.CMD`；另外诊断时遗留的订阅占住共享事件总线，导致新消费者启动即退出（`Consumers: none`）。
+
+**修复**：
+- `group_services.py`、`direct_reply.py` 新增 `_dws_listener_cmd()`（`dws_direct.build_cmd(scope="all", legacy_list=True)`），主群/撤回/私聊三个监听器统一直调 `node.exe + dws.js`，避免 `.CMD` shim；`test_dws_direct_read.py` 全 PASS。
+- `dws_direct.py` 新增 `_discover_workbuddy_entry()`：PATH 中找不到 node/dws.js 时从 `~/.workbuddy/binaries/node` 自动发现最新版本 `node.exe` 与 `dingtalk-workspace-cli/bin/dws.js`。
+- `group_services.py::_dispatch_inner` 在帮助拦截之后新增 `0.25` 分支：无 @ 的 `/记忆 ...` 交 `g.handle_memory_command(event, content, cid=...)`，查看/帮助全员可用、写入仅管理员；@路径仍由 `bot.process_event` 走同一函数。
+- `bot.py`：`_DEFAULT_LOCATION_RE` 兼容「当前地理位置/地理位置/当前所在位置」，地点抽取上限放宽到 40 字，完整保留「广东省深圳市龙华区数字智造中心」。
+- 清理遗留订阅（`dws event stop --all -y`）后重启服务，`dws event status` 确认 4 个消费者全在线，群监听不再秒退。
+
+**验证**：模拟无 @ `/记忆 查看` 列出自定义记忆与过滤后的本群自动沉淀；管理员已写入「当前地理位置是广东省深圳市龙华区数字智造中心」（`explicit=True`），`self_memory_search_context()` 在天气检索时注入该约定，`_default_location_from_memory()` 返回完整地点。关键回归 5/5 PASS。当前服务 group 37096 / direct 48024 / workers 576。
+
+## 天气查不出与本地推荐超时修复（2026-12-23 10:12）
+
+**现象**：`@biu++ 今天的天气怎样` 回「未能查询到实时天气数据」；`@biu++ 附近有什么美食推荐` 长时间无响应。
+
+**根因**：
+1. 上午加入的 `magpie_catalog.expand_chain()` 把实时目录无条件提到链首，覆盖了 `deepseek_web_answer()` 的 `prefer_chain=["deepseek:deepseek-flash"]`：实际请求发给了 Magpie，而 `_llm_once` 只在 `provider == "deepseek"` 时注入 `tools`，所以 `search=None fetch=None`，模型没有联网工具可用，只能回答「查不出」。
+2. 本地推荐分支的 `_llm_expand_local_queries()` 补搜词带入 `biu++` 前缀（`['biu++ 商场 美食 推荐 攻略', ...]`）；最终生成时 Magpie 多个模型连续 10s 超时，单次要等 58s 才落到 Agnes。
+
+**修复**：
+- `magpie_catalog.expand_chain()` 改为**原地展开**：在链上第一个 `magpie:*` 的位置按当前目录插入，不再把 Magpie 提到最前，保持 `prefer_chain` 语义；`prefer_chain=[deepseek:deepseek-flash]` 时 DeepSeek 联网工具链路优先，实测 `search=2 citations=9`、8.48s 返回深圳龙华实时天气，并正确读取默认位置记忆。
+- `bot.py::_llm_expand_local_queries()` 清洗补搜词开头的 `@mention`、机器人名与连接词（和/并/以及/与）。
+- `bot.py::llm_request()` 新增 Magpie 供应商级熔断：连续 `provider_timeout_threshold`（默认 3）次 `TimeoutError` 后，置 `_magpie_provider_until` 冷却 `provider_cooldown_seconds`（默认 600s），期间跳过全部 Magpie 候选直接走 Agnes/DeepSeek；Magpie 成功即清零。同时 `probe_timeout_seconds` 10s、`max_consecutive_failures` 3，收敛单次最坏耗时。
+
+**验证**：天气实测 8.48s 出真实预报；补搜词清洗 3/3；熔断模拟 3 次超时后下一次调用直达 Agnes；关键回归 `test_llm_chain_cooldown` / `test_dws_direct_read` / `test_websearch_quality` / `test_computer_use` 全 PASS。服务重载 group 46680 / direct 9720 / workers 43372。
+
+## computer-use 在 detached 服务下 rc=3221225781 修复（2026-12-23 10:26）
+
+**现象**：`@biu++ 在电脑查看magpie的用量` 返回「打开 Magpie 没成功：RuntimeError: MCP server closed stdout (rc=3221225781)」；看屏幕同样失败。
+
+**根因**：`3221225781 = 0xC0000135 (STATUS_DLL_NOT_FOUND)`。detached 服务继承最小 PATH（`C:\Windows\System32`），而 `workbuddy-cua.exe` 依赖 WorkBuddy 托管 Python 运行时目录里的 DLL；实测最短 PATH 复现同错误码，补上 `~/.workbuddy/binaries/python/versions/3.14.3` 即启动成功。
+
+**修复**：`computer_use.py` 新增 `_workbuddy_bin_dirs(root)`，`_server_env()` 自动把插件 `bin` 及 `~/.workbuddy/binaries/{python,node}/versions/*` 追加到 `PATH`，无需写死单个版本。
+
+**验证**：最小 PATH 的 detached 子进程中 `run_js` / `observe_screen()` 均成功（`ok=True`，1280×720 截图）；`test_computer_use.py` 108/108 PASS。服务重载 group 47772 / direct 6276 / workers 10572。
+
+## computer-use stdout 偶发关闭（rc=None）自动重连（2026-12-23 10:34）
+
+**现象**：PATH 修复后重试 `@biu++ 在电脑查看magpie的用量`，仍报 `MCP server closed stdout (rc=None)`（打开应用与看屏幕同时失败）。
+
+**分析**：`rc=None` 表示 stdout EOF 时 `proc.poll()` 尚未返回退出码，属于 stdio 会话偶发提前关闭/竞争；本地最小 PATH + detached 环境下 `open_app("Magpie")` 与 `observe_screen()` 均可成功，说明 DLL 问题已解决，残留的是会话稳定性问题。
+
+**修复**：`computer_use.py` 在 `_StdioSession.request()` 收到 stdout EOF 时先 `wait(0.3)` 以拿到真实退出码；`_call_mcp_tool()` 对 `closed stdout` 自动 `reset_session()` 并重连一次，仍失败时附带 stderr 尾部。
+
+**验证**：`test_computer_use.py` 108/108 PASS；服务重载 group 31260 / direct 24352 / workers 9164。
+
+## 管理员私聊电脑操控入口（2026-12-23 10:37）
+
+**需求**：添加私聊「我自己」操作电脑的入口。
+
+**实现**：
+- `direct_reply.py` 新增 `handle_computer_use_command(event, content)`，只在 `process_event` 的 `if is_self:`（管理员本人私聊）分支调用，权限天然仅管理员；
+- 支持显式 `/电脑 <指令>`（别名 `/操作电脑`、`/电脑操控`、`/cua`，`/电脑 帮助` 给用法）与保守正则识别的大白话（「打开记事本」「看屏幕」「列桌面目录」「读 C:/a.txt」「点击/输入」等），复用 `g.answer_computer_use_multi()`，结果 `send_dm(with_tag(answer), SELF_ID)` 直接回到该私聊；
+- `command_help.py` 帮助目录新增 `/电脑` 条目。
+
+**验证**：模拟 `/电脑 帮助`、显式指令、自然语言与无关消息分流正确；最小 PATH + detached 环境实测 `/电脑 看屏幕` 13 秒返回真实桌面描述（zhipu:glm-4v-flash）；`test_command_help` / `test_computer_use` / `test_dws_direct_read` 全 PASS。服务重载 group 7668 / direct 25344 / workers 32928。
+
+## 私聊电脑操控不跨群 + 失败回声自触发循环修复（2026-12-23 11:05）
+
+**现象 1**：私聊操作电脑时，其它群收到「收到，正在处理（按你说的顺序操作电脑），请稍等～」；要求「私聊只在私聊回复，哪个群提问在哪个群回复（不要跨群）」。
+
+**根因 1**：`direct_reply.process_event()` 不绑定 `bot._ACTIVE_BOT_CTX`；私聊调用 `answer_computer_use_multi()` 时 `_cu_ack` 走 `send_webhook()` → `_webhook_post()` 回退到默认群 `CFG["webhook"]`。
+
+**修复 1**：`bot.py` 新增线程局部 `_PRIVATE_DM_CTX` 与 `set_private_chat()` / `reset_private_chat()`；`direct_reply.handle_computer_use_command()` 执行期间绑定私聊目标，`_send_webhook_impl()` / `_send_webhook_markdown_impl()` 在该上下文下改走 `_dm_send()`，直接回私聊、零群 webhook。群聊侧仍由 `group_services.dispatch()` 按 `GROUP_IDS[cid]` 绑定对应实例，天然按来源群隔离。
+
+**现象 2**：私聊失败提示「读文件没成功（s:/your-api-url.com）：…os error 3」每 2 秒重复发一次。
+
+**根因 2**：`_dm_send()` 未加机器人回声标记，且 `direct_reply.TAG` 配置为空；机器人发出的失败提示被 `all-direct` 监听当成管理员新指令，其中 `s:/your-api-url.com` 被 `_CU_PATH_RE` 当本机路径再读一次，形成自触发循环。
+
+**修复 2**：`direct_reply.py` 新增恒定 `AI_ECHO_MARK = "🤖 [AI 发送]"`，`process_event()` 忽略带该标记（或非空 TAG）的自身回声；`handle_computer_use_command()` 额外拦截机器人失败回执文本；`bot._dm_send()` 统一前置 `with_tag("") + AI_ECHO_MARK + "\n"`。
+
+**验证**：新增 `test_private_chat_routing.py` 12 项 ALL PASS（私聊零群 webhook、群 B 隔离、DM 上下文绑定/清理、回声标记、失败回执拦截、正常指令不受影响）；最小 PATH + detached 实测 `/电脑 看屏幕` 产生 0 条群消息、2 条 DM（ack + 结果）；重启后日志确认循环停止。服务 group 25472 / direct 48092 / workers 17152。
 
 ## 安全
 

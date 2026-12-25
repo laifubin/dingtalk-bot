@@ -43,6 +43,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 
 import bot as g
+import dws_direct
 import oa_approval as oa_appr
 import feedback_patch_ctl as fpc  # owner-only feedback patch review/merge + hot reload
 import dev_request as dreq  # owner-only dev-request queue (/需求)
@@ -247,6 +248,15 @@ def _dws_cmd(args):
                 {"shell": True,
                  "creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)})
     return full, {}
+
+
+def _dws_listener_cmd(args):
+    """Event listeners must bypass the .CMD shim (detached rc=5 / EOF)."""
+    cmd, kwargs, used = dws_direct.build_cmd(
+        args, scope="all", legacy_list=True)
+    if used:
+        return cmd, kwargs
+    return _dws_cmd(args)
 
 
 def send_group_text(text):
@@ -707,15 +717,17 @@ def dispatch(event, seen):
     if not inst:
         return
     prev = g.set_active_bot(inst)
+    if g.normalize_prefix_mention(event):
+        log("INFO", f"prefix mention -> {inst.get('mention_token')} "
+                    f"from={event.get('sender')} raw={event.get('_raw_content', '')[:60]}")
     g.set_reply_context(event)
     try:
         # 反馈改进：「0 / 0+理由」在路由前统一拦截，不干扰正常对话。
         if g.handle_feedback_event(event):
             return
-        # 记忆写入同步前置：剥离 mention 后落盘，本轮回复就能读到，
-        # 下一轮必然生效；True 表示这条消息是记忆指令且已回复。
-        if g.handle_memory_update(event):
-            return
+        # 记忆写入同步前置：剥离 mention 后落盘，本轮回复就能读到；
+        # /记忆 命令由 handle_memory_command 统一处理，这里只做自动沉淀。
+        g.handle_memory_update(event)
         _dispatch_inner(event, seen)
     finally:
         g.clear_reply_context()
@@ -776,6 +788,17 @@ def _dispatch_inner(event, seen):
         g.send_webhook(help_text)
         log("INFO", f"command help sent in group: {content[:40]}")
         return
+
+    # 0.25) /记忆 命令（群免@ 同样支持；@路径由 bot.process_event 处理）。
+    #       查看/帮助全员可用，写入仅管理员；由 handle_memory_command 统一执行。
+    if (not g.is_genuine_mention(event)
+            and re.match(r"^/记忆(?:\s|$)", g._strip_mentions(content).strip())):
+        try:
+            if g.handle_memory_command(event, content,
+                                       cid=str(event.get("conversation_id") or "")):
+                return
+        except Exception as exc:
+            log("ERROR", f"memory command failed: {type(exc).__name__}: {exc}")
 
     # 0.3) 群聊游戏：命令、游戏内输入（含不 @ 机器人的「群里随便猜」）。
     #      owner 2026-12-15：只在「当前群有活跃游戏 + 消息符合该游戏输入形态」
@@ -1038,16 +1061,18 @@ def _listener_stderr_alive():
 
 
 def _spawn_listener():
-    cmd, kwargs = _dws_cmd([
+    cmd, kwargs = _dws_listener_cmd([
         "event", "+listen-im",
         "--kind", "all-group",   # 多群：全群流，dispatch 按 GROUP_IDS 过滤
         # dws 限制：--kind all-group 不支持 recall 事件（会启动即退出）
         "--events", "message",
         "-f", "ndjson",
     ])
-    # shell=True and creationflags are compatible on Windows.
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    kwargs["creationflags"] = creationflags | kwargs.get("creationflags", 0)
+    # 不再用 CREATE_NEW_PROCESS_GROUP：detached 服务被 Job Object 约束时创建
+    # 新进程组触发 WinError 5，listener 启动即 rc=5（同 direct_reply 修复）。
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | \
+            kwargs.get("creationflags", 0)
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -1070,16 +1095,18 @@ def _spawn_recall_listener(cid):
     is the only reliable real-time source; the local archive diff scan in
     direct_reply.py remains a fallback.
     """
-    cmd, kwargs = _dws_cmd([
+    cmd, kwargs = _dws_listener_cmd([
         "event", "+listen-im",
         "--kind", "group",
         "--chat-id", str(cid),
         "--events", "recall",
         "-f", "ndjson",
     ])
-    # shell=True and creationflags are compatible on Windows.
-    creationflags = subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0
-    kwargs["creationflags"] = creationflags | kwargs.get("creationflags", 0)
+    # 不再用 CREATE_NEW_PROCESS_GROUP：detached 服务被 Job Object 约束时创建
+    # 新进程组触发 WinError 5，listener 启动即 rc=5（同 direct_reply 修复）。
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0) | \
+            kwargs.get("creationflags", 0)
     stderr_file = open(STDERR_PATH, "a", encoding="utf-8")
     proc = subprocess.Popen(
         cmd,
@@ -1166,6 +1193,7 @@ def _recall_listener_loop(cid):
 
 
 def _listen_once(seen):
+    t_start = time.time()
     proc, stderr_file = _spawn_listener()
     log("INFO", f"multi-group listener started pid={proc.pid} groups={len(GROUP_IDS)}")
     lines = _spawn_line_reader(proc)
@@ -1190,6 +1218,8 @@ def _listen_once(seen):
                 continue
             event = parse_line(line)
             if not event:
+                if line.strip():
+                    log("DEBUG", f"listener ignore line: {line.strip()[:300]}")
                 continue
             last_event_ts = time.time()
             msg_id = event["message_id"]
@@ -1225,6 +1255,16 @@ def _listen_once(seen):
         log("ERROR", f"main loop crashed: {type(exc).__name__}: {exc}")
     finally:
         log("INFO", "terminating group listener")
+        if proc.poll() is not None and time.time() - t_start < 5:
+            _tail = ""
+            try:
+                stderr_file.flush()
+                with open(STDERR_PATH, "r", encoding="utf-8", errors="replace") as _f:
+                    _tail = "".join(_f.readlines()[-8:]).strip()
+            except Exception:
+                pass
+            log("WARN", "group listener early exit rc=%s stderr_tail=%s"
+                % (proc.returncode, _tail[-400:]))
         # dws is a .cmd shim: kill the wrapper together with the real dws.exe
         # and its event-bus child, otherwise they leak and the shared bus
         # eventually wedges (0 events for hours).

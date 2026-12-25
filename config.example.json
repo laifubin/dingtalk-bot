@@ -20,6 +20,18 @@
   "llm": {
     "url": "https://openrouter.ai/api/v1/chat/completions",
     "providers": {
+      "magpie": {
+        "url": "http://127.0.0.1:3425/v1",
+        "api_key": "",
+        "models": [],
+        "dynamic_catalog": true,
+        "max_catalog_models": 8,
+        "max_consecutive_failures": 3,
+        "probe_timeout_seconds": 10,
+        "note": "Magpie 本地 OpenAI 兼容网关，优先供应商；URL 填 /v1 会自动补 /chat/completions；运行时按 /v1/models 动态展开当前 text 模型，无需随模型池变化改配置。",
+        "provider_timeout_threshold": 3,
+        "provider_cooldown_seconds": 600
+      },
       "openrouter": {
         "url": "https://openrouter.ai/api/v1/chat/completions"
       },
@@ -33,16 +45,19 @@
       }
     },
     "api_key": "",
-    "model": "baidu/ernie-5.5-flash-preview:free",
+    "model": "magpie:auto/intellect-4:free",
     "strong_chain": [
+      "magpie:auto/intellect-4:free",
       "nvidia/nemotron-3-ultra-550b-a55b:free",
       "deepseek:deepseek-chat",
+      "liquid/lfm-3-1.7b:free",
       "xiaomi/mimo-v2.6-flash-mopd",
       "google/gemma-3-27b-it",
-      "liquid/lfm-3-1.7b:free",
-      "deepseek/deepseek-chat"
+      "deepseek/deepseek-chat",
+      "openrouter/auto-code"
     ],
     "model_chain": [
+      "magpie:auto/intellect-4:free",
       "nvidia/nemotron-3-ultra-550b-a55b:free",
       "deepseek:deepseek-chat",
       "liquid/lfm-3-1.7b:free",
@@ -54,6 +69,7 @@
     "intent_model": {
       "enabled": true,
       "model_chain": [
+        "magpie:auto/intellect-4:free",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "deepseek:deepseek-chat",
         "deepseek/deepseek-chat",
@@ -65,6 +81,7 @@
     "reference_model": {
       "enabled": true,
       "model_chain": [
+        "magpie:auto/intellect-4:free",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "deepseek:deepseek-chat",
         "xiaomi/mimo-v2.6-flash-mopd",
@@ -76,6 +93,7 @@
     "router_model": {
       "enabled": true,
       "model_chain": [
+        "magpie:auto/intellect-4:free",
         "nvidia/nemotron-3-ultra-550b-a55b:free",
         "deepseek:deepseek-chat",
         "xiaomi/mimo-v2.6-flash-mopd",
@@ -94,7 +112,9 @@
     "transient_cooldown_seconds": 30,
     "rate_limit_cooldown_seconds": 7200,
     "fail_cooldown_threshold": 1,
-    "request_timeout_seconds": 25
+    "request_timeout_seconds": 25,
+    "incompatible_cooldown_seconds": 900,
+    "total_timeout_seconds": 120
   },
   "intent_context": {
     "enabled": true,
@@ -213,10 +233,28 @@
     "size": "1024x1024",
     "daily_limit": 20,
     "timeout_seconds": 90,
-    "state_file": "text2image_state.json"
+    "state_file": "text2image_state.json",
+    "provider_chain": ["zhipu"],
+    "context_prompt_template": "{prompt}\n\n【必须严格依据的参考资料】\n{context}\n上面的名称、层级与文字必须准确出现在图中，不要编造。",
+    "context_max_chars": 1500,
+    "context_clean_patterns": [
+      ["\\*\\*|__|`", ""],
+      ["^\\s*>\\s*", ""],
+      ["^\\s*#{1,6}\\s*", ""],
+      ["@[^\\s，,、；;：:]{1,24}", ""]
+    ],
+    "hierarchy_enabled": true,
+    "hierarchy_signals": ["架构图", "组织架构", "组织结构", "部门树", "层级图", "关系图", "人物架构", "部门架构", "层级关系", "上下级", "组织图"],
+    "hierarchy_prompt_template": "【层级关系（必须严格遵守，不要自行猜测）】\n{hierarchy}\n硬性要求：只画上面写明的层级和连线；并列节点必须处于同一水平行并连到同一个父节点；不得增加、删除、复制或改名任何节点，不得把并列节点拆成更深的上下级。",
+    "hierarchy_style": "画面清晰、美观、易读，使用适合企业内部分享的专业视觉设计。",
+    "hierarchy_max_chars": 1200,
+    "structured_context_keys": ["tree", "hierarchy", "structure"],
+    "ref_images_from_context": true
   },
   "direct_reply": {
     "self_open_dingtalk_id": "<填写钉钉ID>",
+    "self_conversation_id": "",
+    "self_echo_ttl_seconds": 180,
     "enable_command": "/开启私聊自动回复",
     "disable_command": "/关闭私聊自动回复",
     "enable_person_pattern": "/开启{name}私聊自动回复",
@@ -305,6 +343,15 @@
     "requester_mention_mode_note": "smart=识别出别的艾特目标时只@目标、没识别到则@发起人并回复；always=总是@发起人；never=严格不@发起人",
     "specified_person_admins_only": true,
     "max_at_per_message": 5
+  },
+  "mention_prefix": {
+    "enabled": true,
+    "scope": "group",
+    "prefixes": ["biu"],
+    "case_sensitive": false,
+    "allow_direct_cjk": true,
+    "allow_bare_prefix": true,
+    "note": "群聊中以配置前缀开头（后跟空白/中文/标点/结尾）等价于 @ 当前群机器人；命中后改写为当前群 mention_token，下游按原 @ 链路处理。单个 bot 实例可设 mention_prefixes 覆盖。"
   },
   "relay": {
     "enabled": true,
@@ -581,19 +628,12 @@
       "mention_token": "@bot-b"
     }
   ],
-  "preference_memory": {
-    "enabled": true,
-    "state_file": "preferences.json",
-    "max_items": 200,
-    "force_address_in_reply": true,
-    "note": "结构化长期偏好（称呼约定）：按 (对象, 本群) 存储，同步写入、硬规则注入所有回复分支；群聊说一句『以后叫我X』即刻生效，/记忆 查看/清除 可管理"
-  },
   "self_memory": {
     "enabled": true,
     "state_file": "self_memory.jsonl",
     "max_items": 500,
     "top_k": 4,
-    "note": "自我进化记忆：从群聊消息沉淀公共约定/流程/术语/事实，回答时按关键词注入；排除敏感与指令性内容，管理员可用 /记忆 查看、/忘记 关键词 删除"
+    "note": "长期记忆：/记忆 <任意文本> 由管理员写入（自定义约定，长期遵守）；也从群聊沉淀公共约定/流程/术语/事实，回答时按需注入。/记忆 查看 查看已设置内容。"
   },
   "reply_feedback": {
     "enabled": true,
@@ -660,7 +700,7 @@
       "deepseek_read_url"
     ],
     "timeout_seconds": 75,
-    "max_tokens": 1800,
+    "max_tokens": 4000,
     "temperature": 0.3,
     "webpage_summary": true,
     "websearch_answer": true,
@@ -979,5 +1019,64 @@
     "riddle_seen_limit": 24,
     "allow_non_mention_input": true,
     "note": "群聊多人小游戏：成语接龙/猜数字/脑筋急转弯抢答。机器人出题并全权当裁判，答案不公开；开局发完整规则，同群已有游戏时禁止重复开局。脑筋急转弯从内置题库随机抽题，按群记住近期出过的 riddle_seen_limit 道题（默认 24，约 4~5 局）避免连续多局重题，耗尽后回收最旧一半，记录存于 game_riddle_seen.json。状态按 conversation_id 隔离存于 game_state.json；游戏期间只把符合玩法的输入交给状态机，其它提问照常走原链路，不做全群屏蔽。"
+  },
+  "computer_use": {
+    "enabled": true,
+    "allow_all_members": false,
+    "nl_command_max_chars": 120,
+    "nl_command_max_lead_chars": 12,
+    "max_steps": 8,
+    "timeout_seconds": 240,
+    "fs_list_limit": 60,
+    "fs_read_max_bytes": 12000,
+    "note": "群聊控制电脑（computer-use MCP）：看屏幕/截屏分析、列本机目录、读本机文件、打开应用/操作界面。读类全群可用；操作类（app/gui）强制仅 query_whitelist 管理员，非管理员一律禁止（allow_all_members 已失效）。GUI 需在主机上用管理员跑一次 wincua --enable-child-session 授权独立桌面；fs.* 无需授权。 复杂 GUI 任务按 max_steps/批、max_rounds 批用同一 task_id 续跑（累计上限 500 步），gui_wait_ms 可在每步后等待界面变化；未授权时走官方授权卡片流程。",
+    "max_rounds": 3,
+    "gui_wait_ms": 0
+  },
+  "orchestration": {
+    "enabled": true,
+    "followup_signals": ["顺便", "然后", "接着", "另外", "还有", "之后", "再看", "再查", "看一下", "检查一下", "确认一下", "帮我", "如果", "要是", "一旦", "没有的话", "没的话", "不行的话"],
+    "followup_patterns": [],
+    "action_verbs": ["接受", "拒绝", "创建", "新建", "删除", "取消", "修改", "更新", "发送", "添加", "移除", "提交", "审批", "同意", "驳回", "邀请", "设置", "预约", "预订", "上传", "导出", "归档", "关闭", "开启"],
+    "read_verbs": [
+      "查", "查询", "查看", "看一下", "看看", "列出", "有没有", "有哪些",
+      "是多少", "显示", "获取", "读取", "读一下"
+    ],
+    "write_markers": [
+      "帮我", "请", "替我", "给我", "麻烦", "直接", "去", "顺手"
+    ],
+    "max_clauses": 4,
+    "min_split_gap": 8,
+    "confirm_words": ["确认", "确定", "继续", "执行", "好", "好的", "可以", "去吧", "行", "同意"],
+    "cancel_words": ["算了", "取消", "不用", "不要", "别", "不了"],
+    "stale_confirm_words": ["确认", "确定", "去吧", "算了", "取消", "不用", "不了", "不要", "别"],
+    "no_result_signals": ["没搜到", "没找到", "未找到", "没有找到", "没查到", "查不到", "没有相关", "没有匹配", "无结果", "暂无结果", "没能查到"],
+    "result_ref_signals": ["前一步", "上一步", "刚才", "根据前面", "根据上面", "基于上面", "查找到的", "上面的结果", "该结果"],
+    "no_confirm_types": ["text2image", "image", "video"],
+    "pending": {
+      "ttl_seconds": 300,
+      "note": "统一挂起门（动作确认 + 语义澄清）的 TTL 单一来源；留空时回退 clarification.ttl_seconds。词表仍按 kind 分：action 用 orchestration.confirm_words/cancel_words，clarify 用 clarification.confirm_words/cancel_words，避免两批词语义不同导致误接或漏接。"
+    },
+    "note": "通用多动作编排：按承接/条件信号把一条消息切成有序子句，逐条交能力路由分类后串成计划；动作读/写性质由 read_verbs / action_verbs / write_markers 配置化推断，代码不含业务词。confirm_words/cancel_words 用于有挂起动作时的统一门确认；stale_confirm_words 用于无挂起动作时的过期防呆，须比 confirm_words 更严格，避免把「好的/可以/继续」等正常聊天短句误判成过期确认。"
+  },
+  "dws_action": {
+    "enabled": true,
+    "denied_products": [],
+    "max_tools_in_prompt": 120,
+    "max_risk": "medium",
+    "require_confirm_for_write": true,
+    "read_back_on_write": true,
+    "semantic_impact": true,
+    "summary_strip_patterns": ["并读取终态", "并读回终态", "并校验终态", "并核对终态"],
+    "note": "通用钉钉动作：产品/命令/参数契约（dws --help）/风险/确认要求全部来自 dws 运行时动态能力目录；命令与参数分离，写诉求强一致校验，写操作经群内二次确认后执行，并读回终态确认生效。确认通知里的参数由 --help 中文描述 + 前序结果实体名做语义化翻译，裸命令与 ID 只写日志；summary_strip_patterns 剥掉能力摘要里的内部实现后缀。"
+  },
+  "clarification": {
+    "enabled": true,
+    "confidence_threshold": 0,
+    "confirm_words": ["对", "对的", "是", "是的", "没错", "就这个", "按这个", "确认", "确定", "继续", "执行", "可以", "好", "好的"],
+    "cancel_words": ["算了", "取消", "不用", "不对", "不是", "重新来", "换一个", "不是这个", "别", "不了"],
+    "ttl_seconds": 300,
+    "ask_template": "没太确定你的意思，我理解的是「{guess}」，对吗？回复『确认』我就按这个来，不对的话把要做的再说一遍～",
+    "note": "语义识别不清晰时先反问并挂起猜测的意图；用户确认后直接执行挂起意图（不重跑意图分析），取消或给出新描述则作废挂起。confidence_threshold 为 0 时只沿用 INTENT_CTX 的置信度闸门；确认词、取消词、话术模板与 TTL 均可配置，与动作确认门共用挂起表但互不干扰。"
   }
 }

@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import time
 import urllib.request
 from datetime import datetime, timedelta
@@ -38,7 +39,20 @@ def log(level: str, msg: str) -> None:
         pass
 
 
-def mcp_config() -> Optional[Dict[str, Any]]:
+CACHE_FILE = BASE_DIR / ".mcp_proxy_cache.json"
+
+
+def _valid_mcp(obj: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    if not isinstance(obj, dict):
+        return None
+    url = str(obj.get("url") or "")
+    headers = dict(obj.get("headers") or {})
+    if not url or not headers.get("Authorization"):
+        return None
+    return {"url": url, "headers": headers}
+
+
+def mcp_config_from_env() -> Optional[Dict[str, Any]]:
     """Read the MCP proxy config from the inherited environment."""
     raw = os.environ.get("CODEBUDDY_MCP_CONFIG", "")
     if not raw:
@@ -46,13 +60,58 @@ def mcp_config() -> Optional[Dict[str, Any]]:
     try:
         cfg = json.loads(raw)
         proxy = (cfg.get("mcpServers") or {}).get("connector-proxy") or {}
-        url = str(proxy.get("url") or "")
-        headers = dict(proxy.get("headers") or {})
-        if not url or not headers.get("Authorization"):
-            return None
-        return {"url": url, "headers": headers}
+        return _valid_mcp({"url": str(proxy.get("url") or ""),
+                           "headers": dict(proxy.get("headers") or {})})
     except (ValueError, AttributeError):
         return None
+
+
+def save_mcp_cache(mcp: Optional[Dict[str, Any]]) -> None:
+    """Cache the proxy config so service_guard restarts keep working.
+
+    The env var CODEBUDDY_MCP_CONFIG is only inherited by processes launched
+    from the live WorkBuddy session; service_guard restarts lack it.  Writing
+    a user-restricted local cache keeps cua_delegate/req_scanner usable after
+    such restarts.  Set computer_use.delegate.cache_mcp=false to disable.
+    """
+    mcp = _valid_mcp(mcp)
+    if not mcp:
+        return
+    try:
+        with open(CACHE_FILE, "w", encoding="utf-8") as f:
+            json.dump({"url": mcp["url"], "headers": mcp["headers"],
+                       "saved_at": time.time()}, f, ensure_ascii=False)
+        if os.name == "nt":
+            user = os.environ.get("USERNAME", "")
+            if user:
+                subprocess.run(
+                    ["icacls", str(CACHE_FILE), "/inheritance:r",
+                     "/grant:r", f"{user}:F"],
+                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+    except OSError as exc:
+        log("WARN", f"save mcp cache failed: {type(exc).__name__}: {exc}")
+
+
+def load_mcp_cache() -> Optional[Dict[str, Any]]:
+    try:
+        with open(CACHE_FILE, encoding="utf-8") as f:
+            obj = json.load(f)
+        return _valid_mcp(obj)
+    except (OSError, ValueError):
+        return None
+
+
+def mcp_config() -> Optional[Dict[str, Any]]:
+    """Env first, then the local cache written from a live session."""
+    mcp = mcp_config_from_env()
+    if mcp:
+        return mcp
+    cached = load_mcp_cache()
+    if cached:
+        return cached
+    return None
 
 
 def rpc(mcp: Dict[str, Any], method: str, params: Dict[str, Any],
@@ -79,7 +138,7 @@ def create_task(name: str, prompt: str, delay_seconds: int = 10,
     if not mcp:
         log("WARN", "MCP config not available in environment; cannot create task")
         return None
-    when = datetime.now() + timedelta(seconds=max(5, delay_seconds))
+    when = datetime.now() + timedelta(seconds=max(1, delay_seconds))
     params = {
         "mode": "create",
         "name": name,

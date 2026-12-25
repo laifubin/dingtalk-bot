@@ -16,7 +16,8 @@ import re
 import time
 from typing import Any, Callable, Dict, List, Optional
 
-__all__ = ["CapabilityRouter", "RouteError", "CAPABILITY_SPECS", "TYPE_ALIASES"]
+__all__ = ["CapabilityRouter", "RouteError", "CAPABILITY_SPECS",
+           "TYPE_ALIASES", "ORCHESTRATION_FIELDS"]
 
 
 # 能力清单是路由器的唯一配置。新增功能只需要在这里加一段自然语言声明，
@@ -34,6 +35,16 @@ _BOT_CAPABILITY_COMPARE_RE = re.compile(
     r".{0,14}(?:机器人|助手|秘书|bot)",
     re.I,
 )
+
+
+# 通用编排字段：描述「一条消息里多个动作怎么串起来」，不属于任何能力的
+# slots，也不针对具体场景。路由输出、执行层消费；新增能力无需改这里。
+#   step            步骤标识，供后续步骤用 use_result_from 引用
+#   when            条件（对象 {path, op, value} 或字符串），基于前序步骤结果判定
+#   use_result_from 引用哪个前序步骤的结果（默认取最近一步）
+#   requires_confirm 该动作需要群内二次确认才可执行
+ORCHESTRATION_FIELDS = ("step", "when", "use_result_from", "requires_confirm")
+_ORCH_TEXT_MAX = 240
 
 
 CAPABILITY_SPECS: List[Dict[str, Any]] = [
@@ -82,6 +93,8 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "只是问公开网络信息",
             "只是问某个人的职位、部门、主管等个人信息",
             "只是让机器人读某份已知文档的内容",
+            "用户要基于公司内部信息（组织架构、人物架构、人员关系、部门层级等）生成图片或海报，"
+            "而不是要找出某份具体文档——这不是找文件，应由能查组织数据的能力取数后交 text2image",
             "用户要查的是 ERP 前端项目（ctmy_erp_vue）里的组件、hook、方法、源码或使用文档"
             "（如 VTable、usePage、OverflowTip、ColConfig、『找一下erp项目文档』）——这属于 erp_doc",
         ],
@@ -120,11 +133,12 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
     },
     {
         "type": "personal_info",
-        "description": "查询某个人的资料、部门、职位、主管、工号、邮箱，或组织架构/部门负责人/按职位找人。",
+        "description": "查询某个人的资料、部门、职位、主管、工号、邮箱，或组织架构/部门负责人/按职位找人；也能按姓名特征批量筛出一批人（如『名字里带婷的同事』）。",
         "when_to_use": [
             "用户问某个人本身的信息或某部门/组织的信息",
             "用户问谁负责某项工作、某岗位的负责人是谁",
             "用户一次问多个人时也应选此能力并填 persons",
+            "用户要按姓名特征找出一批人（名字里含某字/某词的所有人），填 name_patterns，不要把特征字当成一个人名填进 person/persons",
         ],
         "when_not_to_use": [
             "查某人的聊天发言记录",
@@ -135,11 +149,17 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "person": {"type": "string", "description": "第一个人名或部门名；问组织架构时填组织架构"},
             "persons": {"type": "array", "items": {"type": "string"}, "description": "所有人名或职位，逐个列出"},
             "question": {"type": "string", "description": "用户具体想问什么"},
+            "name_patterns": {"type": "array", "items": {"type": "string"}, "description": "按姓名特征筛人时填：姓名里要包含的字或词（如『婷』『婷婷』『丽』），是特征片段不是完整人名。仅在用户要找出一批符合条件的人时填；查具体某人仍用 person/persons"},
+            "name_scope": {"type": "string", "description": "name_patterns 的筛选范围：company=全公司（默认），my_dept=提问人所在部门，或填具体部门名（如『研发部』）"},
         },
         "examples": [
             "研发部的负责人是谁",
             "给我张三和李四的个人信息",
             "前端组长是谁",
+            "我们公司名字里带婷的都有谁",
+            "研发部姓李的同事有哪些",
+            "查询百家姓中的第1个和第3个姓氏的人员，各查5个",
+            "找出公司26个字母姓氏的人，每个首字母一个",
         ],
     },
     {
@@ -301,6 +321,95 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
         "examples": ["昨天有人叫你做什么", "最近大家让机器人干了什么"],
     },
     {
+        "type": "dws_tool",
+        "description": "兜底能力：查询钉钉组织内部系统（考勤打卡/排班/花名册/钉盘文件/在线表格/日志报表/待办/知识库等）的实时数据。当问题明确要求查钉钉内部系统，但不属于通讯录找人、日程会议、OA审批、请假、群聊消息/文档搜索等已有专项能力时，用本能力。本能力只能只读查询，不能发消息、审批或修改任何数据。",
+        "when_to_use": [
+            "用户命中钉钉能力规范词组：打卡记录、打卡流水、考勤、考勤统计、排班、班次、补卡规则、假期余额、花名册字段、钉盘文件、在线表格、日志报表、待办、知识库节点等，且要查的是钉钉内部系统的实时数据",
+            "问题明确指向钉钉内部业务系统（考勤/排班/钉盘/表格/日志/待办/知识库），不是公网公开信息",
+            "已有专项能力（personal_info 找人、calendar 日程、command 审批/请假、query 群聊/文档、erp_doc 前端项目）都不匹配，但问题确实要查钉钉组织数据",
+        ],
+        "when_not_to_use": [
+            "问某个人本身的资料/部门/职位/主管/工号/花名 → personal_info（有专项，脱敏与权限门更完善）",
+            "问日程/会议安排 → calendar（有专项）",
+            "OA审批待办/同意/驳回、请假、补卡提交 → command（有专项，且是写操作）",
+            "查群聊消息/谁说过什么/找内部文档 → query（有专项）",
+            "查 ERP 前端项目源码/组件文档 → erp_doc",
+            "任何需要创建/修改/删除/发送/审批的操作 —— 本能力严格只读",
+            "公开网络信息（天气/菜单/新闻/通用知识/技术文档）→ websearch",
+            "看运行机器人这台电脑的屏幕/桌面、列本机目录或读本机文件、在这台电脑上打开/操作应用 → computer_use（本机电脑操控，不是钉钉数据）",
+        ],
+        "slots": {
+            "query": {"type": "string", "description": "用户原始问题，原样透传给命令生成步骤，不要压缩或改写"},
+        },
+        "examples": [
+            "查看今天的打卡记录",
+            "查一下我这个月的考勤统计",
+            "我还有几天年假",
+            "查一下研发部的排班",
+        ],
+    },
+    {
+        "type": "dws_action",
+        "description": "通用钉钉动作：根据自然语言，从钉钉运行时提供的能力目录（dws schema）里智能选择并执行命令。既能只读查询，也能在群内二次确认后执行有副作用的动作；不针对任何具体业务场景，钉钉新增能力自动可用。",
+        "when_to_use": [
+            "用户要在钉钉里执行一个具体动作，但没有对应的专项能力（不是找人/日程列表/OA审批/群聊文档搜索/构建/电脑操作）",
+            "复合请求里的后续动作（如『看一下我有没有接受，没接受的话帮我接受一下』），需按前一步结果再执行",
+            "需要按钉钉能力目录现选命令的动作，不要把动作改写成固定指令名",
+        ],
+        "when_not_to_use": [
+            "用户只是问某天有哪些日程/会议安排 → calendar（有专项）",
+            "已有专项能力能完成的动作 → 对应专项能力",
+            "普通聊天、创作、吐槽、算数、公开网络信息 → chat/roast/text2image/websearch",
+            "用户只回复确认词（确认/算了/取消等，是对上一条待确认动作的应答）→ 不是新动作",
+            "操控运行机器人这台电脑 → computer_use",
+        ],
+        "slots": {
+            "query": {"type": "string", "description": "该动作的自然语言描述，原样保留用户要做什么，不要压缩或改写成命令"},
+        },
+        "examples": [
+            "帮我把这个邀请接受了",
+            "把这份材料加到知识库",
+            "给我建一个明天下午的提醒待办",
+            "把这个人加进那个群",
+        ],
+    },
+    {
+        "type": "computer_use",
+        "description": "操控/查看运行机器人的这台电脑（本机/主机）：截屏看当前屏幕画面并分析、列本机目录/读本机文件、在独立桌面打开应用并按自然语言指令操作界面（点击/输入/按键）。用于获取这台电脑上的信息来回答，或替用户在电脑上执行界面操作。只针对这台本机，不查钉钉/群聊/公网数据。",
+        "when_to_use": [
+            "用户明确让看『电脑屏幕/桌面/当前界面/画面』，或让截屏、看电脑上现在显示什么、分析屏幕上的内容或报错",
+            "用户问这台电脑本机上的文件/目录/路径：桌面上有哪些文件、某盘某目录有什么、读某个本地文件的内容",
+            "用户让在这台电脑上打开/操作某个应用或桌面界面：打开记事本/浏览器、在窗口里输入文字、点击按钮、保存/关闭等",
+            "用户让打开本机桌面应用并查看应用内的信息（WorkBuddy/CodeBuddy 的积分或余额、客户端设置、窗口内容等）→ computer_use；查公网上的产品介绍/官网文档仍走 websearch",
+            "用户明确说『用 computer-use / 操控电脑 / 控制我电脑 / 在主机上』做某件事",
+        ],
+        "when_not_to_use": [
+            "查群聊消息/群文件/通讯录/考勤/打卡/日程/审批等钉钉内部数据 → 对应专项能力或 dws_tool",
+            "查 ERP 前端项目源码/组件文档 → erp_doc",
+            "查公网信息（天气/新闻/菜谱/价格/通用知识/技术文档）→ websearch",
+            "普通聊天、问概念、写文案、吐槽、画图 → chat/roast/text2image",
+            "发消息、@人、发文档 → send/at/send_doc",
+        ],
+        "slots": {
+            "query": {"type": "string", "description": "用户的原始要求，原样保留（含『电脑/屏幕/桌面/这台主机』等指代），不要压缩或改写成命令"},
+            "action": {"type": "string", "enum": ["screen", "fs_list", "fs_read", "app", "gui"],
+                "description": "单步操作时填；多步操作时填第一步，并把完整顺序写进 actions"},
+            "actions": {"type": "array", "enum": ["screen", "fs_list", "fs_read", "app", "gui"],
+                "description": "按用户要求的先后顺序填写多个操作，可多选：打开应用=app、看/识别画面=screen、列目录=fs_list、读文件=fs_read、点击/输入/保存=gui。只有一步时可留空"},
+            "path": {"type": "string", "description": "涉及本机文件或目录时填绝对路径（如 D:/bot/notes.txt）；只说桌面/下载/文档就填这些词或留空"},
+            "app": {"type": "string", "description": "action=app 时要打开/操作的应用名，如 Notepad、Chrome、记事本；没有留空"},
+        },
+        "examples": [
+            "看看电脑屏幕上现在是什么",
+            "截个屏看看电脑现在什么界面",
+            "电脑桌面上有哪些文件",
+            "读一下 D:/bot/notes.txt 这个文件的内容",
+            "帮我在电脑上打开记事本写一句 hello",
+            "打开WorkBuddy查看我的积分",
+            "在电脑上点一下保存按钮",
+        ],
+    },
+    {
         "type": "websearch",
         "description": "搜索完全没有内部指向的公开信息，例如天气、菜单、路线、新闻、通用知识、公开法规条文，以及 Vue/Element Plus/TypeScript 等第三方框架或库的官方技术文档、API 用法与通用技术知识。",
         "when_to_use": [
@@ -315,6 +424,7 @@ CAPABILITY_SPECS: List[Dict[str, Any]] = [
             "用户问某个人本身的信息",
             "用户问需要根据群聊线索推断的事",
             "用户把我们的/内部的报价、数据、方案和网上公开信息做对比，此时不能只做外部搜索",
+            "问题命中钉钉组织能力规范词组（打卡记录/考勤统计/排班/花名册/钉盘文件/日志报表等），这类要查钉钉内部系统而不是公网，走 dws_tool",
         ],
         "slots": {
             "keyword": {"type": "string", "description": "核心搜索词（单个主对象）"},
@@ -473,6 +583,11 @@ TYPE_ALIASES = {
     "image_search": "image",
     "generate_image": "text2image",
     "build": "jenkins",
+    "computer": "computer_use",
+    "cua": "computer_use",
+    "desktop": "computer_use",
+    "pc_control": "computer_use",
+    "computer_control": "computer_use",
 }
 
 
@@ -547,7 +662,8 @@ class CapabilityRouter:
             "仲裁要求：\n"
             "- 先看用户真正想完成什么；有多个能力都可能时，选更具体、能实际执行用户动作的那个，chat 只作兜底。\n"
             "- 能力里的 when_not_to_use 是硬边界，命中排除语义时不得选择该能力。\n"
-            "- 输出字段只能使用所选能力 slots 中声明的字段，加上 type/confidence/intent_words；不要输出 Manifest 里没有的字段。\n"
+            "- 输出字段只能使用所选能力 slots 中声明的字段，加上 type/confidence/intent_words，"
+            "以及通用编排字段 step/when/use_result_from/requires_confirm；不要输出 Manifest 里没有的其它字段。\n"
             "- 槽位按语义填充，不要做触发词匹配：描述里的举例只是帮助理解，用户换一种说法、没出现举例的词，只要语义上该填就必须填。\n"
             "- 内容类槽位（message、notify_message、topic、prompt 等）由你根据意图直接产出最终内容："
             "用户给了原话就原样保留文字和标点；用户要求你生成/创作/写出某段内容（夸奖、问候、感谢、提醒、调侃、文案等）"
@@ -559,14 +675,50 @@ class CapabilityRouter:
             "- 出现『算了/还是/但是/改成/换成』是用户对前面对象的修正：仍要按完整语义理解整句，"
             "把修正前后涉及的对象都列进 keywords，intent_words 里也不要丢掉它们。\n"
             "- 若用户只是询问你的身份、模型或能力，选 chat，不要推断或调用工具。\n"
+            "- 用户只回复『确认/确定/继续/执行/算了/取消/不用』等确认词时，那是对上一条待确认动作的应答，"
+            "不是新请求；选 chat 且不要填任何动作槽位，绝不要判成 dws_action 等动作能力。\n"
             "- 请求开头的 @名字通常只是呼叫/选中机器人，不代表要把任务转给别的机器人；不要仅因 @ 的名字不是本机器人就选 chat。只有明确『让/叫某个机器人去做』时才视为转派。\n"
             "- 【吐槽可点名机器人】type=roast 时被吐槽对象可以是群里其它 AI 机器人/助手，把名字原样填进 target；只有呼叫本机器人的 @ 前缀不算 target。\n"
             "- 若用户请求超出所有能力范围，选最接近的现有能力；实在没有对应动作才选 chat。\n"
-            "- 一句话里有多个独立问题时，逐句理解每个动作：如果它们需要不同能力才能完成，不要只选一个，"
+            "- 一句话里有多个动作时（不只是多个独立问题，还包括『先查 X，看完结果再决定要不要做 Y』"
+            "这类前后依赖、带条件『如果/没…的话/就』、或『顺便/然后/接着/再/另外』承接的后续动作），"
+            "逐句理解每个动作：只要它们需要不同能力或不同执行时机，不要只选一个，"
             "改输出 {\"intents\":[能力结果1,能力结果2,...],\"confidence\":整体把握,\"intent_words\":\"完整原始请求\"}；"
-            "intents 里每个元素都按所选能力输出自己的 type、confidence、intent_words 和槽位，按用户提问顺序排列，最多 5 个。\n"
+            "intents 里每个元素都按所选能力输出自己的 type、confidence、intent_words 和槽位，按用户提问顺序排列，最多 5 个。"
+            "【绝不能把后续动作只写进 intent_words 就当完成】，那会导致后半段被静默丢弃；"
+            "即使某个后续动作暂时没有完全对应的能力，也要在 intents 里用最接近的能力（实在没有才用 chat）把它列出来。\n"
+            "- 通用编排字段（可出现在 intents 的任一元素里，不属于能力 slots）："
+            "step=该步骤标识（字符串，供后续引用）；use_result_from=引用前序哪个 step 的结果（不填默认最近一步）；"
+            "when=执行条件：优先写成中文业务条件描述（字符串，如『我还没有接受这个邀请』），"
+            "执行层会结合前序步骤的真实结果智能判定；"
+            "只有确实知道结果字段名时才写对象 {\"path\":\"payload.字段名\",\"op\":\"if_none|if_any|equals|not_equals|in|not_in|contains|not_contains\",\"value\":期望值}，"
+            "【不要凭猜测编造字段名或把期望值当字段】；"
+            "不填 when 表示无条件执行；requires_confirm=该动作需要群内人工确认后才可执行时填 true（写操作/有副作用的动作一律填 true）。\n"
+            "- 【后续动作落点】复合请求里的后续动作若没有对应专项能力，优先用 dws_action 并在 query 里原样写动作描述；"
+            "执行层会按钉钉运行时能力目录现选命令，写操作自动进入群内二次确认，不需要任何固定业务指令。\n"
+            "- 【根据组织信息生图】『根据/基于 + 我们公司的组织架构/人物架构/人员关系/部门层级/花名册 + 生成一张图片（海报/架构图）』："
+            "这里的 X 描述的是公司组织数据，不是一份文档名，绝不能判成 query/file 去找文档。"
+            "应先用一个能查组织真实数据的步骤取数（personal_info 的组织架构，或 dws_action 查钉钉组织数据），"
+            "再让 text2image 生成；生成步骤填 use_result_from 引用取数步骤，执行层会自动把真实数据注入画面描述。\n"
+            "- 【发到群里不单独拆动作】text2image / image / video 等生成类能力本身就会把结果发到当前群；"
+            "用户说『发到群里/发群里/发到当前群/发出来』只是交代结果去向，不要为它再拆一个 dws_action 步骤。"
+            "只有明确要发到【另一个】群或发给某个具体人时，才需要单独的发送动作。\n"
             "- 同一能力的多个对象（比如查张三和李四的岗位、发两份文档）要合并成一个能力并用 persons/keyword 等数组槽位，不要拆成多个 intents；"
             "只有一个动作时直接输出单个能力对象，不要包 intents。\n"
+            "- 【按姓名特征筛人】用户要找出『名字里带某字/某词的一批同事』（如『姓名带婷的都有谁』『名字里含强的同事』『姓李的有哪些人』）时，"
+            "type=personal_info 且必须填 name_patterns（特征字/词数组，如 [\"婷\"]），name_scope 按范围填 company/my_dept/具体部门名；"
+            "此时 person 和 persons 必须留空——『婷』『李』是姓名特征不是人名，不得塞进 persons，否则执行层会当成具体人去查并落到网上搜索。\n"
+            "- 【姓名特征必须解析成具体字】用户用序号/常识指代姓氏时，name_patterns 必须填【解析后的具体姓氏字】，"
+            "不要填序号描述：『百家姓第1个和第3个』→ [\"赵\",\"孙\"]（赵钱孙李），『百家姓第2个』→ [\"钱\"]，"
+            "『姓李的』→ [\"李\"]。『26个字母姓氏』→ name_patterns 要列满 26 个拼音首字母对应的具体姓氏字"
+            "（如 B→[\"白\"]、C→[\"陈\"]、L→[\"李\"]、Z→[\"赵\"]，每个字母挑一个真实存在的姓），不要只给字母或省略。\n"
+            "- 【数量】用户明确说每人/每姓取几个（『每个首字母一个人』『各查5个』）时，"
+            "在 intent_words 里保留这个数量词，执行层会据此截断；没说数量则列出全部匹配人员。\n"
+            "- 【看电脑/操控电脑】用户明确让看『电脑屏幕/桌面/当前界面/画面』、截屏、列本机文件/读本机文件、"
+            "或让在这台电脑上打开/操作应用时，type=computer_use：action 按语义选 screen（看屏幕/截屏）、"
+            "fs_list（列目录看文件）、fs_read（读文件内容）、app（打开应用）、gui（点击/输入/按键等界面操作），"
+            "path 填提到的本机路径，app 填应用名；query 原样保留用户原话。"
+            "注意区分：『查群里的消息』『查钉钉打卡/通讯录』『网上搜一下』都不是 computer_use。\n"
             f"【能力清单】\n{manifest}\n"
         )
         if self.command_catalog:
@@ -705,6 +857,22 @@ class CapabilityRouter:
 
         allowed_slots = set((spec.get("slots") or {}).keys())
         clean: Dict[str, Any] = {"type": routed_type}
+        # 通用编排字段不属于任何能力的 slots，单独放行并按类型收敛；否则会被
+        # allowed_slots 白名单丢掉，条件/依赖型后续动作就静默消失了。
+        for key in ORCHESTRATION_FIELDS:
+            if key not in merged:
+                continue
+            value = merged[key]
+            if key == "when":
+                # 条件既支持 {path, op, value} 结构，也允许 LLM 给纯文本描述。
+                clean[key] = value if isinstance(value, (dict, list)) \
+                    else _normalise_text(value, _ORCH_TEXT_MAX)
+            elif key == "requires_confirm":
+                clean[key] = value if isinstance(value, bool) else \
+                    str(value).strip().lower() in (
+                        "true", "1", "yes", "y", "是", "对", "需要")
+            else:
+                clean[key] = _normalise_text(value, 120)
         try:
             conf = float(obj.get("confidence", 0.8))
         except (TypeError, ValueError):
@@ -750,9 +918,63 @@ class CapabilityRouter:
             job = str(clean.get("job") or "").strip().lower()
             job_alias = {"测试": "test", "开发": "dev"}
             clean["job"] = job_alias.get(job, job)
+        if routed_type == "computer_use":
+            action = str(clean.get("action") or "").strip().lower()
+            zh_action = {
+                "看屏幕": "screen", "截屏": "screen", "截图": "screen",
+                "screen": "screen", "screenshot": "screen",
+                "列目录": "fs_list", "看文件": "fs_list", "列文件": "fs_list",
+                "list": "fs_list", "ls": "fs_list",
+                "读文件": "fs_read", "读取文件": "fs_read", "read": "fs_read",
+                "打开应用": "app", "app": "app", "open_app": "app", "open": "app",
+                "操作": "gui", "操作界面": "gui", "点击": "gui", "输入": "gui", "gui": "gui",
+            }
+            action = zh_action.get(action, action)
+            if action in ("screen", "fs_list", "fs_read", "app", "gui"):
+                clean["action"] = action
+            else:
+                # 槽位缺失/非法时留空，交给执行层从原话判断动作
+                clean.pop("action", None)
+            if clean.get("actions"):
+                steps = []
+                for raw_action in clean["actions"]:
+                    a = zh_action.get(str(raw_action).strip().lower(),
+                                      str(raw_action).strip().lower())
+                    if a in ("screen", "fs_list", "fs_read", "app", "gui") and a not in steps:
+                        steps.append(a)
+                if steps:
+                    clean["actions"] = steps[:5]
+                    if not clean.get("action"):
+                        clean["action"] = steps[0]
+                else:
+                    clean.pop("actions", None)
+            if not clean.get("query"):
+                clean["query"] = _normalise_text(fallback_text, 240)
         if routed_type == "websearch" and "answer_mode" in clean:
             mode = str(clean["answer_mode"]).strip().lower()
             clean["answer_mode"] = mode if mode in ("tech", "general", "odds") else "general"
+        if routed_type == "personal_info":
+            # 按姓名特征筛人时，person/persons 必须清空，避免执行层把特征字
+            # 当成具体人名去查（这正是『带婷』落到 websearch 的根因之一）。
+            if clean.get("name_patterns"):
+                clean["name_patterns"] = [
+                    str(p).strip() for p in clean["name_patterns"] if str(p or "").strip()
+                ]
+                if not clean["name_patterns"]:
+                    clean.pop("name_patterns", None)
+                else:
+                    clean.pop("person", None)
+                    clean.pop("persons", None)
+            if "name_scope" in clean:
+                scope = str(clean["name_scope"]).strip()
+                scope_alias = {"全公司": "company", "公司": "company", "整个公司": "company",
+                               "我们部门": "my_dept", "本部门": "my_dept", "我部门": "my_dept"}
+                scope = scope_alias.get(scope, scope)
+                if scope in ("company", "my_dept") or scope:
+                    # company / my_dept / 具体部门名（如『研发部』）都保留
+                    clean["name_scope"] = scope
+                else:
+                    clean["name_scope"] = "company"
 
         # @ 里的人名不应该是机器人自己；过滤后保持数组类型。
         if routed_type == "at" and clean.get("at_names"):
